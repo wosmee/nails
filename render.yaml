@@ -1,0 +1,40 @@
+services:
+  - type: worker
+    name: nailmood-telegram-bots-prod
+    runtime: python
+    region: frankfurt
+    plan: starter
+    branch: main
+    buildCommand: pip install -r requirements.txt
+    startCommand: python tools/start_four_bots.py
+    autoDeploy: false
+    envVars:
+      # Render требует полный номер версии в PYTHON_VERSION.
+      - key: PYTHON_VERSION
+        value: 3.11.11
+      - key: TELEGRAM_BOT_TOKEN
+        sync: false
+      - key: MASTER_REVIEW_BOT_TOKEN
+        sync: false
+      - key: SUPPORT_REVIEW_BOT_TOKEN
+        sync: false
+      - key: RECEIPT_BOT_TOKEN
+        sync: false
+      - key: ADMIN_TELEGRAM_USER_ID
+        sync: false
+      - key: BOT_AUTH_SECRET
+        sync: false
+      - key: AI_API_KEY
+        sync: false
+      - key: AI_BASE_URL
+        sync: false
+      - key: AI_MODEL
+        sync: false
+      - key: IMAGE_AI_API_KEY
+        sync: false
+      - key: IMAGE_AI_BASE_URL
+        sync: false
+      - key: IMAGE_AI_MODEL
+        sync: false
+      - key: IMAGE_AI_API_KEY_2
+        sync: false
