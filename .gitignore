@@ -1,0 +1,27 @@
+__pycache__/
+*.py[cod]
+*.db
+*.sqlite
+*.sqlite-*
+.env
+.env.*
+!.env.example
+*.session
+*.session-journal
+photos/*
+!photos/.gitkeep
+outputs/
+# Local Python environments and generated runtime data
+.venv/
+.venv*/
+data/*
+!data/.gitkeep
+# Node dependencies and Cloudflare/Wrangler local state
+node_modules/
+**/node_modules/
+.wrangler/
+**/.wrangler/
+# OS/editor artifacts and Windows-reserved placeholder
+nul
+.support_note.tmp
+.DS_Store

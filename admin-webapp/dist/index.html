@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#07152e">
+  <meta name="description" content="Закрытая панель управления NailMood">
+  <title>NailMood — управление</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main id="app" hidden>
+    <aside class="sidebar">
+      <a class="brand" href="#overview">NailMood<span>.</span></a>
+      <p class="eyebrow">ЗАКРЫТАЯ АДМИН-ПАНЕЛЬ</p>
+      <nav aria-label="Разделы управления">
+        <button class="nav-link active" type="button" data-section="overview">⌂ <span>Сегодня</span></button>
+        <button class="nav-link" type="button" data-section="catalog">▦ <span>Каталог</span></button>
+        <button class="nav-link" type="button" data-section="masters">♧ <span>Работы мастеров</span></button>
+        <button class="nav-link" type="button" data-section="users">♙ <span>Пользователи</span></button>
+        <button class="nav-link" type="button" data-section="payments">₽ <span>Платежи и чеки</span></button>
+      </nav>
+      <p class="owner-note">Доступ только владельцу NailMood</p>
+    </aside>
+    <section class="workspace">
+      <header class="topbar"><div><p class="eyebrow">ЦЕНТР УПРАВЛЕНИЯ</p><h1 id="pageTitle">Сегодня</h1></div><button id="refresh" class="secondary" type="button">Обновить</button></header>
+      <p id="status" class="status" aria-live="polite">Загружаем данные…</p>
+      <section id="overview" class="section active">
+        <div class="stats">
+          <article><small>Новые пользователи</small><strong id="todayUsers">—</strong><span>за сегодня</span></article>
+          <article><small>AI-генерации</small><strong id="todayGenerations">—</strong><span>за сегодня</span></article>
+          <article><small>Оплаты</small><strong id="todayPayments">—</strong><span>за сегодня</span></article>
+        </div>
+        <div class="two-columns">
+          <article class="panel"><p class="eyebrow">ТРЕБУЕТ ВНИМАНИЯ</p><h2>Проверить</h2><div class="attention"><p><b id="failedGenerations">—</b> неудачных генераций за 7 дней</p><p><b id="pendingReceipts">—</b> чеков ожидают отправки</p></div></article>
+          <article class="panel"><p class="eyebrow">БЫСТРЫЙ СТАРТ</p><h2>Что можно сделать</h2><ul><li>Открыть платежи и проверить чеки.</li><li>Перейти в Telegram-бот для загрузки или редактирования карточек.</li><li>Уточнить данные пользователя через существующие команды бота.</li></ul><p id="funnelSummary" class="muted">Воронка за 7 дней загружается…</p></article>
+        </div>
+      </section>
+      <section id="catalog" class="section">        <div id="catalogEditor" class="catalog-editor"><form id="cardSearch" class="search-card"><label>Номер карточки<input id="cardNumber" type="number" min="1" inputmode="numeric" required placeholder="Например, 136"></label><button class="primary" type="submit">Найти</button></form><p id="cardSearchStatus" class="muted">Поиск доступен только по точному номеру карточки.</p><form id="cardForm" hidden><div class="editor-grid"><label>Название<input name="title" required maxlength="160"></label><label>Статус<select name="status"><option value="опубликован">Опубликовано</option><option value="черновик">Черновик</option></select></label><label>Раздел<select name="catalog_kind"><option value="общий">Идеи</option><option value="мастера">Работы мастеров</option></select></label><label>Форма<input name="shape"></label><label>Длина<input name="length"></label><label>Стиль<input name="style"></label><label>Цвета через запятую<input name="colors"></label><label>Декор через запятую<input name="decor"></label><label>Техника через запятую<input name="technique"></label><label>Вид дизайна через запятую<input name="design_types"></label><label class="wide">Описание<textarea name="description" maxlength="2000"></textarea></label></div><div class="editor-actions"><button class="primary" type="submit">Сохранить изменения</button><button id="deleteCard" class="danger" type="button">Удалить карточку</button></div><p class="muted">Изменение будет применено главным ботом и автоматически опубликует обновлённый каталог. Удаление необратимо.</p></form></div></section>
+      <section id="masters" class="section"><article class="panel"><p class="eyebrow">РАБОТЫ МАСТЕРОВ</p><h2>Очередь проверки</h2><p>Заявки мастеров и их материалы проверяются в отдельном review-боте. Это предотвращает смешение пользовательского и административного доступа.</p><p class="muted">Когда подтвердится удобный сценарий использования, сюда будет добавлена безопасная очередь с теми же серверными проверками.</p></article></section>
+      <section id="users" class="section"><article class="panel"><p class="eyebrow">ПОЛЬЗОВАТЕЛИ</p><h2>Роли и доступ</h2><p id="usersSummary" class="muted">Загружаем список…</p><label class="user-search" for="userSearch">Поиск по Telegram ID или username<input id="userSearch" type="search" inputmode="search" autocomplete="off" placeholder="Например, 123456789 или @username"></label><p id="usersSearchStatus" class="muted" aria-live="polite"></p><div class="table-wrap"><table><thead><tr><th>Пользователь</th><th>Telegram ID</th><th>Роль</th><th></th></tr></thead><tbody id="usersTable"></tbody></table></div><p class="muted">Ник — ссылка на Telegram-профиль, если он задан. Смена роли применяется главным ботом в течение 15 секунд. Новое меню пользователя будет отправлено автоматически.</p></article></section>
+      <section id="payments" class="section"><article class="panel"><p class="eyebrow">ЮKASSA</p><h2>Платежи и чеки</h2><div id="paymentSummary" class="payment-summary">Загружаем…</div><div class="table-wrap"><table><thead><tr><th>Заказ</th><th>Тариф</th><th>Сумма</th><th>Статус чека</th><th>Telegram ID</th></tr></thead><tbody id="receipts"></tbody></table></div></article></section>
+    </section>
+  </main>
+  <section id="denied" class="denied" hidden><div><p class="eyebrow">NAILMOOD</p><h1>Доступ запрещён</h1><p>Эта панель открывается только владельцем через Telegram. Если это ваш аккаунт, откройте её свежей кнопкой из основного бота.</p></div></section>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,162 @@
+import asyncio
+import base64
+import threading
+import time
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
+
+from app import bot
+from app.generator import NailIdeaGenerator
+
+
+class FakeImages:
+    def generate(self, **kwargs):
+        self.kwargs = kwargs
+        image = type("Image", (), {"b64_json": base64.b64encode(b"generated").decode(), "url": None})()
+        return type("Response", (), {"data": [image, image, image]})()
+
+
+class FakeVisionCompletions:
+    def create(self, **kwargs):
+        self.kwargs = kwargs
+        message = type("Message", (), {"content": "пастельная палитра, нежный минимализм"})()
+        choice = type("Choice", (), {"message": message})()
+        return type("Response", (), {"choices": [choice]})()
+
+
+class FakeClient:
+    def __init__(self):
+        self.images = FakeImages()
+
+
+class CountingImages:
+    def __init__(self, name):
+        self.name = name
+        self.calls = 0
+
+    def generate(self, **kwargs):
+        self.calls += 1
+        image = type("Image", (), {"b64_json": base64.b64encode(self.name.encode()).decode(), "url": None})()
+        return type("Response", (), {"data": [image]})()
+
+
+class CountingClient:
+    def __init__(self, name):
+        self.images = CountingImages(name)
+
+
+class FakeVisionClient:
+    def __init__(self):
+        self.chat = type("Chat", (), {"completions": FakeVisionCompletions()})()
+
+
+class GeneratorTests(unittest.TestCase):
+    def test_generates_three_distinct_concepts_from_moodboard_files(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            references = []
+            for name in ("mood-1.jpg", "mood-2.jpg"):
+                path = root / name
+                path.write_bytes(b"reference")
+                references.append(path)
+            output = root / "output"
+            generator = NailIdeaGenerator(client=FakeClient(), model="gpt-image-2", vision_client=FakeVisionClient(), vision_model="vision")
+
+            generated = generator.generate(references, output, "форма миндаль, средняя длина")
+
+            self.assertEqual(len(generated), 3)
+            self.assertTrue(all(path.is_file() for path in generated))
+            self.assertIn("3 distinct", generator.client.images.kwargs["prompt"])
+            self.assertIn("пастельная палитра", generator.client.images.kwargs["prompt"])
+            self.assertEqual(len(generator.vision_client.chat.completions.kwargs["messages"][0]["content"]), 3)
+
+    def test_image_generation_rotates_between_configured_clients(self):
+        first = CountingClient("first")
+        second = CountingClient("second")
+        with patch.dict("os.environ", {"IMAGE_AI_API_KEY_2": "second-key"}, clear=False):
+            generator = NailIdeaGenerator(
+                client=[first, second], model="gpt-image-2",
+                vision_client=FakeVisionClient(), vision_model="vision",
+            )
+            with TemporaryDirectory() as directory:
+                reference = Path(directory) / "mood.jpg"
+                reference.write_bytes(b"reference")
+                generator.generate([reference], Path(directory) / "output")
+        self.assertEqual(first.images.calls, 2)
+        self.assertEqual(second.images.calls, 1)
+
+
+class GenerationReferenceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_album_references_send_one_confirmation_for_all_photos(self):
+        class DownloadedFile:
+            async def download_to_drive(self, custom_path):
+                Path(custom_path).write_bytes(b"reference")
+
+        class Photo:
+            async def get_file(self):
+                return DownloadedFile()
+
+        class Message:
+            caption = None
+            media_group_id = "album-1"
+
+            def __init__(self):
+                self.photo = [Photo()]
+                self.replies = []
+
+            async def reply_text(self, *args, **kwargs):
+                self.replies.append((args, kwargs))
+
+        class Update:
+            effective_user = type("User", (), {"id": 123})()
+
+            def __init__(self, message):
+                self.message = message
+
+        class Context:
+            user_data = {"generation_active": True}
+
+        with TemporaryDirectory() as directory, patch.object(bot, "MOODBOARDS_ROOT", Path(directory)):
+            messages = [Message() for _ in range(4)]
+            for message in messages:
+                await bot.receive_generation_reference(Update(message), Context())
+            await asyncio.sleep(bot.GENERATION_ALBUM_DEBOUNCE_SECONDS + 0.1)
+
+        self.assertEqual(sum(len(message.replies) for message in messages), 1)
+        reply = messages[-1].replies[0][0][0]
+        self.assertIn("4/6", reply)
+
+    async def test_saves_photo_after_awaiting_telegram_get_file(self):
+        class DownloadedFile:
+            async def download_to_drive(self, custom_path):
+                Path(custom_path).write_bytes(b"reference")
+
+        class Photo:
+            async def get_file(self):
+                return DownloadedFile()
+
+        class Message:
+            photo = [Photo()]
+            caption = None
+
+            async def reply_text(self, *args, **kwargs):
+                self.reply = (args, kwargs)
+
+        class Update:
+            effective_user = type("User", (), {"id": 123})()
+            message = Message()
+
+        class Context:
+            user_data = {"generation_active": True}
+
+        with TemporaryDirectory() as directory, patch.object(bot, "MOODBOARDS_ROOT", Path(directory)):
+            handled = await bot.receive_generation_reference(Update(), Context())
+
+        self.assertTrue(handled)
+        self.assertEqual(len(Context.user_data["generation_references"]), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
