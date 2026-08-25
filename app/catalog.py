@@ -177,8 +177,9 @@ class Catalog:
 
     def delete_design(self, design_id: int):
         with self._connection() as connection:
-            connection.execute("DELETE FROM designs WHERE id = ?", (design_id,))
+            cursor = connection.execute("DELETE FROM designs WHERE id = ?", (design_id,))
             connection.commit()
+            return cursor.rowcount == 1
 
     def publish_design(self, design_id: int):
         with self._connection() as connection:

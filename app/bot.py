@@ -30,6 +30,7 @@ from app.generator import NailIdeaGenerator
 from app.importer import VisionAnalyzer, _analysis_changes, import_photo
 from app.review_bots import notify_master_request, notify_support_request, telegram_error_handler
 from app.remote_favorites import RemoteFavorites
+from app.remote_billing import RemoteBilling
 from app.technical_notifications import notify_owner_of_technical_failure
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -48,8 +49,22 @@ MOODBOARDS_ROOT = ROOT / "data" / "moodboards"
 MASTER_REQUESTS_ROOT = ROOT / "data" / "master_requests"
 SUPPORT_ROOT = ROOT / "data" / "support"
 GENERATION_ALBUM_DEBOUNCE_SECONDS = 0.8
+
+
+def _begin_operation(context: ContextTypes.DEFAULT_TYPE, key: str) -> bool:
+    operations = context.application.bot_data.setdefault("active_operations", set())
+    if key in operations:
+        return False
+    operations.add(key)
+    return True
+
+
+def _end_operation(context: ContextTypes.DEFAULT_TYPE, key: str) -> None:
+    context.application.bot_data.setdefault("active_operations", set()).discard(key)
+
+
 BILLING_GUIDE_URL = "https://telegra.ph/NailMood-Purchase-Guide-08-16"
-WEB_CATALOG_URL = "https://nailmood-site.vinogradrossii.workers.dev/?v=20260817-web-generation2"
+WEB_CATALOG_URL = "https://nailmood.pages.dev/?v=20260817-web-generation2"
 ADMIN_WEBAPP_URL = "https://nailmood-admin.vinogradrossii.workers.dev/?v=20260823-owner-access"
 WORKER_API_URL = "https://nailmood-api.vinogradrossii.workers.dev"
 
@@ -96,6 +111,11 @@ def user_role(user_id):
 def remote_favorites():
     secret = os.environ.get("BOT_AUTH_SECRET", "")
     return RemoteFavorites(WORKER_API_URL, secret) if secret else None
+
+
+def remote_billing():
+    secret = os.environ.get("BOT_AUTH_SECRET", "")
+    return RemoteBilling(WORKER_API_URL, secret) if secret else None
 
 
 async def sync_website_role(user_id, role, actor_id=None):
@@ -206,6 +226,30 @@ async def apply_admin_user_operations(owner_id: int, telegram_bot) -> None:
                 logging.exception("Не удалось отметить ошибку операции пользователя админ-WebApp")
 
 
+async def apply_website_support_requests(owner_id: int, telegram_bot) -> None:
+    remote = remote_favorites()
+    if not remote:
+        return
+    try:
+        requests = await asyncio.to_thread(remote.pending_website_support_requests, owner_id)
+    except RuntimeError:
+        logging.exception("Не удалось получить обращения с сайта")
+        return
+    category_labels = {"generation": "generation", "catalog": "catalog", "payment": "payment", "other": "other"}
+    for item in requests:
+        try:
+            access().create_support_request(
+                int(item["telegram_id"]), "", "", item["text"], category_labels.get(item["category"], "other")
+            )
+            await asyncio.to_thread(remote.complete_website_support_request, owner_id, item["id"], "applied")
+        except Exception as error:
+            logging.exception("Не удалось импортировать обращение с сайта %s", item.get("id"))
+            try:
+                await asyncio.to_thread(remote.complete_website_support_request, owner_id, item["id"], "failed", type(error).__name__)
+            except RuntimeError:
+                logging.exception("Не удалось отметить ошибку обращения с сайта")
+
+
 async def sync_admin_users_snapshot(context: ContextTypes.DEFAULT_TYPE) -> None:
     configured_id = os.environ.get("ADMIN_TELEGRAM_USER_ID", "")
     remote = remote_favorites()
@@ -222,6 +266,7 @@ async def admin_catalog_sync_job(context: ContextTypes.DEFAULT_TYPE) -> None:
     if configured_id.isdigit():
         await apply_admin_catalog_operations(int(configured_id))
         await apply_admin_user_operations(int(configured_id), context.bot)
+        await apply_website_support_requests(int(configured_id), context.bot)
         await sync_admin_users_snapshot(context)
 
 
@@ -256,6 +301,10 @@ async def sync_public_catalog_snapshot() -> bool:
     except RuntimeError:
         logging.exception("Не удалось быстро синхронизировать публичный каталог")
         return False
+
+
+async def sync_public_catalog_snapshot_job(_context: ContextTypes.DEFAULT_TYPE) -> None:
+    await sync_public_catalog_snapshot()
 
 
 async def publish_website_catalog() -> None:
@@ -406,13 +455,6 @@ def generation_keyboard(can_generate=False, trial_available=False):
     rows = []
     if can_generate:
         rows.append([InlineKeyboardButton("✨ Создать 3 AI-идеи", callback_data="generate:run")])
-    else:
-        rows.extend([
-            [InlineKeyboardButton("📦 Купить пакет", callback_data="billing:package")],
-            [InlineKeyboardButton("📅 Купить подписку", callback_data="billing:subscription")],
-        ])
-        if trial_available:
-            rows.append([InlineKeyboardButton("🎁 Пробный пакет · 2 генерации", callback_data="billing:trial")])
     rows.extend([
         [InlineKeyboardButton("🧹 Очистить мудборд", callback_data="generate:clear")],
         [InlineKeyboardButton("🏠 Меню", callback_data="menu")],
@@ -700,12 +742,16 @@ async def menu_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def ideas_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await website_generation_access(update.effective_user.id):
+        await update.message.reply_text("Для AI-генерации нужен активный пакет или подписка. Оформи их на сайте: " + WEB_CATALOG_URL)
+        return
     context.user_data["generation_active"] = True
     context.user_data["generation_references"] = []
     context.user_data["generation_preferences"] = ""
     await update.message.reply_text(
         "Отправь от 1 до 6 фото: это могут быть ногти, палитры, одежда, интерьеры или любой мудборд вайба. "
-        "Можно добавить пожелание в подписи к фото. Когда закончишь — нажми «Создать 3 AI-идеи».",
+        "Можно добавить пожелание в подписи к фото. Когда закончишь — нажми «Создать 3 AI-идеи».\n\n"
+        "Пакет или подписку для генераций можно оформить только на сайте: " + WEB_CATALOG_URL,
         reply_markup=generation_keyboard(trial_available=trial_available(update.effective_user.id)),
     )
 
@@ -986,6 +1032,7 @@ async def receive_support_message(update: Update, context: ContextTypes.DEFAULT_
             return
         catalog().update_design(design_id, {field: value}, editor_id=update.effective_user.id, reason=f"пошаговое редактирование: {label}")
         card = catalog().get_design(design_id)
+        context.user_data["card_edit_dirty"] = True
         if card["status"] == "опубликован":
             schedule_catalog_publish(context)
         await update.message.reply_text(f"✅ {label} обновлено.\n\n{editor_text(card, step)}", parse_mode=ParseMode.MARKDOWN, reply_markup=editor_keyboard(design_id, step))
@@ -1050,7 +1097,26 @@ async def catalog_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await show_catalog(update, context, 0)
 
 
+async def website_generation_access(user_id: int) -> bool:
+    remote = remote_billing()
+    if not remote:
+        return False
+    try:
+        return await asyncio.to_thread(remote.available, user_id)
+    except RuntimeError:
+        logging.exception("Не удалось проверить AI-доступ пользователя %s на сайте", user_id)
+        return False
+
+
 async def begin_generation(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    has_access = await website_generation_access(update.effective_user.id)
+    if not has_access:
+        await _replace_with_text(
+            update.callback_query,
+            "Для AI-генерации нужен активный пакет или подписка. Оформи их на сайте: " + WEB_CATALOG_URL,
+            generation_keyboard(False),
+        )
+        return
     context.user_data["generation_active"] = True
     context.user_data["generation_references"] = []
     context.user_data["generation_preferences"] = ""
@@ -1182,36 +1248,59 @@ async def _send_generation_album_confirmation(context, message, album_key, user_
 
 async def run_generation(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
+    if not _begin_operation(context, f"generation:{user_id}"):
+        await update.callback_query.answer("Генерация уже выполняется.", show_alert=True)
+        return
     try:
-        consumption_token = billing().consume(user_id)
-    except ValueError:
-        await update.callback_query.answer("Нужен активный пакет или подписка. Можно один раз получить пробный пакет на 2 генерации.", show_alert=True)
-        await _replace_with_text(update.callback_query, "Для создания идей выбери пакет, подписку или получи пробный пакет на 2 генерации.", generation_keyboard(False, trial_available(user_id)))
-        return
-    references = context.user_data.get("generation_references", [])
-    if not references:
-        billing().refund_consumption(consumption_token)
-        await update.callback_query.answer("Сначала добавь хотя бы одно фото мудборда.", show_alert=True)
-        return
-    operation_id = uuid.uuid4().hex
-    try:
-        await update.callback_query.answer("Генерация запущена. Это не больше пяти минут.")
-        status = await _replace_with_text(update.callback_query, AI_PROGRESS_MESSAGES["generation"], generation_keyboard())
-        output_dir = GENERATIONS_ROOT / str(update.effective_user.id) / uuid.uuid4().hex
-        generated = await asyncio.to_thread(NailIdeaGenerator().generate, references, output_dir, context.user_data.get("generation_preferences", ""))
-    except Exception as error:
-        billing().refund_consumption(consumption_token)
-        logging.exception("AI-генерация не удалась; операция %s", operation_id)
-        await notify_owner_of_technical_failure("ai_generation", operation_id, error)
-        await status.edit_text(f"Генерация не удалась: {error}", reply_markup=generation_keyboard(billing().available(update.effective_user.id) > 0, trial_available(update.effective_user.id)))
-        return
-    context.user_data.pop("generation_active", None)
-    context.user_data.pop("generation_references", None)
-    context.user_data.pop("generation_preferences", None)
-    await status.edit_text("Готово: 3 AI-концепта по мудборду. Это идеи для вдохновения — мастер может адаптировать их под реальную технику.", reply_markup=menu_keyboard(user_role(update.effective_user.id)))
-    for index, image in enumerate(generated, start=1):
-        with image.open("rb") as photo:
-            await status.chat.send_photo(InputFile(photo, filename=image.name), caption=f"✨ AI-концепт {index}/3")
+        try:
+            remote = remote_billing()
+            if not remote:
+                raise RuntimeError("Синхронизация доступа к сайту не настроена")
+            consumption_token = await asyncio.to_thread(remote.consume, user_id)
+        except RuntimeError:
+            await update.callback_query.answer("Нужен активный пакет или подписка. Оформи их на сайте.", show_alert=True)
+            await _replace_with_text(update.callback_query, "Для AI-генерации нужен активный пакет или подписка. Оформи их на сайте: " + WEB_CATALOG_URL, generation_keyboard(False))
+            return
+        references = context.user_data.get("generation_references", [])
+        if not references:
+            await asyncio.to_thread(remote.refund, user_id, consumption_token)
+            await update.callback_query.answer("Сначала добавь хотя бы одно фото мудборда.", show_alert=True)
+            return
+        operation_id = uuid.uuid4().hex
+        try:
+            await update.callback_query.answer("Генерация запущена. Это не больше пяти минут.")
+            status = await _replace_with_text(update.callback_query, AI_PROGRESS_MESSAGES["generation"], generation_keyboard())
+            output_dir = GENERATIONS_ROOT / str(update.effective_user.id) / uuid.uuid4().hex
+            generated = await asyncio.to_thread(NailIdeaGenerator().generate_with_report, references, output_dir, context.user_data.get("generation_preferences", ""))
+        except Exception as error:
+            await asyncio.to_thread(remote.refund, user_id, consumption_token)
+            logging.exception("AI-генерация не удалась; операция %s", operation_id)
+            await notify_owner_of_technical_failure("ai_generation", operation_id, error)
+            await status.edit_text(f"Генерация не удалась: {error}", reply_markup=generation_keyboard(billing().available(update.effective_user.id) > 0, trial_available(update.effective_user.id)))
+            return
+        context.user_data.pop("generation_active", None)
+        context.user_data.pop("generation_references", None)
+        context.user_data.pop("generation_preferences", None)
+        images: list[Path] = generated["images"]
+        failed_count: int = generated["failed"]
+        # Partial refund is not supported by the billing API: a partially
+        # successful generation counts as completed, the user is told honestly.
+        await asyncio.to_thread(remote.complete, user_id, consumption_token)
+        if failed_count:
+            logging.warning("AI-генерация частично успешна (%s/%s); операция %s", len(images), len(images) + failed_count, operation_id)
+            await notify_owner_of_technical_failure("ai_generation partial", operation_id, RuntimeError(f"Не удалось создать {failed_count} из 3 идей"))
+        await status.edit_text(
+            f"Готово: {len(images)} AI-концепта по мудборду. Это идеи для вдохновения — мастер может адаптировать их под реальную технику.",
+            reply_markup=menu_keyboard(user_role(update.effective_user.id)),
+        )
+        total = len(images) + failed_count
+        for index, image in enumerate(images, start=1):
+            with image.open("rb") as photo:
+                await status.chat.send_photo(InputFile(photo, filename=image.name), caption=f"✨ AI-концепт {index}/{total}")
+        if failed_count:
+            await status.chat.send_message(f"⚠️ Не удалось создать {failed_count} из 3 идей, остальные — выше.", reply_markup=menu_keyboard(user_role(update.effective_user.id)))
+    finally:
+        _end_operation(context, f"generation:{user_id}")
 
 
 async def clear_generation(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1529,11 +1618,18 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await begin_generation(update, context)
         return
     if data == "billing:trial":
-        if not billing().ensure_trial(update.effective_user.id):
-            await query.answer("Пробный пакет уже был получен.", show_alert=True)
+        operation = f"trial:{update.effective_user.id}"
+        if not _begin_operation(context, operation):
+            await query.answer("Пробный пакет уже оформляется.", show_alert=True)
             return
-        await query.answer("Пробный пакет активирован: 2 генерации.", show_alert=True)
-        await begin_generation(update, context)
+        try:
+            if not billing().ensure_trial(update.effective_user.id):
+                await query.answer("Пробный пакет уже был получен.", show_alert=True)
+                return
+            await query.answer("Пробный пакет активирован: 2 генерации.", show_alert=True)
+            await begin_generation(update, context)
+        finally:
+            _end_operation(context, operation)
         return
     if data == "billing:packages":
         await show_billing(update, context, "package")
@@ -1543,7 +1639,14 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if data.startswith("billing:buy:"):
         _, _, order_type, name = data.split(":", 3)
-        await create_payment_invoice(update, context, order_type, name)
+        operation = f"payment:{update.effective_user.id}:{order_type}:{name}"
+        if not _begin_operation(context, operation):
+            await query.answer("Счёт уже создаётся.", show_alert=True)
+            return
+        try:
+            await create_payment_invoice(update, context, order_type, name)
+        finally:
+            _end_operation(context, operation)
         return
     if data == "support:start":
         await begin_support(update, context)
@@ -1578,11 +1681,14 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if data.startswith("card:editdone:") or data.startswith("card:editcancel:"):
         design_id = int(data.split(":")[2])
+        dirty = context.user_data.pop("card_edit_dirty", False)
         context.user_data.pop("card_edit_field", None)
         card = catalog().get_design(design_id)
         if not access().has_permission(update.effective_user.id, "catalog_manage") or not card:
             await query.answer("Карточка не найдена или недостаточно прав.", show_alert=True)
             return
+        if dirty and card["status"] == "опубликован":
+            schedule_catalog_publish(context)
         await _replace_with_text(query, f"✅ Редактирование карточки №{design_id} завершено.", card_management_keyboard(design_id))
         return
     if data.startswith("card:edit:"):
@@ -1596,26 +1702,42 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if data.startswith("card:delete:"):
         design_id = int(data.split(":")[2])
-        if not access().has_permission(update.effective_user.id, "catalog_manage") or not catalog().get_design(design_id):
-            await query.answer("Карточка не найдена или недостаточно прав.", show_alert=True)
+        operation = f"delete:{design_id}"
+        if not _begin_operation(context, operation):
+            await query.answer("Удаление уже выполняется.", show_alert=True)
             return
-        catalog().delete_design(design_id)
-        schedule_admin_card_removal(context, update.effective_user.id, design_id)
-        schedule_catalog_publish(context)
-        await _replace_with_text(query, f"✅ Карточка №{design_id} удалена.", menu_keyboard(user_role(update.effective_user.id)))
+        try:
+            if not access().has_permission(update.effective_user.id, "catalog_manage") or not catalog().get_design(design_id):
+                await query.answer("Карточка не найдена или недостаточно прав.", show_alert=True)
+                return
+            if not catalog().delete_design(design_id):
+                await query.answer("Карточка уже удалена.", show_alert=True)
+                return
+            schedule_admin_card_removal(context, update.effective_user.id, design_id)
+            schedule_catalog_publish(context)
+            await _replace_with_text(query, f"✅ Карточка №{design_id} удалена.", menu_keyboard(user_role(update.effective_user.id)))
+        finally:
+            _end_operation(context, operation)
         return
     if data.startswith("card:publish:"):
         design_id = int(data.split(":")[2])
-        if not access().has_permission(update.effective_user.id, "catalog_manage"):
-            await query.answer("Недостаточно прав.", show_alert=True)
+        operation = f"publish:{design_id}"
+        if not _begin_operation(context, operation):
+            await query.answer("Публикация уже выполняется.", show_alert=True)
             return
         try:
-            catalog().publish_design(design_id)
-        except ValueError as error:
-            await query.answer(str(error), show_alert=True)
-            return
-        schedule_catalog_publish(context)
-        await _replace_with_text(query, f"✅ Карточка №{design_id} опубликована.", menu_keyboard(user_role(update.effective_user.id)))
+            if not access().has_permission(update.effective_user.id, "catalog_manage"):
+                await query.answer("Недостаточно прав.", show_alert=True)
+                return
+            try:
+                catalog().publish_design(design_id)
+            except ValueError as error:
+                await query.answer(str(error), show_alert=True)
+                return
+            schedule_catalog_publish(context)
+            await _replace_with_text(query, f"✅ Карточка №{design_id} опубликована.", menu_keyboard(user_role(update.effective_user.id)))
+        finally:
+            _end_operation(context, operation)
         return
     if data.startswith("support:category:"):
         await choose_support_category(update, context, data.split(":", 2)[2])
@@ -1652,13 +1774,20 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if data.startswith("mastercard:publish:"):
         design_id = int(data.split(":")[2])
-        try:
-            catalog().publish_master_draft(design_id, update.effective_user.id)
-        except (PermissionError, ValueError) as error:
-            await query.answer(str(error), show_alert=True)
+        operation = f"publish:{design_id}"
+        if not _begin_operation(context, operation):
+            await query.answer("Публикация уже выполняется.", show_alert=True)
             return
-        schedule_catalog_publish(context)
-        await _replace_with_text(query, "✅ Карточка опубликована в каталоге мастеров.", menu_keyboard(ROLE_MASTER))
+        try:
+            try:
+                catalog().publish_master_draft(design_id, update.effective_user.id)
+            except (PermissionError, ValueError) as error:
+                await query.answer(str(error), show_alert=True)
+                return
+            schedule_catalog_publish(context)
+            await _replace_with_text(query, "✅ Карточка опубликована в каталоге мастеров.", menu_keyboard(ROLE_MASTER))
+        finally:
+            _end_operation(context, operation)
         return
     if data.startswith("mastercard:edit:"):
         design_id = int(data.split(":")[2])
@@ -1676,6 +1805,7 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.answer("Удалить можно только свой черновик.", show_alert=True)
             return
         catalog().update_design(design_id, {"status": "скрыт"})
+        schedule_catalog_publish(context)
         await _replace_with_text(query, "Карточка не опубликована.", menu_keyboard(ROLE_MASTER))
         return
     if data.startswith("upload:start"):
@@ -1758,9 +1888,9 @@ async def post_init(application: Application) -> None:
     await configure_commands(application)
     if application.job_queue:
         application.job_queue.run_repeating(admin_catalog_sync_job, interval=15, first=10, name="admin-catalog-operations")
-        application.create_task(sync_admin_catalog_snapshot(application))
-        application.create_task(sync_admin_users_snapshot(application))
-        application.create_task(sync_public_catalog_snapshot())
+        application.job_queue.run_once(sync_admin_catalog_snapshot, when=0, name="admin-catalog-startup-sync")
+        application.job_queue.run_once(sync_admin_users_snapshot, when=0, name="admin-users-startup-sync")
+        application.job_queue.run_once(sync_public_catalog_snapshot_job, when=0, name="public-catalog-startup-sync")
 
 
 def main():

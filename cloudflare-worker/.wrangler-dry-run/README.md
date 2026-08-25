@@ -1,0 +1,1 @@
+This folder contains the built output assets for the worker "nailmood-api" generated at 2026-08-24T21:53:09.406Z.

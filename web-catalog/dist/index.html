@@ -7,22 +7,96 @@
   <title>Ногти — идеи маникюра</title>
   <link rel="stylesheet" href="styles.css">
 </head>
-<body>
-  <header class="hero"><a class="brand" href="#top">NailMood<span>.</span></a><div class="hero-tools"><p>Идеи, которые хочется сохранить</p><details id="documentsMenu" class="documents-menu"><summary aria-label="Документы">Документы</summary><nav aria-label="Документы"><a href="offer.html">Публичная оферта</a><a href="terms.html">Условия и возврат</a><a href="privacy.html">Обработка данных</a></nav></details></div></header>
-  <main id="top">
-    <section class="intro"><div><p class="eyebrow">КАТАЛОГ ДИЗАЙНОВ</p><h1>Найди своё<br><em>настроение.</em></h1><p class="subtitle">Выбирай по деталям, сохраняй понравившиеся идеи и возвращайся к ним когда захочешь.</p></div><div class="account-tools" aria-label="Личные действия"><button id="favoritesToggle" class="account-action action-favorites" type="button" aria-pressed="false"><span class="action-icon" aria-hidden="true">♡</span><span class="action-copy"><strong>Избранное</strong><small><b id="favoriteCount">0</b> сохранённых идей</small></span></button><button id="collectionsToggle" class="account-action action-collections" type="button"><span class="action-icon" aria-hidden="true">▤</span><span class="action-copy"><strong>Коллекции</strong><small>Собери свою подборку</small></span></button><button id="plansToggle" class="account-action action-plans" type="button"><span class="action-icon" aria-hidden="true">✦</span><span class="action-copy"><strong>Доступ к AI</strong><small>Пакеты и подписки</small></span></button><button id="generationToggle" class="account-action action-generation generation-trigger" type="button" disabled aria-disabled="true"><span class="action-icon" aria-hidden="true">✧</span><span class="action-copy"><strong>Создать идеи</strong><small>Нужен активный пакет или подписка</small></span><span class="action-arrow" aria-hidden="true">↗</span></button><p id="accountStatus" class="account-status"></p></div></section>
-    <section class="catalog-tools" aria-label="Управление каталогом"><div class="catalog-tabs" role="tablist" aria-label="Раздел каталога"><button class="catalog-tab" type="button" data-catalog="ideas" role="tab" aria-selected="true">Идеи</button><button class="catalog-tab" type="button" data-catalog="masters" role="tab" aria-selected="false">Работы мастеров</button></div><label class="catalog-search-label">Поиск по дизайнам<input id="catalogSearch" type="search" autocomplete="off" placeholder="Например: красный квадрат, нюд с сердечками"></label><button id="filtersToggle" class="favorite-view filter-trigger" type="button" aria-haspopup="dialog">Фильтры <b id="activeFilterCount">0</b></button><div id="activeFilters" class="active-filters" aria-live="polite"></div></section>
-    <section class="result-bar"><span id="resultCount">Загружаем каталог…</span><button id="collectionViewClear" class="collection-view-clear" type="button" hidden>Все дизайны</button><label>Сортировка <select id="sort"><option value="random" selected>Случайный порядок</option><option value="new">Сначала новые</option><option value="title">По названию</option></select></label></section>
+<body id="top">
+  <div class="shell">
+    <header class="topbar" id="topbar">
+      <div class="topbar-row">
+        <button id="menuToggle" class="icon-btn" type="button" aria-label="Открыть меню"><span class="burger"><i></i><i></i><i></i></span></button>
+        <a class="logo" href="#top">NailMood<sup>+</sup></a>
+        <button id="favoritesTop" class="icon-btn ghost" type="button" aria-label="Избранное">♡</button>
+      </div>
+      <div class="search-row">
+        <label class="search-pill">
+          <span aria-hidden="true">🔍</span>
+          <input id="catalogSearch" type="search" autocomplete="off" placeholder="Поиск дизайна...">
+          <button id="filtersToggle" class="filter-orb" type="button" aria-haspopup="dialog" aria-label="Фильтры">⇳<b id="activeFilterCount" class="filter-count" hidden>0</b></button>
+        </label>
+      </div>
+      <div class="tabs-row">
+        <button class="tab-pill on" type="button">Для вас</button>
+        <button class="tab-pill" type="button">Популярное</button>
+        <button class="tab-pill" type="button">Новое</button>
+        <button class="tab-pill" type="button">Френч</button>
+        <button class="tab-pill" type="button">Хром</button>
+        <button class="tab-pill" type="button">3D</button>
+      </div>
+    </header>
+
+    <main id="main">
+    <section id="activeFilters" class="active-filters" aria-live="polite"></section>
+    <section class="result-bar"><span id="resultCount">Загружаем каталог…</span><button id="collectionViewClear" class="collection-view-clear" type="button" hidden>Все дизайны</button><label class="sort-mini">Сортировка <select id="sort"><option value="random" selected>Случайный</option><option value="new">Новое</option><option value="title">А–Я</option></select></label></section>
     <section id="cards" class="cards" aria-live="polite"></section>
   </main>
-  <dialog id="filtersDialog" aria-labelledby="filtersTitle"><div class="filters-header"><button id="closeFilters" class="back-to-catalog" type="button">← Каталог</button><button id="closeFiltersIcon" class="dialog-close" type="button" aria-label="Закрыть">×</button></div><div class="dialog-content filters-dialog"><p class="meta">ПОДБОР ДИЗАЙНА</p><h2 id="filtersTitle">Фильтры</h2><label class="filter-search-label">Найти фильтр или значение<input id="filterSearch" type="search" autocomplete="off" placeholder="Например: красный, френч, миндаль"></label><div id="filterGroups"></div><div class="dialog-actions"><button id="clearFilters" class="filter-clear" type="button" formnovalidate>Сбросить всё</button><button id="applyFilters" class="favorite-view" type="button">Показать дизайны</button></div></div></dialog>
+<section id="profilePage" class="page" hidden>
+      <div class="page-head"><button class="icon-btn back-btn" type="button" data-back>←</button><h2 class="page-title">Профиль</h2></div>
+      <div id="profileEntitlements" class="profile-entitlements account-status" aria-live="polite">Загружаем данные…</div>
+      <button id="openPlansFromProfile" class="favorite-view profile-plans-btn" type="button">Пакеты и подписки</button>
+    </section>
+
+    <section id="supportPage" class="page" hidden>
+      <div class="page-head"><button class="icon-btn back-btn" type="button" data-back>←</button><h2 class="page-title">Поддержка</h2></div>
+      <div id="supportCategories" class="support-cats">
+        <button class="support-cat" type="button" data-cat="generation"><span>✨</span>Генерация</button>
+        <button class="support-cat" type="button" data-cat="catalog"><span>📚</span>Каталог</button>
+        <button class="support-cat" type="button" data-cat="payment"><span>💳</span>Оплата</button>
+        <button class="support-cat" type="button" data-cat="other"><span>💬</span>Другое</button>
+      </div>
+      <form id="supportForm" class="support-form" hidden>
+        <p id="supportCatLabel" class="meta"></p>
+        <textarea id="supportText" maxlength="2000" required placeholder="Опиши своё обращение..."></textarea>
+        <button id="supportSubmit" class="favorite-view profile-plans-btn" type="submit">Отправить</button>
+        <p id="supportStatus" class="account-status" aria-live="polite"></p>
+      </form>
+    </section>
+  </div><!-- /shell -->
+
+  <aside id="sideMenu" class="side-menu" hidden>
+    <div class="side-menu-backdrop" data-close-menu></div>
+    <nav class="side-menu-panel" aria-label="Основное меню">
+      <button class="side-close icon-btn" type="button" data-close-menu aria-label="Закрыть меню">×</button>
+      <p class="brand">NailMood<span>.</span></p>
+      <a href="#" data-support-link>✉️ Написать в поддержку</a>
+      <details id="documentsMenu" class="documents-menu">
+        <summary aria-label="Документы">📄 Документы</summary>
+        <a href="offer.html">Публичная оферта</a>
+        <a href="terms.html">Условия и возврат</a>
+        <a href="privacy.html">Обработка данных</a>
+      </details>
+      <p id="accountStatus" class="account-status"></p>
+    </nav>
+  </aside>
+
+  <nav class="dock" role="navigation" aria-label="Навигация">
+    <button id="homeDock" class="dock-item act" type="button"><span class="di-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 10.5 12 3l9 7.5"/><path d="M5.5 9v11h13V9"/></svg></span><span class="di-label">Главная</span></button>
+    <button id="mastersDock" class="dock-item" type="button" aria-pressed="false"><span class="di-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.5c2 0 3.5 1.5 3.5 3.5 0 2-1.5 3-1.5 4.5h-4C10 10 8.5 9 8.5 7c0-2 1.5-3.5 3.5-3.5Z"/><path d="M10 11.5h4l1 6a3 3 0 0 1-6 0l1-6Z"/></svg></span><span class="di-label">Мастера</span></button>
+    <button id="generationToggle" class="dock-center generation-trigger" type="button" disabled aria-disabled="true" aria-label="AI генерация"><span>✦</span></button>
+    <button id="favoritesDock" class="dock-item" type="button" aria-pressed="false"><span class="di-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20s-7.5-4.6-7.5-10A4.5 4.5 0 0 1 12 7.6 4.5 4.5 0 0 1 19.5 10c0 5.4-7.5 10-7.5 10Z"/></svg><b id="favoriteCountBadge" class="fav-badge" hidden>0</b></span><span class="di-label">Избранное</span></button>
+    <button id="profileDock" class="dock-item" type="button"><span class="di-icon"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="3.5"/><path d="M4.5 20c1.5-3.5 4.2-5 7.5-5s6 1.5 7.5 5"/></svg></span><span class="di-label">Профиль</span></button>
+  </nav>
+  <button id="scrollTopBtn" class="mini-up" type="button" aria-label="Наверх или показать поиск">↑</button>
+
   <dialog id="collectionsDialog" aria-labelledby="collectionsTitle"><button id="closeCollections" class="dialog-close" type="button" aria-label="Закрыть">×</button><div class="dialog-content"><p class="meta">ЛИЧНОЕ</p><h2 id="collectionsTitle">Коллекции</h2><div id="collectionsList" class="collections-list"></div><form id="collectionForm" class="collection-form"><input id="collectionName" maxlength="80" required placeholder="Название коллекции"><button type="submit">Создать</button></form></div></dialog>
+  <dialog id="filtersDialog" aria-labelledby="filtersTitle"><div class="filters-header"><button id="closeFilters" class="back-to-catalog" type="button">← Каталог</button><button id="closeFiltersIcon" class="dialog-close" type="button" aria-label="Закрыть">×</button></div><div class="dialog-content filters-dialog"><p class="meta">ПОДБОР ДИЗАЙНА</p><h2 id="filtersTitle">Фильтры</h2><label class="filter-search-label">Найти фильтр или значение<input id="filterSearch" type="search" autocomplete="off" placeholder="Например: красный, френч, миндаль"></label><div id="filterGroups"></div><div class="dialog-actions"><button id="clearFilters" class="filter-clear" type="button" formnovalidate>Сбросить всё</button><button id="applyFilters" class="favorite-view" type="button">Показать дизайны</button></div></div></dialog>
+
   <dialog id="generationDialog" aria-labelledby="generationTitle"><button id="closeGeneration" class="dialog-close" type="button" aria-label="Закрыть">×</button><div class="dialog-content"><p class="meta">AI-КОНЦЕПТЫ</p><h2 id="generationTitle">Создать идеи</h2><p>Выбери до шести фото ногтей или мудборда. После закрытия страницы результаты не сохраняются, поэтому их можно скачать.</p><form id="generationForm" class="generation-form"><label>Референсы<input id="generationFiles" type="file" accept="image/jpeg,image/png,image/webp" multiple required></label><p id="generationFileStatus" class="account-status"></p><label>Пожелание<textarea id="generationPreferences" maxlength="400" placeholder="Например: короткая миндальная форма, сделать ярче"></textarea></label><button id="generationSubmit" class="favorite-view" type="submit">Создать 3 AI-идеи</button><p id="generationStatus" class="account-status" aria-live="polite"></p></form><div id="generationResults" class="generation-results" aria-live="polite"></div></div></dialog>
+
   <dialog id="generationImageDialog" class="generation-image-dialog" aria-label="Сгенерированная идея"><button id="closeGenerationImage" class="dialog-close" type="button" aria-label="Закрыть">×</button><img id="generationImage" alt=""><a id="generationImageDownload" class="favorite-view" download>Скачать</a></dialog>
 
-  <dialog id="plansDialog" aria-labelledby="plansTitle"><button id="closePlans" class="dialog-close" type="button" aria-label="Закрыть">×</button><div class="dialog-content"><p class="meta">ДОСТУП К ГЕНЕРАЦИЯМ</p><h2 id="plansTitle">Пакеты и подписки</h2><p>Каждый пользователь может один раз получить пробный пакет на 2 генерации. Для дальнейших AI-концептов нужен пакет или подписка. Скидка мастера применяется после подтверждения роли.</p><p id="masterDiscountNotice" class="account-status" hidden>Для этого аккаунта применена скидка мастера.</p><div class="plans-grid"><article class="plan plan-featured"><h3>Пробный</h3><p>2 генерации · один раз · 3 дня</p><strong>0 ₽</strong><button class="favorite-view plan-select" type="button" data-plan="trial">Получить пробный пакет</button></article><article class="plan"><h3>Старт</h3><p>5 генераций · 3 дня</p><strong data-price-user="35" data-price-master="20">35 ₽</strong><small>Цена для пользователей</small><button class="favorite-view plan-select" type="button" data-plan="package-starter">Выбрать пакет</button></article><article class="plan"><h3>Любитель</h3><p>10 генераций · 3 дня</p><strong data-price-user="50" data-price-master="35">50 ₽</strong><small>Цена для пользователей</small><button class="favorite-view plan-select" type="button" data-plan="package-fan">Выбрать пакет</button></article><article class="plan"><h3>Start</h3><p>5 генераций в день · 30 дней</p><strong data-price-user="149" data-price-master="110">149 ₽</strong><small>Цена для пользователей</small><button class="favorite-view plan-select" type="button" data-plan="subscription-start">Выбрать подписку</button></article><article class="plan"><h3>Pro</h3><p>8 генераций в день · 30 дней</p><strong data-price-user="199" data-price-master="149">199 ₽</strong><small>Цена для пользователей</small><button class="favorite-view plan-select" type="button" data-plan="subscription-pro">Выбрать подписку</button></article><article class="plan"><h3>Premium</h3><p>11 генераций в день · 30 дней</p><strong data-price-user="259" data-price-master="205">259 ₽</strong><small>Цена для пользователей</small><button class="favorite-view plan-select" type="button" data-plan="subscription-premium">Выбрать подписку</button></article></div><a class="plan-details" href="terms.html">Подробнее об условиях, сроках и возврате</a><p id="planStatus" class="account-status" aria-live="polite"></p></div></dialog>
+  <dialog id="plansDialog" aria-labelledby="plansTitle"><button id="closePlans" class="dialog-close" type="button" aria-label="Закрыть">×</button><div class="dialog-content"><p class="meta">ДОСТУП К ГЕНЕРАЦИЯМ</p><h2 id="plansTitle">Пакеты и подписки</h2><p>Каждый пользователь может один раз получить пробный пакет на 2 генерации. Для дальнейших AI-концептов нужен пакет или подписка. Скидка мастера применяется после подтверждения роли.</p><p id="planStatus" class="account-status" aria-live="polite"></p><p id="masterDiscountNotice" class="account-status" hidden>Для этого аккаунта применена скидка мастера.</p><div class="plans-grid"><article class="plan plan-featured"><h3>Пробный</h3><p>2 генерации · один раз · 3 дня</p><strong>0 ₽</strong><button class="favorite-view plan-select" type="button" data-plan="trial">Получить пробный пакет</button></article><article class="plan"><h3>Старт</h3><p>5 генераций · 3 дня</p><strong data-price-user="35" data-price-master="25">35 ₽</strong><small>Цена для пользователей</small><button class="favorite-view plan-select" type="button" data-plan="package-starter">Выбрать пакет</button></article><article class="plan"><h3>Любитель</h3><p>10 генераций · 3 дня</p><strong data-price-user="50" data-price-master="35">50 ₽</strong><small>Цена для пользователей</small><button class="favorite-view plan-select" type="button" data-plan="package-fan">Выбрать пакет</button></article><article class="plan"><h3>Start</h3><p>5 генераций в день · 30 дней</p><strong data-price-user="149" data-price-master="99">149 ₽</strong><small>Цена для пользователей</small><button class="favorite-view plan-select" type="button" data-plan="subscription-start">Выбрать подписку</button></article><article class="plan"><h3>Pro</h3><p>8 генераций в день · 30 дней</p><strong data-price-user="199" data-price-master="139">199 ₽</strong><small>Цена для пользователей</small><button class="favorite-view plan-select" type="button" data-plan="subscription-pro">Выбрать подписку</button></article><article class="plan"><h3>Premium</h3><p>11 генераций в день · 30 дней</p><strong data-price-user="259" data-price-master="179">259 ₽</strong><small>Цена для пользователей</small><button class="favorite-view plan-select" type="button" data-plan="subscription-premium">Выбрать подписку</button></article></div><p>Подробнее об условиях, сроках и возврате</p></div></dialog>
+
+  <dialog id="designDialog" class="design-sheet" aria-labelledby="dialogTitle"><button id="closeDialog" class="dialog-close" type="button" aria-label="Закрыть">×</button><div class="dialog-grid"><div class="dialog-image"><img id="dialogImage" alt=""></div><div class="dialog-content"><p id="dialogMeta" class="meta"></p><h2 id="dialogTitle"></h2><p id="dialogDescription"></p><dl id="dialogDetails" class="details"></dl><section class="similar-section" aria-labelledby="similarTitle"><h3 id="similarTitle">Похожие дизайны</h3><div id="dialogSimilar" class="similar-designs"></div></section><button id="dialogFavorite" class="fav-heart" type="button" aria-label="Добавить в избранное"><svg class="heart-svg" width="44" height="44" viewBox="0 0 24 24"><path class="heart-path" d="M12 21C7 16.5 3 13.2 3 8.9 3 6.1 5.2 4 7.9 4c1.6 0 3.1.8 4.1 2.1C13 4.8 14.5 4 16.1 4 18.8 4 21 6.1 21 8.9c0 4.3-4 7.6-9 12.1z"/></svg><span class="fav-hint">В избранное</span></button><button id="dialogAddToCollection" class="favorite-view collection-open" type="button">＋ Добавить в коллекцию</button></div></div></dialog>
+
   <template id="cardTemplate"><article class="card"><button class="card-open" type="button"><div class="picture"><img loading="lazy" alt=""></div><div class="card-body"><p class="meta card-number"></p><h2></h2><p class="description"></p><div class="tags"></div></div></button><button class="heart" type="button" aria-label="Добавить в избранное">♡</button></article></template>
-  <dialog id="designDialog" aria-labelledby="dialogTitle"><button id="closeDialog" class="dialog-close" type="button" aria-label="Закрыть">×</button><div class="dialog-grid"><div class="dialog-image"><img id="dialogImage" alt=""></div><div class="dialog-content"><p id="dialogMeta" class="meta"></p><h2 id="dialogTitle"></h2><p id="dialogDescription"></p><dl id="dialogDetails" class="details"></dl><section class="similar-section" aria-labelledby="similarTitle"><h3 id="similarTitle">Похожие дизайны</h3><div id="dialogSimilar" class="similar-designs"></div></section><button id="dialogFavorite" class="favorite-view" type="button">♡ В избранное</button><label class="collection-picker">Добавить в коллекцию<select id="dialogCollection"><option value="">Выбери коллекцию</option></select></label></div></div></dialog>
   <footer>Сохраняй идеи — воплощай по-своему. <span>AI-концепты и фото в каталоге имеют указанное происхождение.</span><nav class="footer-links" aria-label="Документы"><a href="terms.html">Условия и возврат</a><a href="offer.html">Публичная оферта</a><a href="privacy.html">Обработка данных</a></nav></footer>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <script src="app.js"></script>

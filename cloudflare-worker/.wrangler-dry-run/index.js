@@ -1,0 +1,726 @@
+var __defProp = Object.defineProperty;
+var __name = (target, value) => __defProp(target, "name", { value, configurable: true });
+
+// src/index.js
+import { randomUUID } from "node:crypto";
+var CORS_HEADERS = {
+  // Authentication is carried in a request header, never a browser cookie.
+  "access-control-allow-origin": "*",
+  "access-control-allow-headers": "authorization, content-type, x-telegram-init-data",
+  "access-control-allow-methods": "GET, POST, OPTIONS"
+};
+var json = /* @__PURE__ */ __name((data, status = 200) => new Response(JSON.stringify(data), {
+  status,
+  headers: { "content-type": "application/json", ...CORS_HEADERS }
+}), "json");
+var PRODUCTS = {
+  "package-starter": { type: "package", name: "\u0421\u0442\u0430\u0440\u0442", amountMinor: 3500, masterAmountMinor: 2500, generations: 5 },
+  "package-fan": { type: "package", name: "\u041B\u044E\u0431\u0438\u0442\u0435\u043B\u044C", amountMinor: 5e3, masterAmountMinor: 3500, generations: 10 },
+  "subscription-start": { type: "subscription", name: "Start", amountMinor: 14900, masterAmountMinor: 9900, generations: 5 },
+  "subscription-pro": { type: "subscription", name: "Pro", amountMinor: 19900, masterAmountMinor: 13900, generations: 8 },
+  "subscription-premium": { type: "subscription", name: "Premium", amountMinor: 25900, masterAmountMinor: 17900, generations: 11 }
+};
+async function productForUser(db, telegramId, productId) {
+  const product = PRODUCTS[productId];
+  if (!product) throw new Error("Unknown product");
+  const user = await db.prepare("SELECT id, role FROM users WHERE telegram_id=?").bind(telegramId).first();
+  if (!user) throw new Error("Unknown user");
+  return { userId: user.id, ...product, amountMinor: user.role === "master" ? product.masterAmountMinor : product.amountMinor };
+}
+__name(productForUser, "productForUser");
+async function createYooKassaPayment(db, input, config) {
+  const product = await productForUser(db, input.telegramId, input.productId);
+  if (!config.shopId || !config.secretKey) throw new Error("YooKassa is not configured");
+  const existing = await db.prepare("SELECT id,checkout_url FROM orders WHERE user_id=? AND product_type=? AND product_name=? AND provider='yookassa' AND status='pending' ORDER BY created_at DESC LIMIT 1").bind(product.userId, product.type, product.name).first();
+  if (existing?.checkout_url) return { orderId: existing.id, paymentUrl: existing.checkout_url };
+  const orderId = randomUUID();
+  const amount = (product.amountMinor / 100).toFixed(2);
+  const idempotenceKey = randomUUID();
+  await db.prepare("INSERT INTO orders (id,user_id,product_type,product_name,amount_minor,currency,provider,idempotency_key) VALUES (?,?,?,?,?,?,?,?)").bind(orderId, product.userId, product.type, product.name, product.amountMinor, "RUB", "yookassa", idempotenceKey).run();
+  const body = {
+    amount: { value: amount, currency: "RUB" },
+    capture: true,
+    confirmation: { type: "redirect", return_url: config.returnUrl },
+    description: `NailMood ${product.name}`,
+    metadata: { order_id: orderId, product_id: input.productId }
+  };
+  const fetcher = config.fetcher || fetch;
+  const response = await fetcher("https://api.yookassa.ru/v3/payments", {
+    method: "POST",
+    headers: {
+      Authorization: `Basic ${btoa(`${config.shopId}:${config.secretKey}`)}`,
+      "Idempotence-Key": idempotenceKey,
+      "Content-Type": "application/json"
+    },
+    body: JSON.stringify(body)
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok || !payload.id || !payload.confirmation?.confirmation_url) throw new Error("YooKassa payment creation failed");
+  await db.prepare("UPDATE orders SET provider_payment_id=?,checkout_url=? WHERE id=? AND status='pending'").bind(payload.id, payload.confirmation.confirmation_url, orderId).run();
+  return { orderId, paymentUrl: payload.confirmation.confirmation_url };
+}
+__name(createYooKassaPayment, "createYooKassaPayment");
+async function handleYooKassaWebhook(db, request, config) {
+  let notification;
+  try {
+    notification = await request.json();
+  } catch {
+    return json({ error: "bad request" }, 400);
+  }
+  const paymentId = notification?.object?.id;
+  if (!paymentId || notification.event !== "payment.succeeded") return json({ ok: true });
+  const fetcher = config.fetcher || fetch;
+  const response = await fetcher(`https://api.yookassa.ru/v3/payments/${encodeURIComponent(paymentId)}`, {
+    headers: { Authorization: `Basic ${btoa(`${config.shopId}:${config.secretKey}`)}` }
+  });
+  const payment = await response.json().catch(() => ({}));
+  if (!response.ok || payment.id !== paymentId || payment.status !== "succeeded") return json({ error: "payment not confirmed" }, 409);
+  const order = await db.prepare("SELECT orders.*, users.telegram_id FROM orders JOIN users ON users.id=orders.user_id WHERE provider='yookassa' AND provider_payment_id=?").bind(paymentId).first();
+  if (!order) return json({ error: "order not found" }, 404);
+  if (payment.metadata?.order_id !== order.id) return json({ error: "order mismatch" }, 409);
+  if (order.status === "paid") return json({ ok: true });
+  const paidMinor = Math.round(Number(payment.amount?.value) * 100);
+  if (order.status !== "pending" || !Number.isSafeInteger(paidMinor) || paidMinor !== order.amount_minor || payment.amount?.currency !== order.currency) return json({ error: "amount mismatch" }, 409);
+  const access = entitlementDetails(order);
+  await db.batch([
+    db.prepare("INSERT INTO webhook_events (id,provider,event_type,payload_json) VALUES (?,?,?,?)").bind(`yookassa:${paymentId}`, "yookassa", "payment.succeeded", JSON.stringify({ payment_id: paymentId })),
+    db.prepare("UPDATE orders SET status='paid',paid_at=datetime('now') WHERE id=? AND status='pending'").bind(order.id),
+    db.prepare(`INSERT INTO entitlements (id,user_id,order_id,product_type,product_name,generations_total,generations_remaining,expires_at,source) VALUES (?,?,?,?,?,?,?,${access.expires},?)`).bind(randomUUID(), order.user_id, order.id, order.product_type, order.product_name, access.generations, access.remaining, "yookassa"),
+    db.prepare("INSERT OR IGNORE INTO payment_receipts (order_id,user_id) VALUES (?,?)").bind(order.id, order.user_id),
+    db.prepare("INSERT INTO analytics_events (id,user_id,event_type) VALUES (?,?,?)").bind(randomUUID(), order.user_id, "payment_succeeded")
+  ]);
+  if (config.receiptBotToken && config.receiptOwnerTelegramId) {
+    try {
+      await sendReceiptNotification(config, order);
+    } catch (error) {
+      console.error("receipt notification failed", error?.message || error);
+    }
+  }
+  return json({ ok: true });
+}
+__name(handleYooKassaWebhook, "handleYooKassaWebhook");
+function receiptNotificationText(order) {
+  const identity = order.username ? `@${order.username}` : order.display_name || `Telegram ID ${order.telegram_id || "\u043D\u0435\u0438\u0437\u0432\u0435\u0441\u0442\u0435\u043D"}`;
+  return `\u041E\u043F\u043B\u0430\u0442\u0430 \u043F\u043E\u0434\u0442\u0432\u0435\u0440\u0436\u0434\u0435\u043D\u0430
+\u041A\u043B\u0438\u0435\u043D\u0442\u043A\u0430: ${identity}
+\u0422\u0430\u0440\u0438\u0444: ${order.product_name}
+\u0421\u0443\u043C\u043C\u0430: ${(order.amount_minor / 100).toFixed(2)} ${order.currency || "RUB"}
+\u0417\u0430\u043A\u0430\u0437: ${order.order_id || order.id}`;
+}
+__name(receiptNotificationText, "receiptNotificationText");
+async function sendReceiptNotification(config, order) {
+  const fetcher = config.fetcher || fetch;
+  const chatResponse = await fetcher(`https://api.telegram.org/bot${config.mainBotToken}/getChat?chat_id=${encodeURIComponent(order.telegram_id)}`);
+  const chat = await chatResponse.json().catch(() => ({}));
+  const identity = chat.ok && chat.result ? { ...order, username: chat.result.username, display_name: [chat.result.first_name, chat.result.last_name].filter(Boolean).join(" ") } : order;
+  const response = await fetcher(`https://api.telegram.org/bot${config.receiptBotToken}/sendMessage`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ chat_id: config.receiptOwnerTelegramId, text: receiptNotificationText(identity), reply_markup: { inline_keyboard: [[{ text: "\u041E\u0442\u043F\u0440\u0430\u0432\u0438\u0442\u044C \u0447\u0435\u043A", callback_data: `receipt:send:${order.id}` }]] } })
+  });
+  if (!response.ok) throw new Error(`Telegram receipt notification failed: ${response.status}`);
+}
+__name(sendReceiptNotification, "sendReceiptNotification");
+function entitlementDetails(order) {
+  const generations = order.product_type === "package" ? order.product_name === "\u041B\u044E\u0431\u0438\u0442\u0435\u043B\u044C" ? 10 : 5 : order.product_name === "Premium" ? 11 : order.product_name === "Pro" ? 8 : 5;
+  return {
+    generations,
+    remaining: order.product_type === "package" ? generations : 0,
+    expires: order.product_type === "package" ? "datetime('now','+72 hours')" : "datetime('now','+30 days')"
+  };
+}
+__name(entitlementDetails, "entitlementDetails");
+async function accountSummary(db, userId) {
+  const user = await db.prepare("SELECT role FROM users WHERE id=?").bind(userId).first();
+  const entitlements = await db.prepare("SELECT product_type,product_name,generations_total,generations_remaining,expires_at,created_at FROM entitlements WHERE user_id=? AND (expires_at IS NULL OR expires_at > datetime('now')) ORDER BY created_at DESC").bind(userId).all();
+  const orders = await db.prepare("SELECT product_name,amount_minor,currency,status,paid_at,created_at FROM orders WHERE user_id=? ORDER BY created_at DESC LIMIT 20").bind(userId).all();
+  return { role: user?.role || "user", entitlements: entitlements.results, orders: orders.results };
+}
+__name(accountSummary, "accountSummary");
+async function toggleFavorite(db, userId, designId) {
+  const existing = await db.prepare("SELECT 1 FROM favorites WHERE user_id=? AND design_id=?").bind(userId, designId).first();
+  if (existing) {
+    await db.prepare("DELETE FROM favorites WHERE user_id=? AND design_id=?").bind(userId, designId).run();
+    return { designId, favorite: false };
+  }
+  await db.prepare("INSERT INTO favorites (user_id,design_id) VALUES (?,?)").bind(userId, designId).run();
+  return { designId, favorite: true };
+}
+__name(toggleFavorite, "toggleFavorite");
+async function collectionRows(db, userId) {
+  const result = await db.prepare(
+    "SELECT c.id,c.name,c.created_at,COALESCE(json_group_array(cd.design_id), '[]') AS design_ids FROM collections c LEFT JOIN collection_designs cd ON cd.collection_id=c.id WHERE c.user_id=? GROUP BY c.id ORDER BY c.created_at DESC"
+  ).bind(userId).all();
+  return result.results;
+}
+__name(collectionRows, "collectionRows");
+async function claimTrial(db, userId) {
+  const granted = await db.prepare("INSERT INTO entitlements (id,user_id,product_type,product_name,generations_total,generations_remaining,expires_at,source) SELECT ?,?,'trial','\u041F\u0440\u043E\u0431\u043D\u044B\u0439',2,2,datetime('now','+72 hours'),'trial' WHERE NOT EXISTS (SELECT 1 FROM entitlements WHERE user_id=? AND product_type='trial')").bind(randomUUID(), userId, userId).run();
+  if (!granted.meta?.changes) throw new Error("Trial package unavailable");
+  return db.prepare("SELECT id,generations_remaining,expires_at FROM entitlements WHERE user_id=? AND product_type='trial' ORDER BY created_at DESC LIMIT 1").bind(userId).first();
+}
+__name(claimTrial, "claimTrial");
+function clientIp(request) {
+  return request.headers.get("CF-Connecting-IP") || "unknown";
+}
+__name(clientIp, "clientIp");
+async function enforceRateLimit(db, scope, subject, limit, windowSeconds) {
+  const cutoff = new Date(Date.now() - windowSeconds * 1e3).toISOString().replace("T", " ").replace("Z", "");
+  const recent = await db.prepare("SELECT COUNT(*) AS count FROM request_rate_limits WHERE scope=? AND subject=? AND created_at>=?").bind(scope, subject, cutoff).first();
+  if ((recent?.count || 0) >= limit) return false;
+  await db.prepare("INSERT INTO request_rate_limits (id,scope,subject) VALUES (?,?,?)").bind(randomUUID(), scope, subject).run();
+  return true;
+}
+__name(enforceRateLimit, "enforceRateLimit");
+var rateLimitSubjects = /* @__PURE__ */ __name((request, user) => [`user:${user.telegram_id}`, `ip:${clientIp(request)}`], "rateLimitSubjects");
+var CRITICAL_ALERTS = Object.freeze({
+  generation_failure: { threshold: 3, windowSeconds: 5 * 60, cooldownSeconds: 15 * 60, label: "\u0441\u0431\u043E\u044F \u0433\u0435\u043D\u0435\u0440\u0430\u0446\u0438\u0438" },
+  webhook_failure: { threshold: 1, windowSeconds: 15 * 60, cooldownSeconds: 15 * 60, label: "\u0441\u0431\u043E\u0435 webhook" }
+});
+async function reportCriticalEvent(db, env, kind, details = {}) {
+  const policy = CRITICAL_ALERTS[kind];
+  if (!policy) throw new Error("Unknown critical event");
+  const now = /* @__PURE__ */ new Date();
+  const cutoff = new Date(now.getTime() - policy.windowSeconds * 1e3).toISOString().replace("T", " ").replace("Z", "");
+  await db.prepare("INSERT INTO critical_event_alerts (id,event_type,details_json) VALUES (?,?,?)").bind(randomUUID(), kind, JSON.stringify(details)).run();
+  const recent = await db.prepare("SELECT COUNT(*) AS count FROM critical_event_alerts WHERE event_type=? AND created_at>=?").bind(kind, cutoff).first();
+  if ((recent?.count || 0) < policy.threshold) return false;
+  const cooldown = await db.prepare("SELECT id FROM critical_alert_cooldowns WHERE event_type=? AND alerted_at>=?").bind(kind, new Date(now.getTime() - policy.cooldownSeconds * 1e3).toISOString().replace("T", " ").replace("Z", "")).first();
+  if (cooldown) return false;
+  const ownerId = String(env.ADMIN_TELEGRAM_USER_ID || "");
+  const botToken = String(env.OWNER_ALERT_BOT_TOKEN || env.RECEIPT_BOT_TOKEN || "").trim();
+  if (!/^\d+$/.test(ownerId) || !botToken) {
+    console.error("critical owner alert is not configured", kind);
+    return false;
+  }
+  const provider = details.provider ? ` ${details.provider}` : "";
+  const text = `\u26A0\uFE0F NailMood: ${policy.threshold} ${policy.label}${provider} \u0437\u0430 ${Math.round(policy.windowSeconds / 60)} \u043C\u0438\u043D. \u041F\u0440\u043E\u0432\u0435\u0440\u044C\u0442\u0435 Worker \u0438 \u043F\u043B\u0430\u0442\u0435\u0436\u0438.`;
+  const response = await (env.FETCH || fetch)(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ chat_id: ownerId, text })
+  });
+  if (!response.ok) throw new Error(`Owner alert delivery failed: ${response.status}`);
+  await db.prepare("INSERT INTO critical_alert_cooldowns (id,event_type,alerted_at) VALUES (?,?,?) ON CONFLICT(event_type) DO UPDATE SET id=excluded.id,alerted_at=excluded.alerted_at").bind(randomUUID(), kind, now.toISOString().replace("T", " ").replace("Z", "")).run();
+  return true;
+}
+__name(reportCriticalEvent, "reportCriticalEvent");
+var REFERENCE_LIMITS = Object.freeze({ maxReferences: 6, maxBytes: 2 * 1024 * 1024, maxWidth: 8192, maxHeight: 8192, maxPixels: 25e6 });
+function decodeBase64(data) {
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(data) || data.length % 4 !== 0) throw new Error("Reference image has invalid base64 data");
+  const binary = atob(data);
+  return Uint8Array.from(binary, (char) => char.charCodeAt(0));
+}
+__name(decodeBase64, "decodeBase64");
+function readU32(bytes, offset, littleEndian = false) {
+  if (offset + 4 > bytes.length) throw new Error("Reference image metadata is truncated");
+  return littleEndian ? bytes[offset] | bytes[offset + 1] << 8 | bytes[offset + 2] << 16 | bytes[offset + 3] << 24 : bytes[offset] * 16777216 + (bytes[offset + 1] << 16) + (bytes[offset + 2] << 8) + bytes[offset + 3];
+}
+__name(readU32, "readU32");
+function pngMetadata(bytes) {
+  const signature = [137, 80, 78, 71, 13, 10, 26, 10];
+  if (bytes.length < 24 || !signature.every((value, index) => bytes[index] === value)) throw new Error("Reference image has invalid PNG signature");
+  if (readU32(bytes, 8) !== 13 || String.fromCharCode(...bytes.slice(12, 16)) !== "IHDR") throw new Error("Reference image has invalid PNG header");
+  return { format: "png", width: readU32(bytes, 16), height: readU32(bytes, 20) };
+}
+__name(pngMetadata, "pngMetadata");
+function jpegMetadata(bytes) {
+  if (bytes.length < 4 || bytes[0] !== 255 || bytes[1] !== 216) throw new Error("Reference image has invalid JPEG signature");
+  for (let offset = 2; offset + 9 < bytes.length; ) {
+    if (bytes[offset] !== 255) throw new Error("Reference image has invalid JPEG structure");
+    while (bytes[offset] === 255) offset += 1;
+    const marker = bytes[offset++];
+    if (marker === 217 || marker === 218) break;
+    if (marker >= 208 && marker <= 215) continue;
+    if (offset + 2 > bytes.length) break;
+    const length = bytes[offset] << 8 | bytes[offset + 1];
+    if (length < 2 || offset + length > bytes.length) throw new Error("Reference image has invalid JPEG structure");
+    if ([192, 193, 194, 195, 197, 198, 199, 201, 202, 203, 205, 206, 207].includes(marker)) {
+      return { format: "jpeg", width: bytes[offset + 5] << 8 | bytes[offset + 6], height: bytes[offset + 3] << 8 | bytes[offset + 4] };
+    }
+    offset += length;
+  }
+  throw new Error("Reference image has no JPEG dimensions");
+}
+__name(jpegMetadata, "jpegMetadata");
+function webpMetadata(bytes) {
+  if (bytes.length < 30 || String.fromCharCode(...bytes.slice(0, 4)) !== "RIFF" || String.fromCharCode(...bytes.slice(8, 12)) !== "WEBP") throw new Error("Reference image has invalid WebP signature");
+  const kind = String.fromCharCode(...bytes.slice(12, 16));
+  if (kind === "VP8X") return { format: "webp", width: 1 + bytes[24] + (bytes[25] << 8) + (bytes[26] << 16), height: 1 + bytes[27] + (bytes[28] << 8) + (bytes[29] << 16) };
+  if (kind === "VP8 " && bytes.length >= 30 && bytes[23] === 157 && bytes[24] === 1 && bytes[25] === 42) return { format: "webp", width: (bytes[26] | bytes[27] << 8) & 16383, height: (bytes[28] | bytes[29] << 8) & 16383 };
+  if (kind === "VP8L" && bytes.length >= 25 && bytes[20] === 47) {
+    const bits = bytes[21] | bytes[22] << 8 | bytes[23] << 16 | bytes[24] << 24;
+    return { format: "webp", width: (bits & 16383) + 1, height: (bits >> 14 & 16383) + 1 };
+  }
+  throw new Error("Reference image has unsupported WebP header");
+}
+__name(webpMetadata, "webpMetadata");
+function validateReferenceImages(references) {
+  if (!Array.isArray(references) || !references.length) throw new Error("At least one reference image is required");
+  if (references.length > REFERENCE_LIMITS.maxReferences) throw new Error("At most six reference images are allowed");
+  return references.map((file) => {
+    const match = /^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/]*={0,2})$/.exec(String(file?.dataUrl || ""));
+    if (!match) throw new Error("References must be JPEG, PNG, or WebP data URLs");
+    const bytes = decodeBase64(match[2]);
+    if (!bytes.length || bytes.length > REFERENCE_LIMITS.maxBytes) throw new Error("Reference image exceeds 2 MB");
+    const metadata = match[1] === "png" ? pngMetadata(bytes) : match[1] === "jpeg" ? jpegMetadata(bytes) : webpMetadata(bytes);
+    if (String(file?.type || "").toLowerCase() !== `image/${metadata.format}`) throw new Error("Reference image MIME type does not match its actual format");
+    const pixels = metadata.width * metadata.height;
+    if (!Number.isSafeInteger(pixels) || metadata.width < 1 || metadata.height < 1 || metadata.width > REFERENCE_LIMITS.maxWidth || metadata.height > REFERENCE_LIMITS.maxHeight || pixels > REFERENCE_LIMITS.maxPixels) throw new Error("Reference image is too large or has too many pixels");
+    return { ...metadata, bytes: bytes.length, pixels };
+  });
+}
+__name(validateReferenceImages, "validateReferenceImages");
+async function generationRequest(db, user, references) {
+  validateReferenceImages(references);
+  const entitlement = await db.prepare("SELECT id,product_type FROM entitlements WHERE user_id=? AND generations_remaining>0 AND (expires_at IS NULL OR expires_at>datetime('now')) ORDER BY CASE product_type WHEN 'package' THEN 0 WHEN 'trial' THEN 0 ELSE 1 END, created_at LIMIT 1").bind(user.id).first();
+  if (!entitlement) throw new Error("No active generation access");
+  const reserved = await db.prepare("UPDATE entitlements SET generations_remaining=generations_remaining-1 WHERE id=? AND generations_remaining>0").bind(entitlement.id).run();
+  if (!reserved.meta?.changes) throw new Error("No active generation access");
+  const id = randomUUID();
+  await db.prepare("INSERT INTO generations (id,user_id,entitlement_id,status) VALUES (?,?,?,'queued')").bind(id, user.id, entitlement.id).run();
+  return { id, entitlementId: entitlement.id };
+}
+__name(generationRequest, "generationRequest");
+async function fetchWithTransientRetries(fetcher, url, options, attempts = 3) {
+  let response;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      response = await fetcher(url, options);
+    } catch (error) {
+      if (attempt === attempts - 1) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+      continue;
+    }
+    if (response.ok || response.status !== 429 && response.status < 500 || attempt === attempts - 1) return response;
+    await new Promise((resolve) => setTimeout(resolve, 500 * (attempt + 1)));
+  }
+  return response;
+}
+__name(fetchWithTransientRetries, "fetchWithTransientRetries");
+async function generateImages(env, references, preferences) {
+  const fetcher = env.FETCH || fetch;
+  const secret = /* @__PURE__ */ __name((value) => typeof value === "string" ? value.trim() : "", "secret");
+  const visionKey = secret(env.AI_API_KEY);
+  const visionBaseUrl = secret(env.AI_BASE_URL);
+  const visionModel = secret(env.AI_MODEL);
+  const imageKey = secret(env.IMAGE_AI_API_KEY);
+  const imageKey2 = secret(env.IMAGE_AI_API_KEY_2);
+  const imageBaseUrl = secret(env.IMAGE_AI_BASE_URL);
+  const imageModel = secret(env.IMAGE_AI_MODEL);
+  if (![visionKey, visionBaseUrl, visionModel, imageKey, imageBaseUrl, imageModel].every(Boolean)) throw new Error("AI generation is not configured");
+  const vision = await fetchWithTransientRetries(fetcher, `${visionBaseUrl.replace(/\/$/, "")}/chat/completions`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${visionKey}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      model: visionModel,
+      max_tokens: 300,
+      messages: [{ role: "user", content: [{ type: "text", text: "\u041F\u0440\u043E\u0430\u043D\u0430\u043B\u0438\u0437\u0438\u0440\u0443\u0439 \u043C\u0443\u0434\u0431\u043E\u0440\u0434 \u0434\u043B\u044F \u043E\u0440\u0438\u0433\u0438\u043D\u0430\u043B\u044C\u043D\u043E\u0433\u043E \u043C\u0430\u043D\u0438\u043A\u044E\u0440\u0430. \u041A\u0440\u0430\u0442\u043A\u043E \u043E\u043F\u0438\u0448\u0438 \u0442\u043E\u043B\u044C\u043A\u043E \u043F\u0430\u043B\u0438\u0442\u0440\u0443, \u043D\u0430\u0441\u0442\u0440\u043E\u0435\u043D\u0438\u0435, \u0442\u0435\u043A\u0441\u0442\u0443\u0440\u044B, \u044F\u0440\u043A\u043E\u0441\u0442\u044C \u0438 \u043F\u043E\u0434\u0445\u043E\u0434\u044F\u0449\u0438\u0435 \u0442\u0435\u0445\u043D\u0438\u043A\u0438. \u041D\u0435 \u043A\u043E\u043F\u0438\u0440\u0443\u0439 \u043A\u043E\u043D\u043A\u0440\u0435\u0442\u043D\u044B\u0439 \u0434\u0438\u0437\u0430\u0439\u043D \u0438\u043B\u0438 \u0442\u0435\u043A\u0441\u0442." }, ...references.map((reference) => ({ type: "image_url", image_url: { url: reference.dataUrl } }))] }]
+    })
+  });
+  if (!vision.ok) throw new Error(`Vision API request failed: ${vision.status} ${await vision.text()}`);
+  const mood = (await vision.json()).choices?.[0]?.message?.content?.trim();
+  if (!mood) throw new Error("Vision API returned no moodboard analysis");
+  const prompt = `Create an original, realistic manicure concept image. Use this moodboard interpretation only as high-level inspiration: ${mood}. User preferences: ${typeof preferences === "string" && preferences.trim() ? preferences.trim() : "balanced original interpretation"}. Do not copy exact designs, logos, text, or identifiable artwork. Show a clean close-up of one hand with well-formed nails, natural anatomy and coherent lighting. No text, watermark, collage, or multiple hands.`;
+  const requests = [1, 2, 3].map(async (index) => {
+    const apiKey = index % 2 === 0 && imageKey2 ? imageKey2 : imageKey;
+    const response = await fetchWithTransientRetries(fetcher, `${imageBaseUrl.replace(/\/$/, "")}/images/generations`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: imageModel, prompt: `${prompt} Variation ${index}: make it clearly distinct from the other two.`, n: 1, size: "1024x1024" })
+    });
+    if (!response.ok) throw new Error(`Image API request failed: ${response.status} ${(await response.text()).slice(0, 500)}`);
+    const image = (await response.json()).data?.[0]?.b64_json;
+    if (!image || !/^[A-Za-z0-9+/=]+$/.test(image)) throw new Error("Image API returned no image");
+    return `data:image/png;base64,${image}`;
+  });
+  return Promise.all(requests);
+}
+__name(generateImages, "generateImages");
+async function refundGeneration(db, generation) {
+  await db.batch([
+    db.prepare("UPDATE generations SET status='failed',completed_at=datetime('now') WHERE id=?").bind(generation.id),
+    db.prepare("UPDATE entitlements SET generations_remaining=generations_remaining+1 WHERE id=?").bind(generation.entitlementId)
+  ]);
+}
+__name(refundGeneration, "refundGeneration");
+async function verifyTelegramInitData(initData, botToken) {
+  const params = new URLSearchParams(initData);
+  const hash = params.get("hash");
+  if (!hash || !botToken) throw new Error("Invalid Telegram init data");
+  params.delete("hash");
+  const checkString = [...params.entries()].sort(([left], [right]) => left.localeCompare(right)).map(([key2, value]) => `${key2}=${value}`).join("\n");
+  const encoder = new TextEncoder();
+  const webAppKey = await crypto.subtle.importKey("raw", encoder.encode("WebAppData"), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const secret = await crypto.subtle.sign("HMAC", webAppKey, encoder.encode(botToken));
+  const key = await crypto.subtle.importKey("raw", secret, { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+  const signature = Uint8Array.from(hash.match(/.{1,2}/g) || [], (value) => Number.parseInt(value, 16));
+  if (!await crypto.subtle.verify("HMAC", key, signature, encoder.encode(checkString))) throw new Error("Invalid Telegram init data");
+  const user = JSON.parse(params.get("user") || "null");
+  if (!Number.isSafeInteger(user?.id)) throw new Error("Invalid Telegram init data");
+  return user;
+}
+__name(verifyTelegramInitData, "verifyTelegramInitData");
+async function authenticatedUser(db, request, botAuthSecret, telegramBotToken) {
+  const telegramId = await verifiedTelegramId(request, botAuthSecret);
+  if (telegramId) {
+    await db.prepare("INSERT OR IGNORE INTO users (id,telegram_id) VALUES (?,?)").bind(randomUUID(), telegramId).run();
+    return db.prepare("SELECT id,telegram_id,role FROM users WHERE telegram_id=?").bind(telegramId).first();
+  }
+  const initData = request.headers.get("X-Telegram-Init-Data");
+  if (!initData || !telegramBotToken) return null;
+  try {
+    const telegramUser = await verifyTelegramInitData(initData, telegramBotToken);
+    const id = String(telegramUser.id);
+    await db.prepare("INSERT OR IGNORE INTO users (id,telegram_id) VALUES (?,?)").bind(randomUUID(), id).run();
+    return db.prepare("SELECT id,telegram_id,role FROM users WHERE telegram_id=?").bind(id).first();
+  } catch {
+    return null;
+  }
+}
+__name(authenticatedUser, "authenticatedUser");
+async function verifiedTelegramId(request, secret) {
+  const token = request.headers.get("Authorization")?.replace(/^Bearer\s+/i, "");
+  if (!token || !secret) return null;
+  const [encoded, signature] = token.split(".");
+  if (!encoded || !signature) return null;
+  const data = new TextEncoder().encode(encoded);
+  const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+  const signatureBytes = Uint8Array.from(atob(signature.replace(/-/g, "+").replace(/_/g, "/")), (char) => char.charCodeAt(0));
+  if (!await crypto.subtle.verify("HMAC", key, signatureBytes, data)) return null;
+  try {
+    const payload = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(encoded.replace(/-/g, "+").replace(/_/g, "/")), (char) => char.charCodeAt(0))));
+    return Number.isSafeInteger(payload.telegram_id) && payload.exp > Math.floor(Date.now() / 1e3) ? String(payload.telegram_id) : null;
+  } catch {
+    return null;
+  }
+}
+__name(verifiedTelegramId, "verifiedTelegramId");
+async function trackAnalyticsEvent(db, userId, eventType) {
+  const allowed = /* @__PURE__ */ new Set(["site_opened", "catalog_viewed", "favorite_added", "generation_started", "generation_succeeded", "trial_claimed", "checkout_opened", "payment_succeeded"]);
+  if (!allowed.has(eventType)) return;
+  await db.prepare("INSERT INTO analytics_events (id,user_id,event_type) VALUES (?,?,?)").bind(randomUUID(), userId, eventType).run();
+}
+__name(trackAnalyticsEvent, "trackAnalyticsEvent");
+var index_default = {
+  async fetch(request, env) {
+    if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS_HEADERS });
+    const url = new URL(request.url);
+    if (request.method === "GET" && url.pathname === "/catalog") {
+      const kind = url.searchParams.get("kind") === "masters" ? "\u043C\u0430\u0441\u0442\u0435\u0440\u0430" : "\u043E\u0431\u0449\u0438\u0439";
+      const rows = await env.DB.prepare("SELECT payload_json FROM public_catalog WHERE catalog_kind=? ORDER BY id DESC").bind(kind).all();
+      return json({ designs: (rows.results || []).map((row) => JSON.parse(row.payload_json)) });
+    }
+    const user = await authenticatedUser(env.DB, request, env.BOT_AUTH_SECRET, env.TELEGRAM_BOT_TOKEN);
+    const ownerTelegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
+    const configuredOwnerId = String(env.ADMIN_TELEGRAM_USER_ID || "");
+    const isOwner = user && user.telegram_id === configuredOwnerId || ownerTelegramId === configuredOwnerId;
+    if (url.pathname.startsWith("/admin/") && !isOwner) return json({ error: "unauthorized" }, 401);
+    if (url.pathname.startsWith("/me/") && !user) return json({ error: "unauthorized" }, 401);
+    if (request.method === "POST" && url.pathname === "/internal/public-catalog/sync") {
+      const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
+      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401);
+      const payload = await request.json();
+      const cards = Array.isArray(payload?.cards) ? payload.cards : [];
+      if (cards.length > 500 || cards.some((card) => !Number.isSafeInteger(card?.id) || card.id < 1 || typeof card.title !== "string" || !["\u043E\u043F\u0443\u0431\u043B\u0438\u043A\u043E\u0432\u0430\u043D", "\u0447\u0435\u0440\u043D\u043E\u0432\u0438\u043A"].includes(card.status) || !["\u043E\u0431\u0449\u0438\u0439", "\u043C\u0430\u0441\u0442\u0435\u0440\u0430"].includes(card.catalog_kind))) return json({ error: "invalid catalog" }, 400);
+      const published = cards.filter((card) => card.status === "\u043E\u043F\u0443\u0431\u043B\u0438\u043A\u043E\u0432\u0430\u043D");
+      await env.DB.batch([
+        env.DB.prepare("DELETE FROM public_catalog"),
+        ...published.map((card) => env.DB.prepare("INSERT INTO public_catalog (id,catalog_kind,payload_json,updated_at) VALUES (?,?,?,datetime('now'))").bind(card.id, card.catalog_kind, JSON.stringify({
+          id: card.id,
+          title: card.title,
+          description: card.description || "",
+          shape: card.shape || "",
+          length: card.length || "",
+          colors: JSON.parse(card.colors || "[]"),
+          style: card.style || "",
+          decor: JSON.parse(card.decor || "[]"),
+          technique: JSON.parse(card.technique || "[]"),
+          designTypes: JSON.parse(card.design_types || "[]"),
+          image: `images/${card.id}.webp`,
+          thumbnail: `images/${card.id}-480.webp`,
+          thumbnailSrcset: `images/${card.id}-320.webp 320w, images/${card.id}-480.webp 480w`,
+          sourceType: card.source_type || "",
+          createdAt: card.created_at || "",
+          catalogKind: card.catalog_kind
+        })))
+      ]);
+      return json({ ok: true, count: published.length });
+    }
+    if (request.method === "POST" && url.pathname === "/internal/admin-users/sync") {
+      const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
+      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401);
+      const { users: syncedUsers } = await request.json();
+      if (!Array.isArray(syncedUsers) || syncedUsers.length > 1e3 || syncedUsers.some((item) => !Number.isSafeInteger(item?.user_id) || item.user_id < 1 || typeof item.role !== "string" || typeof item.username !== "string" || typeof item.display_name !== "string")) return json({ error: "invalid users" }, 400);
+      await env.DB.batch(syncedUsers.map((item) => env.DB.prepare("INSERT INTO admin_users (telegram_id,username,display_name,role,created_at,updated_at) VALUES (?,?,?,?,COALESCE(?,datetime('now')),datetime('now')) ON CONFLICT(telegram_id) DO UPDATE SET username=excluded.username,display_name=excluded.display_name,role=excluded.role,updated_at=datetime('now')").bind(String(item.user_id), item.username, item.display_name, item.role, item.started_at || null)));
+      return json({ ok: true, count: syncedUsers.length });
+    }
+    if (request.method === "GET" && url.pathname === "/internal/admin-users/operations") {
+      const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
+      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401);
+      const rows = await env.DB.prepare("SELECT id,telegram_id,role FROM admin_user_operations WHERE status='pending' ORDER BY created_at LIMIT 50").all();
+      return json({ operations: rows.results || [] });
+    }
+    if (request.method === "POST" && /^\/internal\/admin-users\/operations\/[^/]+\/complete$/.test(url.pathname)) {
+      const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
+      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401);
+      const operationId = url.pathname.split("/")[4];
+      const { status: operationStatus, error = "" } = await request.json();
+      if (!["applied", "failed"].includes(operationStatus)) return json({ error: "invalid status" }, 400);
+      await env.DB.prepare("UPDATE admin_user_operations SET status=?,error=?,applied_at=datetime('now') WHERE id=? AND status='pending'").bind(operationStatus, String(error).slice(0, 200), operationId).run();
+      return json({ ok: true });
+    }
+    if (request.method === "PATCH" && /^\/admin\/users\/\d+$/.test(url.pathname)) {
+      const telegramId = url.pathname.split("/").pop();
+      const { role } = await request.json();
+      if (!["\u0430\u0434\u043C\u0438\u043D\u0438\u0441\u0442\u0440\u0430\u0442\u043E\u0440", "\u043C\u0430\u0441\u0442\u0435\u0440", "\u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u044C \u0441 \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u043E\u0439", "\u043F\u043E\u043B\u044C\u0437\u043E\u0432\u0430\u0442\u0435\u043B\u044C \u0431\u0435\u0437 \u043F\u043E\u0434\u043F\u0438\u0441\u043A\u0438"].includes(role)) return json({ error: "invalid role" }, 400);
+      const operationId = randomUUID();
+      await env.DB.prepare("INSERT INTO admin_user_operations (id,telegram_id,role) VALUES (?,?,?)").bind(operationId, telegramId, role).run();
+      return json({ operationId, status: "pending" }, 202);
+    }
+    if (request.method === "GET" && url.pathname === "/admin/users") {
+      const rows = await env.DB.prepare("SELECT telegram_id,username,display_name,role,created_at,updated_at FROM admin_users ORDER BY created_at DESC, telegram_id DESC LIMIT 500").all();
+      return json({ users: rows.results || [] });
+    }
+    if (request.method === "GET" && url.pathname === "/admin/overview") {
+      const [todayUsers, todayGenerations, todayPayments, failedGenerations, pendingReceipts, funnelRows] = await Promise.all([
+        env.DB.prepare("SELECT COUNT(*) AS count FROM users WHERE date(created_at)=date('now')").first(),
+        env.DB.prepare("SELECT COUNT(*) AS count FROM generations WHERE date(created_at)=date('now')").first(),
+        env.DB.prepare("SELECT COUNT(*) AS count FROM orders WHERE status='paid' AND date(paid_at)=date('now')").first(),
+        env.DB.prepare("SELECT COUNT(*) AS count FROM generations WHERE status='failed' AND date(created_at)>=date('now','-7 day')").first(),
+        env.DB.prepare("SELECT COUNT(*) AS count FROM payment_receipts WHERE status='pending'").first(),
+        env.DB.prepare("SELECT event_type,COUNT(*) AS count FROM analytics_events WHERE created_at>=datetime('now','-7 day') GROUP BY event_type").all()
+      ]);
+      const events = Object.fromEntries((funnelRows.results || []).map((row) => [row.event_type, row.count]));
+      return json({ today: { users: todayUsers?.count || 0, generations: todayGenerations?.count || 0, payments: todayPayments?.count || 0 }, funnel: { days: 7, events }, attention: { failedGenerations: failedGenerations?.count || 0, pendingReceipts: pendingReceipts?.count || 0 } });
+    }
+    if (request.method === "POST" && url.pathname === "/internal/admin-catalog/sync") {
+      const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
+      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401);
+      const payload = await request.json();
+      const cards = Array.isArray(payload?.cards) ? payload.cards : [payload];
+      if (!cards.length || cards.length > 200 || cards.some((card) => !Number.isSafeInteger(card?.id) || card.id < 1 || typeof card.title !== "string")) return json({ error: "invalid card" }, 400);
+      await env.DB.batch(cards.map((card) => env.DB.prepare("INSERT INTO admin_catalog (id,payload_json,updated_at) VALUES (?,?,datetime('now')) ON CONFLICT(id) DO UPDATE SET payload_json=excluded.payload_json,updated_at=datetime('now')").bind(card.id, JSON.stringify(card))));
+      return json({ ok: true, count: cards.length });
+    }
+    if (request.method === "GET" && /^\/admin\/catalog\/\d+$/.test(url.pathname)) {
+      const id = Number(url.pathname.split("/").pop());
+      const card = await env.DB.prepare("SELECT payload_json FROM admin_catalog WHERE id=?").bind(id).first();
+      return card ? json({ card: JSON.parse(card.payload_json) }) : json({ error: "card not found" }, 404);
+    }
+    if (request.method === "DELETE" && /^\/internal\/admin-catalog\/\d+$/.test(url.pathname)) {
+      const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
+      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401);
+      const designId = Number(url.pathname.split("/").pop());
+      await env.DB.prepare("DELETE FROM admin_catalog WHERE id=?").bind(designId).run();
+      return json({ ok: true });
+    }
+    if (["PATCH", "DELETE"].includes(request.method) && /^\/admin\/catalog\/\d+$/.test(url.pathname)) {
+      const designId = Number(url.pathname.split("/").pop());
+      let payload = {};
+      if (request.method === "PATCH") {
+        const received = await request.json();
+        const allowed = ["title", "description", "shape", "length", "colors", "style", "decor", "technique", "design_types", "status", "catalog_kind"];
+        payload = Object.fromEntries(Object.entries(received || {}).filter(([key, value]) => allowed.includes(key) && (typeof value === "string" || Array.isArray(value))));
+        if (!Object.keys(payload).length) return json({ error: "no editable fields" }, 400);
+      }
+      const operationId = randomUUID();
+      await env.DB.prepare("INSERT INTO admin_catalog_operations (id,design_id,action,payload_json) VALUES (?,?,?,?)").bind(operationId, designId, request.method === "DELETE" ? "delete" : "update", JSON.stringify(payload)).run();
+      return json({ operationId, status: "pending" }, 202);
+    }
+    if (request.method === "GET" && url.pathname === "/internal/admin-catalog/operations") {
+      const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
+      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401);
+      const rows = await env.DB.prepare("SELECT id,design_id,action,payload_json FROM admin_catalog_operations WHERE status='pending' ORDER BY created_at LIMIT 20").all();
+      return json({ operations: (rows.results || []).map((row) => ({ ...row, payload: JSON.parse(row.payload_json) })) });
+    }
+    if (request.method === "POST" && /^\/internal\/admin-catalog\/operations\/[^/]+\/complete$/.test(url.pathname)) {
+      const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
+      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401);
+      const operationId = url.pathname.split("/")[4];
+      const { status: operationStatus, error = "" } = await request.json();
+      if (!["applied", "failed"].includes(operationStatus)) return json({ error: "invalid status" }, 400);
+      await env.DB.prepare("UPDATE admin_catalog_operations SET status=?,error=?,applied_at=datetime('now') WHERE id=? AND status='pending'").bind(operationStatus, String(error).slice(0, 200), operationId).run();
+      return json({ ok: true });
+    }
+    if (request.method === "GET" && url.pathname === "/admin/payments") {
+      const [payments, receipts] = await Promise.all([
+        env.DB.prepare("SELECT id,product_name,amount_minor,currency,status,provider,created_at,paid_at FROM orders ORDER BY created_at DESC LIMIT 100").all(),
+        env.DB.prepare("SELECT payment_receipts.order_id,payment_receipts.status,payment_receipts.created_at,payment_receipts.sent_at,orders.product_name,orders.amount_minor,users.telegram_id FROM payment_receipts JOIN orders ON orders.id=payment_receipts.order_id JOIN users ON users.id=payment_receipts.user_id ORDER BY payment_receipts.created_at DESC LIMIT 100").all()
+      ]);
+      return json({ payments: payments.results || [], receipts: receipts.results || [] });
+    }
+    if (request.method === "GET" && url.pathname === "/me/account") return json(await accountSummary(env.DB, user.id));
+    if (url.pathname === "/internal/me/generation-access") {
+      if (!user) return json({ error: "unauthorized" }, 401);
+      if (request.method === "GET") {
+        const entitlement = await env.DB.prepare("SELECT 1 FROM entitlements WHERE user_id=? AND generations_remaining>0 AND (expires_at IS NULL OR expires_at>datetime('now')) LIMIT 1").bind(user.id).first();
+        return json({ available: Boolean(entitlement) });
+      }
+      if (request.method === "POST") {
+        const entitlement = await env.DB.prepare("SELECT id FROM entitlements WHERE user_id=? AND generations_remaining>0 AND (expires_at IS NULL OR expires_at>datetime('now')) ORDER BY CASE product_type WHEN 'package' THEN 0 WHEN 'trial' THEN 0 ELSE 1 END, created_at LIMIT 1").bind(user.id).first();
+        if (!entitlement) return json({ error: "no active generation access" }, 409);
+        const reserved = await env.DB.prepare("UPDATE entitlements SET generations_remaining=generations_remaining-1 WHERE id=? AND generations_remaining>0").bind(entitlement.id).run();
+        if (!reserved.meta?.changes) return json({ error: "no active generation access" }, 409);
+        const generationId = randomUUID();
+        await env.DB.prepare("INSERT INTO generations (id,user_id,entitlement_id,status) VALUES (?,?,?,'running')").bind(generationId, user.id, entitlement.id).run();
+        return json({ generationId });
+      }
+    }
+    if (request.method === "POST" && /^\/internal\/me\/generation-access\/[^/]+\/complete$/.test(url.pathname)) {
+      const generationId = url.pathname.split("/")[4];
+      const completed = await env.DB.prepare("UPDATE generations SET status='succeeded',completed_at=datetime('now') WHERE id=? AND user_id=? AND status='running'").bind(generationId, user.id).run();
+      return completed.meta?.changes ? json({ ok: true }) : json({ error: "generation unavailable" }, 409);
+    }
+    if (request.method === "POST" && /^\/internal\/me\/generation-access\/[^/]+\/refund$/.test(url.pathname)) {
+      const generationId = url.pathname.split("/")[4];
+      const generation = await env.DB.prepare("SELECT id,entitlement_id,status FROM generations WHERE id=? AND user_id=?").bind(generationId, user.id).first();
+      if (!generation || generation.status !== "running") return json({ error: "generation unavailable" }, 409);
+      await env.DB.batch([
+        env.DB.prepare("UPDATE generations SET status='failed',completed_at=datetime('now') WHERE id=? AND status='running'").bind(generationId),
+        env.DB.prepare("UPDATE entitlements SET generations_remaining=generations_remaining+1 WHERE id=?").bind(generation.entitlement_id)
+      ]);
+      return json({ ok: true });
+    }
+    if (request.method === "POST" && url.pathname === "/me/events") {
+      const { eventType } = await request.json();
+      await trackAnalyticsEvent(env.DB, user.id, eventType);
+      return json({ ok: true }, 202);
+    }
+    if (request.method === "GET" && url.pathname === "/me/favorites") {
+      const rows = await env.DB.prepare("SELECT design_id FROM favorites WHERE user_id=? ORDER BY created_at DESC").bind(user.id).all();
+      return json({ designIds: rows.results.map((row) => row.design_id) });
+    }
+    if (request.method === "POST" && url.pathname.startsWith("/me/favorites/")) {
+      const designId = Number(url.pathname.split("/").pop());
+      if (!Number.isSafeInteger(designId) || designId < 1) return json({ error: "invalid design" }, 400);
+      const result = await toggleFavorite(env.DB, user.id, designId);
+      if (result.favorite) await trackAnalyticsEvent(env.DB, user.id, "favorite_added");
+      return json(result);
+    }
+    if (request.method === "GET" && url.pathname === "/me/collections") return json({ collections: await collectionRows(env.DB, user.id) });
+    if (request.method === "POST" && url.pathname === "/me/collections") {
+      const { name } = await request.json();
+      const cleanName = typeof name === "string" ? name.trim() : "";
+      if (!cleanName || cleanName.length > 80) return json({ error: "invalid collection name" }, 400);
+      const id = randomUUID();
+      await env.DB.prepare("INSERT INTO collections (id,user_id,name) VALUES (?,?,?)").bind(id, user.id, cleanName).run();
+      return json({ id, name: cleanName }, 201);
+    }
+    if (request.method === "POST" && /^\/me\/collections\/[^/]+\/designs\/\d+$/.test(url.pathname)) {
+      const [, , , collectionId, , designId] = url.pathname.split("/");
+      const collection = await env.DB.prepare("SELECT id FROM collections WHERE id=? AND user_id=?").bind(collectionId, user.id).first();
+      if (!collection) return json({ error: "collection not found" }, 404);
+      await env.DB.prepare("INSERT OR IGNORE INTO collection_designs (collection_id,design_id) VALUES (?,?)").bind(collectionId, Number(designId)).run();
+      return json({ ok: true });
+    }
+    if (request.method === "POST" && url.pathname === "/me/trial") {
+      try {
+        const trial = await claimTrial(env.DB, user.id);
+        await trackAnalyticsEvent(env.DB, user.id, "trial_claimed");
+        return json(trial);
+      } catch (error) {
+        return json({ error: error.message }, 409);
+      }
+    }
+    if (request.method === "POST" && url.pathname === "/me/generations") {
+      const subjects = rateLimitSubjects(request, user);
+      const allowed = await Promise.all(subjects.map((subject) => enforceRateLimit(env.DB, "generation", subject, 1, 60)));
+      if (allowed.includes(false)) return json({ error: "\u0421\u043B\u0438\u0448\u043A\u043E\u043C \u043C\u043D\u043E\u0433\u043E \u043F\u043E\u043F\u044B\u0442\u043E\u043A. \u041F\u043E\u043F\u0440\u043E\u0431\u0443\u0439\u0442\u0435 \u043F\u043E\u0437\u0436\u0435." }, 429);
+      let generation;
+      try {
+        const { references, preferences } = await request.json();
+        await trackAnalyticsEvent(env.DB, user.id, "generation_started");
+        generation = await generationRequest(env.DB, user, references);
+        const images = await generateImages(env, references, preferences);
+        await env.DB.prepare("UPDATE generations SET status='succeeded',completed_at=datetime('now') WHERE id=?").bind(generation.id).run();
+        await trackAnalyticsEvent(env.DB, user.id, "generation_succeeded");
+        return json({ id: generation.id, images });
+      } catch (error) {
+        console.error("website generation failed", error?.message || error);
+        if (generation) await refundGeneration(env.DB, generation);
+        try {
+          await reportCriticalEvent(env.DB, env, "generation_failure");
+        } catch (alertError) {
+          console.error("critical alert failed", alertError?.message || alertError);
+        }
+        return json({ error: "\u041D\u0435 \u0443\u0434\u0430\u043B\u043E\u0441\u044C \u0441\u043E\u0437\u0434\u0430\u0442\u044C \u0438\u0434\u0435\u0438." }, 502);
+      }
+    }
+    if (request.method === "POST" && url.pathname === "/payments") {
+      if (!user) return json({ error: "unauthorized" }, 401);
+      const subjects = rateLimitSubjects(request, user);
+      const allowed = await Promise.all(subjects.map((subject) => enforceRateLimit(env.DB, "payment", subject, 3, 10 * 60)));
+      if (allowed.includes(false)) return json({ error: "\u0421\u043B\u0438\u0448\u043A\u043E\u043C \u043C\u043D\u043E\u0433\u043E \u043F\u043E\u043F\u044B\u0442\u043E\u043A. \u041F\u043E\u043F\u0440\u043E\u0431\u0443\u0439\u0442\u0435 \u043F\u043E\u0437\u0436\u0435." }, 429);
+      const { productId } = await request.json();
+      try {
+        const payment = await createYooKassaPayment(env.DB, { telegramId: user.telegram_id, productId }, {
+          shopId: env.YOOKASSA_SHOP_ID,
+          secretKey: env.YOOKASSA_SECRET_KEY,
+          returnUrl: "https://nailmood-site.vinogradrossii.workers.dev/?payment=success"
+        });
+        await trackAnalyticsEvent(env.DB, user.id, "checkout_opened");
+        return json(payment);
+      } catch (error) {
+        return json({ error: error.message }, error.message === "Unknown product" || error.message === "Unknown user" ? 400 : 502);
+      }
+    }
+    if (request.method === "POST" && url.pathname === "/internal/user-role") {
+      const actorTelegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
+      if (!actorTelegramId || actorTelegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401);
+      const { telegram_id: targetTelegramId, role } = await request.json();
+      if (!/^\d+$/.test(String(targetTelegramId || "")) || !["master", "user"].includes(role)) return json({ error: "invalid role" }, 400);
+      await env.DB.prepare(
+        "INSERT INTO users (id,telegram_id,role) VALUES (?,?,?) ON CONFLICT(telegram_id) DO UPDATE SET role=excluded.role"
+      ).bind(randomUUID(), String(targetTelegramId), role).run();
+      return json({ telegramId: String(targetTelegramId), role });
+    }
+    if (/^\/internal\/receipts\/[^/]+$/.test(url.pathname)) {
+      const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
+      if (!telegramId || telegramId !== String(env.ADMIN_TELEGRAM_USER_ID || "")) return json({ error: "unauthorized" }, 401);
+      const orderId = url.pathname.split("/").pop();
+      if (request.method === "GET") {
+        const receipt = await env.DB.prepare("SELECT payment_receipts.status, users.telegram_id FROM payment_receipts JOIN users ON users.id=payment_receipts.user_id WHERE payment_receipts.order_id=?").bind(orderId).first();
+        return receipt ? json(receipt) : json({ error: "receipt not found" }, 404);
+      }
+      if (request.method === "POST") {
+        const updated = await env.DB.prepare("UPDATE payment_receipts SET status='sent',sent_at=datetime('now') WHERE order_id=? AND status='pending'").bind(orderId).run();
+        return updated.meta?.changes ? json({ ok: true }) : json({ error: "receipt unavailable" }, 409);
+      }
+    }
+    if (request.method === "POST" && url.pathname === "/webhooks/yookassa") {
+      const response = await handleYooKassaWebhook(env.DB, request, {
+        shopId: env.YOOKASSA_SHOP_ID,
+        secretKey: env.YOOKASSA_SECRET_KEY,
+        receiptBotToken: env.RECEIPT_BOT_TOKEN,
+        receiptOwnerTelegramId: env.ADMIN_TELEGRAM_USER_ID,
+        mainBotToken: env.TELEGRAM_BOT_TOKEN
+      });
+      if (!response.ok) {
+        try {
+          await reportCriticalEvent(env.DB, env, "webhook_failure", { provider: "YooKassa" });
+        } catch (alertError) {
+          console.error("critical alert failed", alertError?.message || alertError);
+        }
+      }
+      return response;
+    }
+    return json({ error: "not found" }, 404);
+  }
+};
+export {
+  accountSummary,
+  claimTrial,
+  collectionRows,
+  createYooKassaPayment,
+  index_default as default,
+  generationRequest,
+  handleYooKassaWebhook,
+  receiptNotificationText,
+  reportCriticalEvent,
+  toggleFavorite,
+  validateReferenceImages,
+  verifiedTelegramId,
+  verifyTelegramInitData
+};
+//# sourceMappingURL=index.js.map

@@ -8,7 +8,7 @@ CREATE TABLE orders_new (
   amount_minor INTEGER NOT NULL CHECK (amount_minor > 0),
   currency TEXT NOT NULL DEFAULT 'RUB',
   status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'paid', 'cancelled', 'failed')),
-  provider TEXT NOT NULL DEFAULT 'robokassa',
+  provider TEXT NOT NULL DEFAULT 'yookassa',
   provider_payment_id TEXT UNIQUE,
   idempotency_key TEXT UNIQUE,
   created_at TEXT NOT NULL DEFAULT (datetime('now')),

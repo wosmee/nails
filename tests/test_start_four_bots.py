@@ -44,6 +44,14 @@ class ConfigurationTests(unittest.TestCase):
             with patch.object(supervisor, "ROOT", Path(directory)):
                 supervisor.require_configuration(REQUIRED_ENV)
 
+    def test_configuration_loads_local_dotenv_before_validating(self):
+        with tempfile.TemporaryDirectory() as directory:
+            dotenv_path = Path(directory) / ".env"
+            dotenv_path.write_text("\n".join(f"{key}={value}" for key, value in REQUIRED_ENV.items()), encoding="utf-8")
+            environment = {key: value for key, value in supervisor.os.environ.items() if key not in REQUIRED_ENV}
+            with patch.object(supervisor, "ROOT", Path(directory)), patch.dict(supervisor.os.environ, environment, clear=True):
+                supervisor.require_configuration()
+
 
 class LogTests(unittest.TestCase):
     def test_structured_error_redacts_token_like_values(self):

@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
-import worker, { createPayment, handleRobokassaWebhook, robokassaSignature, createYooKassaPayment, handleYooKassaWebhook, accountSummary, receiptNotificationText } from "../src/index.js";
+import worker, { createYooKassaPayment, handleYooKassaWebhook, accountSummary, receiptNotificationText, reportCriticalEvent } from "../src/index.js";
 
 function dbMock(rows = {}) {
   const calls = [];
@@ -13,7 +13,10 @@ function dbMock(rows = {}) {
           calls.push({ sql, args });
           return this;
         },
-        async first() { return rows.first ?? null; },
+        async first() {
+          if (String(sql).includes("FROM orders") && String(sql).includes("status='pending'")) return rows.pendingOrder ?? null;
+          return rows.first ?? null;
+        },
         async all() { return rows.all ?? { results: [] }; },
         async run() { return { success: true }; },
       };
@@ -26,35 +29,7 @@ function dbMock(rows = {}) {
   };
 }
 
-const config = {
-  merchantLogin: "nailmood",
-  password1: "pass-one",
-  password2: "pass-two",
-  successUrl: "https://nailmood-site.vinogradrossii.workers.dev/?payment=success",
-  failUrl: "https://nailmood-site.vinogradrossii.workers.dev/?payment=fail",
-  resultUrl: "https://nailmood-api.vinogradrossii.workers.dev/webhooks/robokassa",
-};
-
-describe("Robokassa payments and entitlements", () => {
-  it("creates a server-priced pending order and signed hosted payment URL", async () => {
-    const db = dbMock({ first: { id: "user_1", role: "master" } });
-    const result = await createPayment(db, { telegramId: "42", productId: "package-starter" }, config);
-    expect(result.orderId).toEqual(expect.any(String));
-    expect(result.paymentUrl).toMatch(/^https:\/\/auth\.robokassa\.ru\/Merchant\/Index\.aspx\?/);
-    expect(result.paymentUrl).toContain("MerchantLogin=nailmood");
-    expect(result.paymentUrl).toContain("OutSum=20.00");
-    expect(result.paymentUrl).toContain("Shp_order=");
-    const order = db.calls.find((call) => String(call.sql).includes("INSERT INTO orders"));
-    expect(order.args).toEqual([expect.any(String), "user_1", "package", "Старт", 2000, "RUB", "robokassa", expect.any(String), expect.any(String)]);
-  });
-
-  it("uses the approved 149 RUB master price for Pro", async () => {
-    const db = dbMock({ first: { id: "user_1", role: "master" } });
-    await createPayment(db, { telegramId: "42", productId: "subscription-pro" }, config);
-    const order = db.calls.find((call) => String(call.sql).includes("INSERT INTO orders"));
-    expect(order.args[4]).toBe(14900);
-  });
-
+describe("YooKassa payments and entitlements", () => {
   it("rejects payment creation without a signed identity", async () => {
     const response = await worker.fetch(new Request("https://api.example/payments", {
       method: "POST", body: JSON.stringify({ productId: "package-starter" }),
@@ -113,6 +88,140 @@ describe("Robokassa payments and entitlements", () => {
     expect(order.args).toEqual([expect.any(String), "user_1", "package", "Старт", 3500, "RUB", "yookassa", expect.any(String)]);
   });
 
+  it.each([
+    ["package-starter", "Старт", 2500, "25.00"],
+    ["package-fan", "Любитель", 3500, "35.00"],
+    ["subscription-start", "Start", 9900, "99.00"],
+    ["subscription-pro", "Pro", 13900, "139.00"],
+    ["subscription-premium", "Premium", 17900, "179.00"],
+  ])("charges the master price for %s", async (productId, productName, amountMinor, amountValue) => {
+    const db = dbMock({ first: { id: "user_1", role: "master" } });
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      id: `yk_${productId}`, status: "pending", confirmation: { confirmation_url: `https://yookassa.test/${productId}` },
+    }), { status: 200, headers: { "content-type": "application/json" } }));
+
+    const result = await createYooKassaPayment(db, { telegramId: "42", productId }, { shopId: "1426606", secretKey: "secret", returnUrl: "https://site.test", fetcher });
+
+    expect(result.orderId).toEqual(expect.any(String));
+    const request = fetcher.mock.calls[0][1];
+    expect(JSON.parse(request.body).amount).toEqual({ value: amountValue, currency: "RUB" });
+    const insert = db.calls.find(call => String(call.sql).includes("INSERT INTO orders"));
+    expect(insert.args[4]).toBe(amountMinor);
+  });
+
+  it("cancels a legacy pending order without a checkout url and creates a new one", async () => {
+    // Migration 0012 allows only one pending checkout per user+product; any
+    // prior pending row (even with empty checkout_url) must be cancelled
+    // before a fresh order is inserted.
+    const db = dbMock({ first: { id: "user_1", role: "master" }, pendingOrder: { id: "order_stale", checkout_url: null } });
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      id: "yk_new", status: "pending", confirmation: { confirmation_url: "https://yookassa.test/new" },
+    }), { status: 200, headers: { "content-type": "application/json" } }));
+
+    const result = await createYooKassaPayment(db, { telegramId: "42", productId: "package-starter" }, { shopId: "1426606", secretKey: "secret", returnUrl: "https://site.test", fetcher });
+
+    expect(result.orderId).not.toBe("order_stale");
+    expect(result.paymentUrl).toBe("https://yookassa.test/new");
+    const cancel = db.calls.find(call => String(call.sql).includes("status='cancelled'"));
+    expect(cancel.args).toEqual(["order_stale"]);
+    const insert = db.calls.find(call => String(call.sql).includes("INSERT INTO orders"));
+    expect(insert.args[0]).not.toBe("order_stale");
+    const update = db.calls.find(call => String(call.sql).includes("UPDATE orders SET provider_payment_id"));
+    expect(update.args).toEqual(["yk_new", "https://yookassa.test/new", 2500, result.orderId]);
+  });
+
+  it("accepts website support requests authenticated by Telegram initData", async () => {
+    // Regression: /me/support previously verified a BOT HMAC token, which a
+    // browser Mini App can never present — every in-app support submit got 401.
+    const params = new URLSearchParams({ user: JSON.stringify({ id: 673947355 }), auth_date: "1" });
+    const secret = createHmac("sha256", "WebAppData").update("telegram-token").digest();
+    const checkString = [...params.entries()].sort(([left], [right]) => left.localeCompare(right)).map(([key, value]) => `${key}=${value}`).join("\n");
+    params.set("hash", createHmac("sha256", secret).update(checkString).digest("hex"));
+    const db = dbMock({ first: { id: "user_1", telegram_id: "673947355" } });
+    const response = await worker.fetch(new Request("https://api.example/me/support", {
+      method: "POST",
+      headers: { "content-type": "application/json", "X-Telegram-Init-Data": params.toString() },
+      body: JSON.stringify({ category: "payment", text: "Кнопка оплаты не работает" }),
+    }), { DB: db, TELEGRAM_BOT_TOKEN: "telegram-token" });
+    expect(response.status).toBe(200);
+    const insert = db.calls.find(call => String(call.sql).includes("INSERT INTO website_support_requests"));
+    expect(insert.args[1]).toBe("673947355");
+  });
+
+  it("creates a fresh payment instead of reusing an already-opened checkout link", async () => {
+    // YooKassa contract links die once opened; even a fresh pending row must
+    // not have its link served twice — the second user tap needs a NEW payment.
+    const fresh = new Date(Date.now() - 2 * 60 * 1000).toISOString().replace("T", " ").slice(0, 19);
+    const db = dbMock({ first: { id: "user_1", role: "user" }, pendingOrder: { id: "order_opened", checkout_url: "https://yookassa.test/pay/opened", amount_minor: 3500, created_at: fresh } });
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      id: "yk_second", status: "pending", confirmation: { confirmation_url: "https://yookassa.test/second" },
+    }), { status: 200, headers: { "content-type": "application/json" } }));
+
+    const result = await createYooKassaPayment(db, { telegramId: "42", productId: "package-starter" }, { shopId: "1426606", secretKey: "secret", returnUrl: "https://site.test", fetcher });
+
+    expect(result.paymentUrl).toBe("https://yookassa.test/second");
+    expect(result.orderId).not.toBe("order_opened");
+    expect(fetcher).toHaveBeenCalledTimes(1);
+  });
+
+  it("creates a fresh payment for every checkout tap (no link reuse)", async () => {
+    const fresh = new Date(Date.now() - 2 * 60 * 1000).toISOString().replace("T", " ").slice(0, 19);
+    const db = dbMock({ first: { id: "user_1", role: "user" }, pendingOrder: { id: "order_1", checkout_url: "https://yookassa.test/pay/1", amount_minor: 3500, created_at: fresh } });
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      id: "yk_new", status: "pending", confirmation: { confirmation_url: "https://yookassa.test/new" },
+    }), { status: 200, headers: { "content-type": "application/json" } }));
+
+    const result = await createYooKassaPayment(db, { telegramId: "42", productId: "package-starter" }, { shopId: "1426606", secretKey: "secret", returnUrl: "https://site.test", fetcher });
+
+    expect(result.paymentUrl).toBe("https://yookassa.test/new");
+    expect(result.orderId).not.toBe("order_1");
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    const cancel = db.calls.find(call => String(call.sql).includes("status='cancelled'"));
+    expect(cancel.args).toEqual(["order_1"]);
+  });
+
+  it("cancels a pending order whose expired checkout link was already reused and creates a fresh payment", async () => {
+    // YooKassa checkout links expire; re-serving an old pending link caused the
+    // user-visible «время истекло» loop. A stale row must be canceled and a new
+    // order + payment created instead.
+    const stale = new Date(Date.now() - 3 * 60 * 60 * 1000).toISOString().replace("T", " ").slice(0, 19);
+    const db = dbMock({ first: { id: "user_1", role: "user" }, pendingOrder: { id: "order_old", checkout_url: "https://yookassa.test/pay/old", amount_minor: 3500, created_at: stale } });
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      id: "yk_fresh", status: "pending", confirmation: { confirmation_url: "https://yookassa.test/fresh" },
+    }), { status: 200, headers: { "content-type": "application/json" } }));
+
+    const result = await createYooKassaPayment(db, { telegramId: "42", productId: "package-starter" }, { shopId: "1426606", secretKey: "secret", returnUrl: "https://site.test", fetcher });
+
+    expect(result.orderId).not.toBe("order_old");
+    expect(result.paymentUrl).toBe("https://yookassa.test/fresh");
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    const cancel = db.calls.find(call => String(call.sql).includes("status='cancelled'"));
+    expect(cancel.args).toEqual(["order_old"]);
+    const insert = db.calls.find(call => String(call.sql).includes("INSERT INTO orders"));
+    expect(insert.args[0]).not.toBe("order_old");
+    const update = db.calls.find(call => String(call.sql).includes("UPDATE orders SET provider_payment_id"));
+    expect(update.args).toEqual(["yk_fresh", "https://yookassa.test/fresh", 3500, result.orderId]);
+  });
+
+  it.each([
+    ["package", "Старт", "package-starter", 3500],
+    ["subscription", "Start", "subscription-start", 14900],
+  ])("allows a second paid %s purchase", async (productType, productName, productId, amountMinor) => {
+    const db = dbMock({ first: { id: "user_1", role: "user" } });
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      id: `yk_${productType}_2`, status: "pending", confirmation: { confirmation_url: `https://yookassa.test/${productType}/2` },
+    }), { status: 200, headers: { "content-type": "application/json" } }));
+
+    const result = await createYooKassaPayment(db, { telegramId: "42", productId }, {
+      shopId: "1426606", secretKey: "secret", returnUrl: "https://site.test", fetcher,
+    });
+
+    expect(result.orderId).toEqual(expect.any(String));
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    const insert = db.calls.find(call => String(call.sql).includes("INSERT INTO orders"));
+    expect(insert.args).toEqual([expect.any(String), "user_1", productType, productName, amountMinor, "RUB", "yookassa", expect.any(String)]);
+  });
+
   it("verifies YooKassa payment server-side and fulfills a webhook only once", async () => {
     const db = dbMock({ first: { id: "order_1", user_id: "u1", product_type: "package", product_name: "Старт", amount_minor: 3500, currency: "RUB", status: "pending", provider_payment_id: "yk_payment_1" } });
     const fetcher = vi.fn().mockImplementation(async () => new Response(JSON.stringify({
@@ -125,6 +234,27 @@ describe("Robokassa payments and entitlements", () => {
     expect(second.status).toBe(200);
     expect(db.calls.filter((call) => call.batch).length).toBe(1);
     expect(fetcher).toHaveBeenCalledTimes(2);
+  });
+
+  it("alerts the owner on the first webhook failure and suppresses repeats for fifteen minutes", async () => {
+    const db = dbMock();
+    let cooldownChecks = 0;
+    db.prepare = (sql) => ({
+      bind(...args) { db.calls.push({ sql, args }); return this; },
+      async first() {
+        if (String(sql).includes("critical_event_alerts")) return { count: 1 };
+        return String(sql).includes("critical_alert_cooldowns") ? (cooldownChecks++ ? { id: "webhook_failure" } : null) : null;
+      },
+      async run() { return { success: true, meta: { changes: 1 } }; },
+    });
+    const fetcher = vi.fn().mockResolvedValue(Response.json({ ok: true }));
+    const env = { ADMIN_TELEGRAM_USER_ID: "42", OWNER_ALERT_BOT_TOKEN: "owner-bot", FETCH: fetcher };
+
+    await reportCriticalEvent(db, env, "webhook_failure", { provider: "YooKassa" });
+    await reportCriticalEvent(db, env, "webhook_failure", { provider: "YooKassa" });
+
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(JSON.parse(fetcher.mock.calls[0][1].body).text).toContain("сбое webhook YooKassa");
   });
 
   it("creates one pending receipt for a verified YooKassa payment", async () => {

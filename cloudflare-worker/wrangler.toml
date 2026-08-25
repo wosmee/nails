@@ -9,5 +9,5 @@ database_id = "b34333ec-e673-4c56-8757-32d49995fbf7"
 migrations_dir = "migrations"
 
 [vars]
-ROBOKASSA_SUCCESS_URL = "https://nailmood-site.vinogradrossii.workers.dev/?payment=success"
-ROBOKASSA_FAIL_URL = "https://nailmood-site.vinogradrossii.workers.dev/?payment=fail"
+YOOKASSA_SUCCESS_URL = "https://nailmood-site.vinogradrossii.workers.dev/?payment=success"
+YOOKASSA_FAIL_URL = "https://nailmood-site.vinogradrossii.workers.dev/?payment=fail"

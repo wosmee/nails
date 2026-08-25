@@ -19,7 +19,7 @@ npx wrangler deploy --config wrangler-site.toml
 
 The public address is `https://nailmood-site.vinogradrossii.workers.dev/`.
 
-The static website contains no AI, Telegram, or payment secrets. When opened through Telegram Web App it calls the API Worker to create an order using only a server-validated product ID; the API returns a signed hosted Robokassa payment URL. Payment confirmation and access fulfilment are handled only by the API Worker's Robokassa callback.
+The static website contains no AI, Telegram, or payment secrets. When opened through Telegram Web App it calls the API Worker to create an order using only a server-validated product ID; the API returns a signed hosted YooKassa payment URL. Payment confirmation and access fulfilment are handled only by the API Worker's YooKassa callback.
 
 Public documents on the same resource:
 

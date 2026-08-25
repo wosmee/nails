@@ -17,6 +17,8 @@ import time
 from pathlib import Path
 from typing import Mapping, TextIO
 
+from dotenv import load_dotenv
+
 ROOT = Path(__file__).resolve().parents[1]
 BOT_MODULES = ("app.bot", "app.master_review_bot", "app.support_review_bot", "app.receipt_bot")
 REQUIRED_VARIABLES = (
@@ -49,7 +51,9 @@ def log_event(event: str, *, level: str = "info", **fields: object) -> None:
 
 def require_configuration(environment: Mapping[str, str] | None = None) -> None:
     """Fail before spawning children when a required environment variable is absent."""
-    environment = os.environ if environment is None else environment
+    if environment is None:
+        load_dotenv(ROOT / ".env")
+        environment = os.environ
     missing = [key for key in REQUIRED_VARIABLES if not environment.get(key)]
     if missing:
         log_event("configuration_invalid", level="error", missing=", ".join(missing))

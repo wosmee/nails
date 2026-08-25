@@ -25,3 +25,4 @@ node_modules/
 nul
 .support_note.tmp
 .DS_Store
+logs_four_bots.log

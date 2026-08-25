@@ -57,6 +57,98 @@ class CatalogSitePublishTests(unittest.TestCase):
         application.create_task.assert_called_once()
         self.assertTrue(application.bot_data["catalog_publish_scheduled"])
 
+    def test_retries_cloudflare_deploy_once_and_succeeds(self):
+        build_ok = subprocess.CompletedProcess([], 0, stdout="built", stderr="")
+        deploy_failed = subprocess.CalledProcessError(1, ["wrangler"], output="partial", stderr="CF error 8000066")
+        deploy_ok = subprocess.CompletedProcess([], 0, stdout="deployed", stderr="")
+
+        runner = Mock(side_effect=[build_ok, deploy_failed, deploy_ok])
+
+        result = publish_catalog(Path("E:/nails"), runner=runner)
+
+        self.assertEqual(result, "deployed")
+        self.assertEqual(runner.call_count, 3)
+
+    def test_deploy_error_message_carries_cloudflare_details_after_final_attempt(self):
+        build_ok = subprocess.CompletedProcess([], 0, stdout="built", stderr="")
+        deploy_failed = subprocess.CalledProcessError(1, ["wrangler"], output="", stderr="A hanging asynchronous signal occurred.")
+
+        runner = Mock(side_effect=[build_ok, deploy_failed, deploy_failed])
+
+        with self.assertRaisesRegex(RuntimeError, "hanging asynchronous signal"):
+            publish_catalog(Path("E:/nails"), runner=runner)
+
+        self.assertEqual(runner.call_count, 3)
+
+
+class MasterWorkSiteSyncTests(unittest.TestCase):
+    @staticmethod
+    def make_update(data):
+        query = SimpleNamespace(answer=AsyncMock(), data=data, message=SimpleNamespace(reply_markup=None))
+        return SimpleNamespace(callback_query=query, effective_user=SimpleNamespace(id=202, username="master"))
+
+    @staticmethod
+    def make_context(user_data=None):
+        return SimpleNamespace(user_data=user_data or {}, bot_data={}, application=SimpleNamespace(create_task=Mock()))
+
+    def test_discarding_master_work_schedules_site_publish(self):
+        from app.bot import callbacks
+
+        update = self.make_update("mastercard:discard:9")
+        context = self.make_context()
+        card = {"id": 9, "creator_id": 202, "status": "черновик"}
+        with (
+            patch("app.bot.cancel_pending_payment", new=AsyncMock()),
+            patch("app.bot.catalog") as catalog,
+            patch("app.bot.schedule_catalog_publish") as schedule,
+            patch("app.bot._replace_with_text", new=AsyncMock()),
+            patch("app.bot.user_role", return_value="мастер"),
+            patch("app.bot.menu_keyboard"),
+        ):
+            catalog.return_value.get_design.return_value = card
+            asyncio.run(callbacks(update, context))
+
+        schedule.assert_called_once_with(context)
+
+    def test_finishing_step_editing_with_changes_schedules_site_publish(self):
+        from app.bot import callbacks
+
+        update = self.make_update("card:editdone:9")
+        context = self.make_context({"card_edit_field": {"design_id": 9, "step": 0}, "card_edit_dirty": True})
+        with (
+            patch("app.bot.cancel_pending_payment", new=AsyncMock()),
+            patch("app.bot.access") as access,
+            patch("app.bot.catalog") as catalog,
+            patch("app.bot.schedule_catalog_publish") as schedule,
+            patch("app.bot._replace_with_text", new=AsyncMock()),
+            patch("app.bot.user_role", return_value="владелец"),
+        ):
+            access.return_value.has_permission.return_value = True
+            catalog.return_value.get_design.return_value = {"id": 9, "status": "опубликован"}
+            asyncio.run(callbacks(update, context))
+
+        schedule.assert_called_once_with(context)
+        self.assertNotIn("card_edit_dirty", context.user_data)
+
+    def test_finishing_step_editing_without_changes_skips_site_publish(self):
+        from app.bot import callbacks
+
+        update = self.make_update("card:editdone:9")
+        context = self.make_context({})
+        with (
+            patch("app.bot.cancel_pending_payment", new=AsyncMock()),
+            patch("app.bot.access") as access,
+            patch("app.bot.catalog") as catalog,
+            patch("app.bot.schedule_catalog_publish") as schedule,
+            patch("app.bot._replace_with_text", new=AsyncMock()),
+            patch("app.bot.user_role", return_value="владелец"),
+        ):
+            access.return_value.has_permission.return_value = True
+            catalog.return_value.get_design.return_value = {"id": 9, "status": "опубликован"}
+            asyncio.run(callbacks(update, context))
+
+        schedule.assert_not_called()
+
     def test_uploaded_public_card_schedules_site_publish(self):
         class TelegramFile:
             async def download_to_drive(self, custom_path):

@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import worker, { generationRequest } from "../src/index.js";
+import worker, { generationRequest, validateReferenceImages, reportCriticalEvent } from "../src/index.js";
 
 function signedInitData(telegramId, botToken) {
   const params = new URLSearchParams({ user: JSON.stringify({ id: telegramId }), auth_date: "1" });
@@ -9,6 +9,11 @@ function signedInitData(telegramId, botToken) {
   params.set("hash", createHmac("sha256", secret).update(checkString).digest("hex"));
   return params.toString();
 }
+function validReference() {
+  const png = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 3]);
+  return { type: "image/png", dataUrl: `data:image/png;base64,${Buffer.from(png).toString("base64")}` };
+}
+
 function dbMock() {
   const calls = [];
   return {
@@ -21,7 +26,7 @@ function dbMock() {
         async all() { return { results: [] }; },
       };
     },
-    async batch(statements) { calls.push({ batch: statements }); return []; },
+    async batch(statements) { calls.push({ batch: statements }); return statements.map(() => ({ success: true, meta: { changes: 1 } })); },
   };
 }
 
@@ -38,7 +43,7 @@ describe("website generations", () => {
 
   it("rejects a generation without an active package or subscription", async () => {
     const db = dbMock();
-    await expect(generationRequest(db, { id: "user_1" }, [{ type: "image/jpeg", dataUrl: "data:image/jpeg;base64,cmVm" }])).rejects.toThrow("No active generation access");
+    await expect(generationRequest(db, { id: "user_1" }, [{ ...validReference() }])).rejects.toThrow("No active generation access");
   });
 
   it("reserves one generation from an active entitlement before recording the request", async () => {
@@ -48,22 +53,34 @@ describe("website generations", () => {
       async first() { return String(sql).includes("FROM entitlements") ? { id: "credit_1", product_type: "trial" } : null; },
       async run() { return { success: true, meta: { changes: 1 } }; },
     });
-    await generationRequest(db, { id: "user_1" }, [{ type: "image/jpeg", dataUrl: "data:image/jpeg;base64,cmVm" }]);
+    await generationRequest(db, { id: "user_1" }, [{ ...validReference() }]);
     expect(db.calls.some(call => String(call.sql).includes("UPDATE entitlements SET generations_remaining=generations_remaining-1"))).toBe(true);
     expect(db.calls.some(call => String(call.sql).includes("INSERT INTO generations (id,user_id,entitlement_id,status)"))).toBe(true);
+  });
+
+  it("validates binary signatures, byte size, dimensions, pixels, and reference count before reserving access", async () => {
+    const png = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 3]);
+    const image = { type: "image/png", dataUrl: `data:image/png;base64,${Buffer.from(png).toString("base64")}` };
+
+    expect(validateReferenceImages([image])).toEqual([expect.objectContaining({ format: "png", bytes: png.length, width: 2, height: 3, pixels: 6 })]);
+    expect(() => validateReferenceImages([{ ...image, type: "image/jpeg" }])).toThrow("does not match");
+    expect(() => validateReferenceImages([{ ...image, dataUrl: `data:image/png;base64,${Buffer.from([255, 216, 255, 224]).toString("base64")}` }])).toThrow("invalid PNG");
+    expect(() => validateReferenceImages([{ ...image, dataUrl: `data:image/png;base64,${Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 78, 32, 0, 0, 78, 32]).toString("base64")}` }])).toThrow("too many pixels");
+    expect(() => validateReferenceImages(Array(7).fill(image))).toThrow("six");
   });
 
   it("rejects a generation when the authenticated account exceeded its short rate limit", async () => {
     const db = dbMock();
     db.prepare = (sql) => ({
       bind(...args) { db.calls.push({ sql, args }); return this; },
-      async first() { return String(sql).includes("COUNT(*) AS count FROM request_rate_limits") ? { count: 1 } : { id: "user_1", telegram_id: "42", role: "user" }; },
+      async first() { return { id: "user_1", telegram_id: "42", role: "user" }; },
       async run() { return { success: true, meta: { changes: 1 } }; },
     });
+    db.batch = async () => [{ success: true, meta: { changes: 0 } }];
     const request = new Request("https://api.example/me/generations", {
       method: "POST",
       headers: { "content-type": "application/json", "CF-Connecting-IP": "203.0.113.7", "X-Telegram-Init-Data": signedInitData(42, "telegram-token") },
-      body: JSON.stringify({ references: [{ type: "image/jpeg", dataUrl: "data:image/jpeg;base64,cmVm" }] }),
+      body: JSON.stringify({ references: [{ ...validReference() }] }),
     });
 
     const response = await worker.fetch(request, { DB: db, TELEGRAM_BOT_TOKEN: "telegram-token" });
@@ -87,7 +104,7 @@ describe("website generations", () => {
     const request = new Request("https://api.example/me/generations", {
       method: "POST",
       headers: { "content-type": "application/json", "X-Telegram-Init-Data": signedInitData(42, "telegram-token") },
-      body: JSON.stringify({ references: [{ type: "image/jpeg", dataUrl: "data:image/jpeg;base64,cmVm" }] }),
+      body: JSON.stringify({ references: [{ ...validReference() }] }),
     });
     const response = await worker.fetch(request, { DB: db, TELEGRAM_BOT_TOKEN: "telegram-token", AI_API_KEY: "vision-key ", AI_BASE_URL: "https://api.example/v1", AI_MODEL: "vision", IMAGE_AI_API_KEY: "image-key ", IMAGE_AI_BASE_URL: "https://api.example/v1", IMAGE_AI_MODEL: "image", FETCH: fetcher });
 
@@ -112,7 +129,7 @@ describe("website generations", () => {
     const request = new Request("https://api.example/me/generations", {
       method: "POST",
       headers: { "content-type": "application/json", "X-Telegram-Init-Data": signedInitData(42, "telegram-token") },
-      body: JSON.stringify({ references: [{ type: "image/jpeg", dataUrl: "data:image/jpeg;base64,cmVm" }] }),
+      body: JSON.stringify({ references: [{ ...validReference() }] }),
     });
 
     const response = await worker.fetch(request, { DB: db, TELEGRAM_BOT_TOKEN: "telegram-token", AI_API_KEY: "vision-key", AI_BASE_URL: "https://api.example/v1", AI_MODEL: "vision", IMAGE_AI_API_KEY: "image-key", IMAGE_AI_BASE_URL: "https://api.example/v1", IMAGE_AI_MODEL: "image", FETCH: fetcher });
@@ -140,13 +157,42 @@ describe("website generations", () => {
     const request = new Request("https://api.example/me/generations", {
       method: "POST",
       headers: { "content-type": "application/json", "X-Telegram-Init-Data": signedInitData(42, "telegram-token") },
-      body: JSON.stringify({ references: [{ type: "image/jpeg", dataUrl: "data:image/jpeg;base64,cmVm" }] }),
+      body: JSON.stringify({ references: [{ ...validReference() }] }),
     });
 
     const response = await worker.fetch(request, { DB: db, TELEGRAM_BOT_TOKEN: "telegram-token", AI_API_KEY: "vision-key", AI_BASE_URL: "https://api.example/v1", AI_MODEL: "vision", IMAGE_AI_API_KEY: "image-key", IMAGE_AI_BASE_URL: "https://api.example/v1", IMAGE_AI_MODEL: "image", FETCH: fetcher });
 
     expect(response.status).toBe(200);
     expect(visionAttempts).toBe(2);
+  });
+
+  it("alerts the owner once when three generation failures occur within five minutes", async () => {
+    const db = dbMock();
+    db.prepare = (sql) => ({
+      bind(...args) { db.calls.push({ sql, args }); return this; },
+      async first() { return String(sql).includes("critical_event_alerts") ? { count: 2 } : null; },
+      async run() { return { success: true, meta: { changes: 1 } }; },
+    });
+    const fetcher = async (url, options) => {
+      expect(url).toBe("https://api.telegram.org/botowner-bot/sendMessage");
+      expect(JSON.parse(options.body)).toMatchObject({ chat_id: "42", text: expect.stringContaining("3 сбоя генерации") });
+      return Response.json({ ok: true });
+    };
+
+    await reportCriticalEvent(db, { ADMIN_TELEGRAM_USER_ID: "42", OWNER_ALERT_BOT_TOKEN: "owner-bot", FETCH: fetcher }, "generation_failure");
+
+    expect(db.calls.some(call => String(call.sql).includes("INSERT INTO critical_event_alerts"))).toBe(true);
+  });
+
+  it("does not alert before the generation failure threshold", async () => {
+    const db = dbMock();
+    db.prepare = (sql) => ({
+      bind(...args) { db.calls.push({ sql, args }); return this; },
+      async first() { return String(sql).includes("critical_event_alerts") ? { count: 1 } : null; },
+      async run() { return { success: true, meta: { changes: 1 } }; },
+    });
+
+    await reportCriticalEvent(db, { ADMIN_TELEGRAM_USER_ID: "42", OWNER_ALERT_BOT_TOKEN: "owner-bot", FETCH: () => { throw new Error("must not notify"); } }, "generation_failure");
   });
 
   it("returns three transient images for an authenticated generation", async () => {
@@ -166,7 +212,7 @@ describe("website generations", () => {
     const request = new Request("https://api.example/me/generations", {
       method: "POST",
       headers: { "content-type": "application/json", "X-Telegram-Init-Data": signedInitData(42, "telegram-token") },
-      body: JSON.stringify({ references: [{ type: "image/jpeg", dataUrl: "data:image/jpeg;base64,cmVm" }], preferences: "миндаль" }),
+      body: JSON.stringify({ references: [{ ...validReference() }], preferences: "миндаль" }),
     });
     const response = await worker.fetch(request, { DB: db, TELEGRAM_BOT_TOKEN: "telegram-token", AI_API_KEY: "vision-key", AI_BASE_URL: "https://api.example/v1", AI_MODEL: "vision", IMAGE_AI_API_KEY: "image-key", IMAGE_AI_BASE_URL: "https://api.example/v1", IMAGE_AI_MODEL: "image", FETCH: fetcher });
 

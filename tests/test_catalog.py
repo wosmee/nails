@@ -46,6 +46,11 @@ class CatalogTests(unittest.TestCase):
         self.catalog.delete_design(design_id)
         self.assertIsNone(self.catalog.get_design(design_id))
 
+    def test_second_delete_does_not_report_a_new_operation(self):
+        design_id = self.create_design("Удаляемая карточка")
+        self.assertTrue(self.catalog.delete_design(design_id))
+        self.assertFalse(self.catalog.delete_design(design_id))
+
     def test_design_can_be_published_by_id(self):
         design_id = self.create_design("Черновая карточка", status="черновик")
         self.catalog.publish_design(design_id)

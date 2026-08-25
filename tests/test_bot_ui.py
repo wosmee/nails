@@ -66,13 +66,14 @@ class CatalogKeyboardTests(unittest.TestCase):
         self.assertNotIn("filterclear", cleared)
         self.assertIn("catalog:0", cleared)
 
-    def test_generation_button_is_hidden_without_subscription(self):
+    def test_generation_keyboard_hides_bot_purchase_actions_when_access_is_missing(self):
         locked = generation_keyboard(False, trial_available=False)
         unlocked = generation_keyboard(True, trial_available=False)
         locked_callbacks = [button.callback_data for row in locked.inline_keyboard for button in row]
         unlocked_callbacks = [button.callback_data for row in unlocked.inline_keyboard for button in row]
         self.assertNotIn("generate:run", locked_callbacks)
         self.assertIn("generate:run", unlocked_callbacks)
+        self.assertFalse(any(callback.startswith("billing:") for callback in locked_callbacks))
 
         keyboard = reanalyze_review_keyboard(17, 2)
         callbacks = [button.callback_data for row in keyboard.inline_keyboard for button in row]

@@ -79,6 +79,12 @@ class RemoteFavorites:
     def pending_admin_user_operations(self, owner_id: int) -> list[dict]:
         return self._request(owner_id, "/internal/admin-users/operations").get("operations", [])
 
+    def pending_website_support_requests(self, owner_id: int) -> list[dict]:
+        return self._request(owner_id, "/internal/support-requests").get("requests", [])
+
+    def complete_website_support_request(self, owner_id: int, request_id: str, status: str, error: str = "") -> dict:
+        return self._request(owner_id, f"/internal/support-requests/{request_id}/complete", method="POST", payload={"status": status, "error": error})
+
     def complete_admin_user_operation(self, owner_id: int, operation_id: str, status: str, error: str = "") -> dict:
         return self._request(owner_id, f"/internal/admin-users/operations/{operation_id}/complete", method="POST", payload={"status": status, "error": error})
 

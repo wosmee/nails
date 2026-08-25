@@ -10,13 +10,13 @@ from pathlib import Path
 
 PACKAGES = {
     "Пробный": {"generations": 2, "stars": 0, "master_stars": 0},
-    "Старт": {"generations": 5, "stars": 35, "master_stars": 20},
+    "Старт": {"generations": 5, "stars": 35, "master_stars": 25},
     "Любитель": {"generations": 10, "stars": 50, "master_stars": 35},
 }
 SUBSCRIPTIONS = {
-    "Start": {"daily_generations": 5, "stars": 149, "master_stars": 110},
-    "Pro": {"daily_generations": 8, "stars": 199, "master_stars": 149},
-    "Premium": {"daily_generations": 11, "stars": 259, "master_stars": 205},
+    "Start": {"daily_generations": 5, "stars": 149, "master_stars": 99},
+    "Pro": {"daily_generations": 8, "stars": 199, "master_stars": 139},
+    "Premium": {"daily_generations": 11, "stars": 259, "master_stars": 179},
 }
 ORDERS = {"subscription", "package"}
 
@@ -108,11 +108,19 @@ class GenerationLedger:
         if order_type not in ORDERS:
             raise ValueError("Неизвестный тип заказа")
         stars = self.price(order_type, name, discounted)
-        payload = f"nails:{uuid.uuid4().hex}"
         with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute(
+                "SELECT * FROM billing_orders WHERE user_id=? AND order_type=? AND product_name=? AND stars=? AND status='pending' ORDER BY id DESC LIMIT 1",
+                (user_id, order_type, name, stars),
+            ).fetchone()
+            if existing:
+                db.commit()
+                return dict(existing)
+            payload = f"nails:{uuid.uuid4().hex}"
             cur = db.execute("INSERT INTO billing_orders (user_id,order_type,product_name,stars,payload,created_at) VALUES (?,?,?,?,?,?)", (user_id, order_type, name, stars, payload, _iso(None)))
             db.commit()
-            return {"id": cur.lastrowid, "user_id": user_id, "order_type": order_type, "product_name": name, "stars": stars, "payload": payload}
+            return {"id": cur.lastrowid, "user_id": user_id, "order_type": order_type, "product_name": name, "stars": stars, "payload": payload, "status": "pending"}
 
     def complete_order(self, payload: str, telegram_payment_id: str, now: datetime | None = None):
         with self._connection() as db:
@@ -208,10 +216,19 @@ class GenerationLedger:
             return bool(db.execute("SELECT 1 FROM generation_packages WHERE user_id=? AND name='Пробный' LIMIT 1", (user_id,)).fetchone())
 
     def ensure_trial(self, user_id: int, now: datetime | None = None):
-        if self.has_claimed_trial(user_id):
-            return False
-        self.grant_package(user_id, "Пробный", now=now, source="trial")
-        return True
+        started = _utc(now)
+        with self._connection() as db:
+            db.execute("BEGIN IMMEDIATE")
+            existing = db.execute("SELECT 1 FROM generation_packages WHERE user_id=? AND name='Пробный' LIMIT 1", (user_id,)).fetchone()
+            if existing:
+                db.rollback()
+                return False
+            db.execute(
+                "INSERT INTO generation_packages (user_id,name,remaining,granted_at,expires_at,source) VALUES (?,?,?,?,?,?)",
+                (user_id, "Пробный", PACKAGES["Пробный"]["generations"], _iso(started), _iso(started + timedelta(hours=72)), "trial"),
+            )
+            db.commit()
+            return True
 
     def refund_consumption(self, token: str, now: datetime | None = None):
         with self._connection() as db:

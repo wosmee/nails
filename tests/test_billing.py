@@ -18,10 +18,10 @@ class BillingTests(unittest.TestCase):
         self.temp.cleanup()
 
     def test_catalog_prices_match_agreed_tariffs(self):
-        self.assertEqual(PACKAGES["Старт"], {"generations": 5, "stars": 35, "master_stars": 20})
+        self.assertEqual(PACKAGES["Старт"], {"generations": 5, "stars": 35, "master_stars": 25})
         self.assertEqual(SUBSCRIPTIONS["Premium"]["daily_generations"], 11)
         self.assertEqual(SUBSCRIPTIONS["Premium"]["stars"], 259)
-        self.assertEqual(SUBSCRIPTIONS["Pro"]["master_stars"], 149)
+        self.assertEqual(SUBSCRIPTIONS["Pro"]["master_stars"], 139)
 
     def test_package_expires_after_72_hours(self):
         self.ledger.grant_package(7, "Любитель", now=self.now)
@@ -34,6 +34,15 @@ class BillingTests(unittest.TestCase):
         self.assertFalse(self.ledger.ensure_trial(7, now=self.now))
         self.assertEqual(self.ledger.available(7, now=self.now), 2)
 
+    def test_trial_claim_is_atomic_when_two_requests_race(self):
+        import concurrent.futures
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(executor.map(lambda _: self.ledger.ensure_trial(7, now=self.now), range(2)))
+
+        self.assertEqual(results.count(True), 1)
+        self.assertEqual(self.ledger.available(7, now=self.now), 2)
+
     def test_pending_orders_can_be_cancelled(self):
         order = self.ledger.create_order(7, "package", "Старт")
 
@@ -42,6 +51,27 @@ class BillingTests(unittest.TestCase):
         self.assertFalse(self.ledger.cancel_order(order["payload"], 7))
         with self.assertRaises(ValueError):
             self.ledger.complete_order(order["payload"], "charge-1", now=self.now)
+
+    def test_repeated_checkout_reuses_one_pending_order(self):
+        first = self.ledger.create_order(7, "package", "Старт")
+        repeated = self.ledger.create_order(7, "package", "Старт")
+
+        self.assertEqual(repeated["id"], first["id"])
+        self.assertEqual(repeated["payload"], first["payload"])
+
+    def test_paid_package_can_be_purchased_again(self):
+        first = self.ledger.create_order(7, "package", "Старт")
+        self.ledger.complete_order(first["payload"], "charge-package-1", now=self.now)
+        second = self.ledger.create_order(7, "package", "Старт")
+        self.assertNotEqual(second["id"], first["id"])
+        self.assertEqual(second["status"], "pending")
+
+    def test_paid_subscription_can_be_purchased_again(self):
+        first = self.ledger.create_order(7, "subscription", "Start")
+        self.ledger.complete_order(first["payload"], "charge-subscription-1", now=self.now)
+        second = self.ledger.create_order(7, "subscription", "Start")
+        self.assertNotEqual(second["id"], first["id"])
+        self.assertEqual(second["status"], "pending")
 
     def test_package_is_always_consumed_before_subscription(self):
         self.ledger.grant_package(7, "Старт", now=self.now)
@@ -92,11 +122,11 @@ class BillingTests(unittest.TestCase):
 
     def test_discounted_price_and_paid_order_are_idempotent(self):
         self.assertEqual(self.ledger.price("package", "Старт", discounted=False), 35)
-        self.assertEqual(self.ledger.price("package", "Старт", discounted=True), 20)
+        self.assertEqual(self.ledger.price("package", "Старт", discounted=True), 25)
         order = self.ledger.create_order(7, "package", "Старт", discounted=True)
         completed, applied = self.ledger.complete_order(order["payload"], "charge-1", now=self.now)
         self.assertTrue(applied)
-        self.assertEqual(completed["stars"], 20)
+        self.assertEqual(completed["stars"], 25)
         self.assertEqual(self.ledger.available(7, now=self.now), 5)
         _, applied_again = self.ledger.complete_order(order["payload"], "charge-1", now=self.now)
         self.assertFalse(applied_again)
@@ -115,13 +145,13 @@ class BillingTests(unittest.TestCase):
         self.assertEqual(len(guide_buttons), 1)
         self.assertEqual(guide_buttons[0].text, "ℹ️ Подробнее о пакетах и подписках")
 
-    def test_generation_keyboard_offers_access_options_and_trial_once(self):
+    def test_generation_keyboard_does_not_offer_bot_checkout_when_access_is_missing(self):
         keyboard = bot.generation_keyboard(can_generate=False, trial_available=True)
         labels = [button.text for row in keyboard.inline_keyboard for button in row]
 
-        self.assertIn("📦 Купить пакет", labels)
-        self.assertIn("📅 Купить подписку", labels)
-        self.assertIn("🎁 Пробный пакет · 2 генерации", labels)
+        self.assertNotIn("📦 Купить пакет", labels)
+        self.assertNotIn("📅 Купить подписку", labels)
+        self.assertNotIn("🎁 Пробный пакет · 2 генерации", labels)
         self.assertNotIn("✨ Создать 3 AI-идеи", labels)
 
 

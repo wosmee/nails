@@ -52,6 +52,26 @@ class FakeVisionClient:
         self.chat = type("Chat", (), {"completions": FakeVisionCompletions()})()
 
 
+class FlakyImages:
+    """Fail the first N generate() calls, then succeed."""
+
+    def __init__(self, failures):
+        self.failures = failures
+        self.calls = 0
+
+    def generate(self, **kwargs):
+        self.calls += 1
+        if self.calls <= self.failures:
+            raise RuntimeError("provider outage")
+        image = type("Image", (), {"b64_json": base64.b64encode(b"recovered").decode(), "url": None})()
+        return type("Response", (), {"data": [image]})()
+
+
+class FlakyClient:
+    def __init__(self, failures):
+        self.images = FlakyImages(failures)
+
+
 class GeneratorTests(unittest.TestCase):
     def test_generates_three_distinct_concepts_from_moodboard_files(self):
         with TemporaryDirectory() as directory:
@@ -86,6 +106,63 @@ class GeneratorTests(unittest.TestCase):
                 generator.generate([reference], Path(directory) / "output")
         self.assertEqual(first.images.calls, 2)
         self.assertEqual(second.images.calls, 1)
+
+    def _references(self, root: Path):
+        reference = root / "mood.jpg"
+        reference.write_bytes(b"reference")
+        return [reference]
+
+    def test_partial_failure_returns_successes_without_exception(self):
+        class VariationFailImages:
+            def __init__(self):
+                self.prompts = []
+
+            def generate(self, **kwargs):
+                self.prompts.append(kwargs["prompt"])
+                if "Concept variation 2:" in kwargs["prompt"]:
+                    raise RuntimeError("provider outage")
+                image = type("Image", (), {"b64_json": base64.b64encode(b"ok").decode(), "url": None})()
+                return type("Response", (), {"data": [image]})()
+
+        broken_images = VariationFailImages()
+        generator = NailIdeaGenerator(
+            client=type("C", (), {"images": broken_images})(), model="gpt-image-2",
+            vision_client=FakeVisionClient(), vision_model="vision",
+        )
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            generated = generator.generate_with_report(self._references(root), root / "output")
+            self.assertEqual(len(generated["images"]), 2)
+            self.assertTrue(all(path.is_file() for path in generated["images"]))
+        self.assertEqual(generated["failed"], 1)
+        self.assertEqual(len(generated["errors"]), 1)
+        # The refill keeps the same variation index: it stays a full third concept.
+        self.assertEqual(sum("Concept variation 2:" in prompt for prompt in broken_images.prompts), 3)
+
+    def test_total_failure_raises(self):
+        class BrokenImages:
+            def generate(self, **kwargs):
+                raise RuntimeError("provider down")
+
+        broken = NailIdeaGenerator(
+            client=type("BrokenClient", (), {"images": BrokenImages()})(), model="gpt-image-2",
+            vision_client=FakeVisionClient(), vision_model="vision",
+        )
+        with TemporaryDirectory() as directory:
+            with self.assertRaises(RuntimeError):
+                broken.generate_with_report(self._references(Path(directory)), Path(directory) / "output")
+
+    def test_retry_after_failure_uses_a_different_client(self):
+        first = CountingClient("first")
+        second = FlakyClient(0)
+        generator = NailIdeaGenerator(
+            client=[FlakyClient(3), second], model="gpt-image-2",
+            vision_client=FakeVisionClient(), vision_model="vision",
+        )
+        with TemporaryDirectory() as directory:
+            generated = generator.generate_with_report(self._references(Path(directory)), Path(directory) / "output")
+        self.assertEqual(generated["failed"], 0)
+        self.assertGreaterEqual(second.images.calls, 1)
 
 
 class GenerationReferenceTests(unittest.IsolatedAsyncioTestCase):

@@ -2,7 +2,7 @@ const API = "https://nailmood-api.vinogradrossii.workers.dev";
 const telegram = window.Telegram?.WebApp;
 const state = {
   designs: [], catalogs: { ideas: [], masters: [] }, activeCatalog: "ideas", filters: {}, catalogSearch: "", favorites: new Set(JSON.parse(localStorage.getItem("nailmood-favorites") || "[]")),
-  generationToggle: null, favoritesOnly: false, openDesign: null, openCollection: null, collections: [], authenticated: Boolean(telegram?.initData), generationAccess: false,
+  generationToggle: null, favoritesOnly: false, openDesign: null, openCollection: null, collections: [], authenticated: Boolean(telegram?.initData), generationAccess: false, trialUsed: false,
 };
 const groups = [
   ['shape', 'Форма', design => design.shape ? [design.shape] : []], ['length', 'Длина', design => design.length ? [design.length] : []],
@@ -72,9 +72,15 @@ function renderActiveFilters() { const root = document.querySelector("#activeFil
 function renderCollections() {
   const list = document.querySelector("#collectionsList"); list.replaceChildren();
   state.collections.forEach(collection => { const row = document.createElement("button"); const ids = JSON.parse(collection.design_ids || "[]").filter(Number.isSafeInteger); row.className = "collection-row"; row.type = "button"; row.textContent = `${collection.name} · ${ids.length} дизайнов`; row.addEventListener("click", () => openCollection(collection)); list.append(row); });
-  const select = document.querySelector("#dialogCollection"); select.replaceChildren(new Option("Выбери коллекцию", "")); state.collections.forEach(collection => select.add(new Option(collection.name, collection.id)));
 }
-function openCollection(collection) { state.openCollection = collection; state.filters = {}; state.favoritesOnly = false; document.querySelector("#collectionsDialog").close(); render(); }
+
+async function openCollection(collection) {
+  if (pendingCollectionDesignId) {
+    try { await api(`/me/collections/${collection.id}/designs/${pendingCollectionDesignId}`, { method: "POST" }); pendingCollectionDesignId = null; }
+    catch (error) { window.alert(error.message); }
+  }
+  state.openCollection = collection; state.filters = {}; state.favoritesOnly = false; document.querySelector("#collectionsDialog").close(); render();
+}
 function closeCollection() { state.openCollection = null; render(); }
 function similarDesigns(design) {
   const fieldMatches = candidate => [
@@ -96,12 +102,17 @@ function openDesign(design) {
   state.openDesign = design; const dialog = document.querySelector("#designDialog"); const image = document.querySelector("#dialogImage"); image.src = design.image || ""; image.alt = design.title; image.hidden = !design.image;
   document.querySelector("#dialogMeta").textContent = [`Карточка №${design.id}`, design.shape, design.length, design.sourceType].filter(Boolean).join(" · "); document.querySelector("#dialogTitle").textContent = design.title; document.querySelector("#dialogDescription").textContent = design.description;
   const details = [["Цвета", design.colors], ["Стиль", design.style ? [design.style] : []], ["Декор", design.decor], ["Техника", design.technique], ["Вид дизайна", design.designTypes]]; const root = document.querySelector("#dialogDetails"); root.replaceChildren(); details.filter(([, values]) => values.length).forEach(([label, values]) => { const term = document.createElement("dt"); term.textContent = label; const definition = document.createElement("dd"); definition.textContent = values.join(" · "); root.append(term, definition); });
-  document.querySelector("#dialogFavorite").textContent = state.favorites.has(design.id) ? "♥ В избранном" : "♡ В избранное"; renderCollections(); renderSimilarDesigns(design); if (!dialog.open) dialog.showModal();
+  const favBtn = document.querySelector("#dialogFavorite");
+  favBtn.classList.toggle("fav-big-on", state.favorites.has(design.id));
+  favBtn.setAttribute("aria-label", state.favorites.has(design.id) ? "Убрать из избранного" : "Добавить в избранное");
+  renderCollections(); renderSimilarDesigns(design); if (!dialog.open) dialog.showModal();
 }
-function renderCards() { const designs = filteredDesigns(); const root = document.querySelector("#cards"); root.replaceChildren(); document.querySelector("#resultCount").textContent = state.openCollection ? `${state.openCollection.name}: ${designs.length}` : `Найдено: ${designs.length}`; document.querySelector("#collectionViewClear").hidden = !state.openCollection; document.querySelector("#favoriteCount").textContent = state.favorites.size; document.querySelector("#favoritesToggle").setAttribute("aria-pressed", String(state.favoritesOnly)); designs.forEach(design => { const node = document.querySelector("#cardTemplate").content.firstElementChild.cloneNode(true); const image = node.querySelector("img"); image.loading = "lazy"; image.decoding = "async"; image.src = design.thumbnail || design.image || ""; image.srcset = design.thumbnailSrcset || ""; image.sizes = "(max-width: 640px) 50vw, 280px"; image.alt = design.title; node.querySelector(".card-open").addEventListener("click", () => openDesign(design)); const heart = node.querySelector(".heart"); heart.dataset.active = String(state.favorites.has(design.id)); heart.textContent = state.favorites.has(design.id) ? "♥" : "♡"; heart.addEventListener("click", () => toggleFavorite(design.id)); node.querySelector(".meta").textContent = [`Карточка №${design.id}`, design.shape, design.length, design.sourceType].filter(Boolean).join(" · "); node.querySelector("h2").textContent = design.title; node.querySelector(".description").textContent = design.description; [...design.colors, ...design.decor, ...design.technique, ...design.designTypes].slice(0, 5).forEach(value => { const tag = document.createElement("span"); tag.textContent = value; node.querySelector(".tags").append(tag); }); root.append(node); }); }
+function renderCards() { const designs = filteredDesigns(); const root = document.querySelector("#cards"); root.replaceChildren(); document.querySelector("#resultCount").textContent = state.openCollection ? `${state.openCollection.name}: ${designs.length}` : `Найдено: ${designs.length}`; document.querySelector("#collectionViewClear").hidden = !state.openCollection; const favBadge = document.querySelector("#favoriteCountBadge");
+  favBadge.textContent = state.favorites.size;
+  favBadge.hidden = !state.favorites.size; document.querySelector("#favoritesDock").setAttribute("aria-pressed", String(state.favoritesOnly)); designs.forEach(design => { const node = document.querySelector("#cardTemplate").content.firstElementChild.cloneNode(true); const image = node.querySelector("img"); image.loading = "lazy"; image.decoding = "async"; image.src = design.thumbnail || design.image || ""; image.srcset = design.thumbnailSrcset || ""; image.sizes = "(max-width: 640px) 50vw, 280px"; image.alt = design.title; node.querySelector(".card-open").addEventListener("click", () => openDesign(design)); const heart = node.querySelector(".heart"); heart.dataset.active = String(state.favorites.has(design.id)); heart.textContent = state.favorites.has(design.id) ? "♥" : "♡"; heart.addEventListener("click", () => toggleFavorite(design.id)); node.querySelector(".meta").textContent = `№${design.id}`; node.querySelector("h2").textContent = design.title; node.querySelector(".description").textContent = design.description; [...design.colors, ...design.decor, ...design.technique, ...design.designTypes].slice(0, 5).forEach(value => { const tag = document.createElement("span"); tag.textContent = value; node.querySelector(".tags").append(tag); }); root.append(node); }); }
 function setCatalog(name) {
   state.activeCatalog = name; state.designs = state.catalogs[name]; state.filters = {}; state.favoritesOnly = false; state.openDesign = null; state.openCollection = null;
-  document.querySelectorAll(".catalog-tab").forEach(button => button.setAttribute("aria-selected", String(button.dataset.catalog === name)));
+  document.querySelector("#mastersDock").setAttribute("aria-pressed", String(name === "masters"));
   render(); track("catalog_viewed");
 }
 function render() {
@@ -119,6 +130,9 @@ async function syncLocalFavorites(remoteIds) {
     }
   }
   return favoriteIds;
+}
+function applyTrialAvailability() {
+  document.querySelectorAll('#plansDialog [data-plan="trial"]').forEach(button => { const card = button.closest(".plan"); if (card) card.hidden = state.trialUsed; });
 }
 function updatePlanPrices(role) {
   document.querySelectorAll("[data-price-user][data-price-master]").forEach(price => {
@@ -139,11 +153,12 @@ async function loadAccount() {
     const [favorites, collections, account] = await Promise.all([api("/me/favorites"), api("/me/collections"), api("/me/account")]);
     state.favorites = await syncLocalFavorites(favorites.designIds);
     persistFavorites(); state.collections = collections.collections;
+    state.trialUsed = Boolean(account.trial_used); applyTrialAvailability();
     updatePlanPrices(account.role);
     state.generationAccess = account.entitlements.some(item => Number(item.generations_remaining) > 0);
     const generationToggle = document.querySelector("#generationToggle");
     generationToggle.setAttribute("aria-disabled", String(!state.generationAccess));
-    generationToggle.querySelector("small").textContent = state.generationAccess ? "Из своих референсов" : "Нет активного пакета или подписки";
+    generationToggle.title = state.generationAccess ? "Создать 3 AI-идеи из своих референсов" : "Нет активного пакета или подписки";
     document.querySelector("#accountStatus").textContent = "Избранное и доступ к AI синхронизируются с аккаунтом"; render();
   } catch (error) {
     document.querySelector("#accountStatus").textContent = `Ошибка синхронизации: ${error.message}`;
@@ -196,40 +211,167 @@ async function loadCatalogs() {
 }
 loadCatalogs().catch(() => { document.querySelector("#resultCount").textContent = "Не удалось загрузить каталог."; });
 
-document.querySelectorAll(".catalog-tab").forEach(button => button.addEventListener("click", () => setCatalog(button.dataset.catalog)));
-document.querySelector("#clearFilters").addEventListener("click", clearFilters); document.querySelector("#catalogSearch").addEventListener("input", event => { state.catalogSearch = event.target.value; renderCards(); }); document.querySelector("#filterSearch").addEventListener("input", renderFilters); document.querySelector("#filtersToggle").addEventListener("click", () => document.querySelector("#filtersDialog").showModal()); document.querySelector("#closeFilters").addEventListener("click", () => document.querySelector("#filtersDialog").close()); document.querySelector("#closeFiltersIcon").addEventListener("click", () => document.querySelector("#filtersDialog").close()); document.querySelector("#applyFilters").addEventListener("click", () => document.querySelector("#filtersDialog").close()); document.querySelector("#favoritesToggle").addEventListener("click", () => { state.favoritesOnly = !state.favoritesOnly; renderCards(); }); document.querySelector("#sort").addEventListener("change", renderCards); document.querySelector("#closeDialog").addEventListener("click", () => document.querySelector("#designDialog").close()); document.querySelector("#closeCollections").addEventListener("click", () => document.querySelector("#collectionsDialog").close()); document.querySelector("#collectionsToggle").addEventListener("click", () => document.querySelector("#collectionsDialog").showModal()); document.querySelector("#collectionViewClear").addEventListener("click", closeCollection);
+document.querySelector("#clearFilters").addEventListener("click", clearFilters); document.querySelector("#catalogSearch").addEventListener("input", event => { state.catalogSearch = event.target.value; renderCards(); }); document.querySelector("#filterSearch").addEventListener("input", renderFilters); document.querySelector("#filterSearch").addEventListener("keydown", event => { if (event.key === "Enter" || event.key === "Search") { event.preventDefault(); event.target.blur(); } }); document.querySelector("#filtersToggle").addEventListener("click", () => document.querySelector("#filtersDialog").showModal()); document.querySelector("#closeFilters").addEventListener("click", () => document.querySelector("#filtersDialog").close()); document.querySelector("#closeFiltersIcon").addEventListener("click", () => document.querySelector("#filtersDialog").close()); document.querySelector("#applyFilters").addEventListener("click", () => document.querySelector("#filtersDialog").close()); document.querySelector("#sort").addEventListener("change", renderCards);
+document.querySelector("#closeCollections").addEventListener("click", () => document.querySelector("#collectionsDialog").close());
+document.querySelector("#collectionForm").addEventListener("submit", async event => { event.preventDefault(); const input = document.querySelector("#collectionName"); try { await api("/me/collections", { method: "POST", body: JSON.stringify({ name: input.value }) }); input.value = ""; await loadAccount(); } catch (error) { window.alert(error.message); } });
+ document.querySelector("#closeDialog").addEventListener("click", () => document.querySelector("#designDialog").close());   document.querySelector("#collectionViewClear").addEventListener("click", closeCollection);
 function showGenerationAccessError() {
   window.alert("На вашем аккаунте нет активного пакета или подписки для генерации идей. Оформите пакет или подписку в разделе «Пакеты и подписки».");
 }
 document.querySelector("#generationToggle").addEventListener("click", () => { if (state.generationAccess) document.querySelector("#generationDialog").showModal(); else showGenerationAccessError(); }); document.querySelector("#closeGeneration").addEventListener("click", () => document.querySelector("#generationDialog").close()); document.querySelector("#closeGenerationImage").addEventListener("click", () => document.querySelector("#generationImageDialog").close()); document.querySelector("#generationFiles").addEventListener("change", event => { const files = [...event.target.files]; document.querySelector("#generationFileStatus").textContent = files.length ? `Выбрано: ${files.length}/6` : ""; }); document.querySelector("#generationForm").addEventListener("submit", runGeneration);
-document.querySelector("#plansToggle").addEventListener("click", () => document.querySelector("#plansDialog").showModal()); document.querySelector("#closePlans").addEventListener("click", () => document.querySelector("#plansDialog").close()); document.querySelectorAll(".plan-select").forEach(button => button.addEventListener("click", async () => { const status = document.querySelector("#planStatus"); if (button.dataset.plan === "trial") { try { const trial = await api("/me/trial", { method: "POST" }); status.textContent = `Пробный пакет активирован: осталось ${trial.generations_remaining} из 2 генераций.`; await loadAccount(); } catch { status.textContent = "Пробный пакет уже был использован."; } return; } try { button.disabled = true; status.textContent = "Переходим к безопасной оплате..."; const payment = await api("/payments", { method: "POST", body: JSON.stringify({ productId: button.dataset.plan }) }); if (telegram?.openLink) telegram.openLink(payment.paymentUrl, { try_instant_view: false }); else window.location.assign(payment.paymentUrl); } catch (error) { status.textContent = error.message; button.disabled = false; } }));
+document.querySelector("#closePlans").addEventListener("click", () => document.querySelector("#plansDialog").close()); document.querySelectorAll(".plan-select").forEach(button => button.addEventListener("click", async () => { const status = document.querySelector("#planStatus"); if (button.dataset.plan === "trial") { try { const trial = await api("/me/trial", { method: "POST" }); status.textContent = `Пробный пакет активирован: осталось ${trial.generations_remaining} из 2 генераций.`; await loadAccount(); } catch (error) { status.textContent = state.authenticated ? "Пробный пакет уже был использован." : "Открой сайт через Telegram, чтобы получить пробный пакет."; } return; } try { button.disabled = true; status.textContent = "Переходим к безопасной оплате..."; const payment = await api("/payments", { method: "POST", body: JSON.stringify({ productId: button.dataset.plan }) }); if (telegram?.openLink) telegram.openLink(payment.paymentUrl, { try_instant_view: false }); else window.location.assign(payment.paymentUrl); } catch (error) { status.textContent = error.message; button.disabled = false; } }));
 
-document.querySelector("#dialogFavorite").addEventListener("click", () => { if (state.openDesign) toggleFavorite(state.openDesign.id); }); document.querySelector("#dialogCollection").addEventListener("change", async event => { if (!event.target.value || !state.openDesign) return; try { await api(`/me/collections/${event.target.value}/designs/${state.openDesign.id}`, { method: "POST" }); await loadAccount(); } catch (error) { window.alert(error.message); } event.target.value = ""; }); document.querySelector("#collectionForm").addEventListener("submit", async event => { event.preventDefault(); const input = document.querySelector("#collectionName"); try { await api("/me/collections", { method: "POST", body: JSON.stringify({ name: input.value }) }); input.value = ""; await loadAccount(); } catch (error) { window.alert(error.message); } });
+const dialogFavButton = document.querySelector("#dialogFavorite");
+dialogFavButton.addEventListener("click", () => {
+  if (!state.openDesign) return;
+  toggleFavorite(state.openDesign.id);
+  dialogFavButton.classList.remove("fav-pop"); void dialogFavButton.offsetWidth; dialogFavButton.classList.add("fav-pop");
+}); let pendingCollectionDesignId = null;
+document.querySelector("#dialogAddToCollection").addEventListener("click", () => {
+  if (!state.openDesign) return;
+  pendingCollectionDesignId = state.openDesign.id;
+  document.querySelector("#designDialog").close();
+  document.querySelector("#collectionsDialog").showModal();
+});
+document.querySelectorAll("#collectionsList .collection-row").forEach(() => {});
 
-function formatAccessDate(value) { return value ? new Intl.DateTimeFormat("ru-RU", { dateStyle: "medium", timeStyle: "short" }).format(new Date(`${value.replace(" ", "T")}Z`)) : "без срока"; }
-async function showAccount() {
-  let dialog = document.querySelector("#accountDialog");
-  if (!dialog) {
-    dialog = document.createElement("dialog"); dialog.id = "accountDialog";
-    dialog.innerHTML = '<button class="dialog-close" type="button" aria-label="Закрыть">×</button><div class="dialog-content"><p class="meta">ЛИЧНЫЙ КАБИНЕТ</p><h2>Мой доступ</h2><div id="accountDetails" class="account-status"></div></div>';
-    document.body.append(dialog); dialog.querySelector("button").addEventListener("click", () => dialog.close());
+function formatAccessDate(value) { return value ? new Intl.DateTimeFormat("ru-RU", { dateStyle: "medium" }).format(new Date(`${value.replace(" ", "T")}Z`)) : "без срока"; }
+function describeEntitlement(item) {
+  const isSubscription = /подписк/i.test(item.product_name || "") || item.is_subscription;
+  const left = `осталось генераций: ${item.generations_remaining} из ${item.generations_total}`;
+  const daysLeft = item.expires_at ? Math.max(0, Math.ceil((new Date(`${item.expires_at.replace(" ", "T")}Z`) - Date.now()) / 86400000)) : null;
+  const term = daysLeft === null ? "срок: без ограничения" : `осталось дней: ${daysLeft}`;
+  return `• ${item.product_name}: ${left}; ${term}${isSubscription ? " (ежедневный лимит обновляется)" : ""}`;
+}
+let pageTransitioning = false;
+function showPage(id) {
+  const page = document.querySelector("#" + id);
+  const main = document.querySelector("#main");
+  if (!page || !page.hidden || pageTransitioning) return;
+  pageTransitioning = true;
+  main.classList.add("view-fade");
+  setTimeout(() => {
+    document.querySelectorAll(".page").forEach(node => node.hidden = true);
+    main.hidden = true;
+    page.hidden = false; page.classList.add("page-enter");
+    requestAnimationFrame(() => requestAnimationFrame(() => page.classList.remove("page-enter")));
+    window.scrollTo({ top: 0 });
+    setTimeout(() => { pageTransitioning = false; }, 60);
+  }, 160);
+}
+function closePages() {
+  const main = document.querySelector("#main");
+  const anyOpen = [...document.querySelectorAll(".page")].some(node => !node.hidden);
+  if (!anyOpen || pageTransitioning) return;
+  pageTransitioning = true;
+  document.querySelectorAll(".page").forEach(node => node.classList.add("page-leave"));
+  setTimeout(() => {
+    document.querySelectorAll(".page").forEach(node => { node.hidden = true; node.classList.remove("page-leave"); });
+    main.hidden = false; main.classList.add("view-fade");
+    requestAnimationFrame(() => main.classList.remove("view-fade"));
+    setTimeout(() => { pageTransitioning = false; }, 60);
+  }, 160);
+}
+document.querySelectorAll("[data-back]").forEach(btn => btn.addEventListener("click", closePages));
+function setActiveDock(name) {
+  document.querySelector("#homeDock").classList.toggle("act", name === "home");
+  document.querySelector("#profileDock").classList.toggle("act", name === "profile");
+  document.querySelector("#favoritesDock").setAttribute("aria-pressed", String(name === "favorites"));
+}
+function goToSection(name) {
+  closePages();
+  state.openCollection = null;
+  if (name === "profile") { setActiveDock("profile"); showProfile(); return; }
+  setActiveDock(name);
+  if (name === "masters") { setCatalog("masters"); }
+  else if (name === "favorites") {
+    if (state.activeCatalog !== "ideas") setCatalog("ideas");
+    state.filters = {}; state.favoritesOnly = true;
+    renderCards();
+  } else {
+    if (state.activeCatalog !== "ideas") setCatalog("ideas");
+    else { state.filters = {}; state.favoritesOnly = false; renderCards(); }
   }
-  const details = dialog.querySelector("#accountDetails");
-  if (!state.authenticated) { details.textContent = "Открой сайт через Telegram, чтобы увидеть доступ к AI."; dialog.showModal(); return; }
-  details.textContent = "Загружаем данные…"; dialog.showModal();
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+document.querySelector("#homeDock").addEventListener("click", () => goToSection("home"));
+document.querySelector("#mastersDock").addEventListener("click", () => goToSection("masters"));
+document.querySelector("#favoritesDock").addEventListener("click", () => goToSection("favorites"));
+document.querySelector("#profileDock").addEventListener("click", () => goToSection("profile"));
+var sideMenuEl = document.querySelector("#sideMenu");
+const sideMenuToggle = document.querySelector("#menuToggle");
+sideMenuToggle.addEventListener("click", () => { sideMenuEl.hidden = false; });
+sideMenuEl.querySelectorAll("[data-close-menu]").forEach(node => node.addEventListener("click", () => { sideMenuEl.hidden = true; }));
+sideMenuEl.querySelectorAll("[data-support-link]").forEach(link => link.addEventListener("click", event => { event.preventDefault(); openSupport(); }));
+
+async function showProfile() {
+  showPage("profilePage");
+  const details = document.querySelector("#profileEntitlements");
+  if (!state.authenticated) { details.textContent = "Открой сайт через Telegram, чтобы увидеть свой доступ к AI."; return; }
+  details.textContent = "Загружаем данные…";
   try {
     const account = await api("/me/account");
-    const access = account.entitlements.length ? account.entitlements.map(item => `${item.product_name}: осталось ${item.generations_remaining} из ${item.generations_total}, до ${formatAccessDate(item.expires_at)}`).join("\n") : "Активного доступа пока нет.";
-    details.textContent = access;
-  } catch (error) { details.textContent = error.message; }
+    state.trialUsed = Boolean(account.trial_used); applyTrialAvailability();
+    updatePlanPrices(account.role);
+    state.generationAccess = account.entitlements.some(item => Number(item.generations_remaining) > 0);
+    const generationToggle = document.querySelector("#generationToggle");
+    generationToggle.setAttribute("aria-disabled", String(!state.generationAccess));
+    details.textContent = account.entitlements.length ? account.entitlements.map(describeEntitlement).join("\n") : "Активного пакета или подписки пока нет. Оформи пробный пакет — 2 генерации бесплатно.";
+  } catch (error) { details.textContent = `Ошибка: ${error.message}`; }
 }
-function setupAccountUi() {
-  const tools = document.querySelector(".account-tools");
-  if (!tools || document.querySelector("#accountToggle")) return;
-  const button = document.createElement("button"); button.id = "accountToggle"; button.className = "account-action"; button.type = "button"; button.innerHTML = '<span class="action-icon" aria-hidden="true">◉</span><span class="action-copy"><strong>Личный кабинет</strong><small>Доступ и покупки</small></span>';
-  button.addEventListener("click", showAccount); tools.prepend(button);
-  if (new URLSearchParams(location.search).get("payment") === "success") {
-    const notice = document.createElement("p"); notice.className = "account-status"; notice.textContent = "Оплата принята. Доступ зачислен. Вернись в Telegram и открой «Личный кабинет»."; document.querySelector(".intro")?.prepend(notice);
-  }
+const SUPPORT_CATEGORIES = [["generation","✨ Генерация"],["catalog","📚 Каталог"],["payment","💳 Оплата"],["other","💬 Другое"]];
+let supportCategory = "";
+document.querySelectorAll(".support-cat").forEach(button => button.addEventListener("click", () => {
+  supportCategory = button.dataset.cat;
+  document.querySelector("#supportCatLabel").textContent = (SUPPORT_CATEGORIES.find(([key]) => key === supportCategory) || ["",""])[1];
+  document.querySelector("#supportCategories").hidden = true;
+  document.querySelector("#supportForm").hidden = false;
+}));
+async function submitSupport(event) {
+  event.preventDefault();
+  const status = document.querySelector("#supportStatus");
+  const submit = document.querySelector("#supportSubmit");
+  try {
+    if (!state.authenticated) throw new Error("Открой сайт через Telegram, чтобы написать в поддержку");
+    if (!supportCategory) throw new Error("Выбери вид обращения");
+    const text = document.querySelector("#supportText").value.trim();
+    if (text.length < 5) throw new Error("Опиши обращение подробнее");
+    submit.disabled = true; status.textContent = "Отправляем…";
+    await api("/me/support", { method: "POST", body: JSON.stringify({ category: supportCategory, text }) });
+    document.querySelector("#supportText").value = "";
+    status.textContent = "✅ Обращение отправлено. Ответ придёт сообщением от бота.";
+  } catch (error) { status.textContent = error.message; } finally { submit.disabled = false; }
 }
-setupAccountUi();
+document.querySelector("#supportForm").addEventListener("submit", submitSupport);
+document.querySelector("#openPlansFromProfile").addEventListener("click", () => { applyTrialAvailability(); document.querySelector("#plansDialog").showModal(); });
+function openSupport() {
+  sideMenuEl.hidden = true;
+  supportCategory = "";
+  document.querySelector("#supportCategories").hidden = false;
+  document.querySelector("#supportForm").hidden = true;
+  document.querySelector("#supportStatus").textContent = "";
+  document.querySelector("#supportForm").reset();
+  showPage("supportPage");
+}
+
+const topbarEl = document.querySelector("#topbar");
+const scrollTopBtn = document.querySelector("#scrollTopBtn");
+let lastScrollY = window.scrollY;
+window.addEventListener("scroll", () => {
+  const goingDown = window.scrollY > lastScrollY && window.scrollY > 140;
+  topbarEl.classList.toggle("hidden", goingDown);
+  lastScrollY = window.scrollY;
+}, { passive: true });
+scrollTopBtn.addEventListener("click", () => {
+  if (topbarEl.classList.contains("hidden")) { topbarEl.classList.remove("hidden"); window.scrollTo({ top: 0, behavior: "smooth" }); }
+  else if (window.scrollY > 10) window.scrollTo({ top: 0, behavior: "smooth" });
+  else topbarEl.classList.toggle("hidden");
+});
+
+/* оплата успешна: показать заметку в профиле */
+if (new URLSearchParams(location.search).get("payment") === "success") {
+  const notice = document.createElement("p");
+  notice.className = "account-status";
+  notice.textContent = "Оплата принята. Доступ зачислен.";
+  document.querySelector(".intro")?.prepend(notice);
+}

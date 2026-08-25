@@ -44,7 +44,34 @@ class NailIdeaGenerator:
             self._image_client_index = (self._image_client_index + 1) % len(self._image_clients)
             return client
 
-    def generate(self, reference_paths, output_dir: Path | str, preferences: str = "") -> list[Path]:
+    def _generate_single_image(self, prompt: str, index: int, output: Path):
+        """Try to produce one variation; up to 2 retries rotate through clients."""
+        last_error: Exception | None = None
+        for _attempt in range(3):
+            try:
+                response = self._next_image_client().images.generate(
+                    model=self.model,
+                    prompt=prompt,
+                    n=1,
+                    size="1024x1024",
+                )
+                item = response.data[0]
+                data = getattr(item, "b64_json", None)
+                if not data:
+                    raise RuntimeError("Провайдер не вернул изображение в ожидаемом формате")
+                filename = output / f"idea_{index}_{hashlib.sha256(data.encode()).hexdigest()[:12]}.png"
+                filename.write_bytes(base64.b64decode(data))
+                return filename, None
+            except Exception as error:
+                last_error = error
+        return None, last_error
+
+    def generate_with_report(self, reference_paths, output_dir: Path | str, preferences: str = "") -> dict:
+        """Generate three variations independently; return {"images", "failed", "errors"}.
+
+        Each idea is attempted on its own: a failure never cancels the others.
+        Raises only when no image at all could be generated.
+        """
         references = [Path(path) for path in reference_paths]
         if not references:
             raise ValueError("Добавь хотя бы одно фото ногтей или мудборда")
@@ -56,22 +83,23 @@ class NailIdeaGenerator:
         output.mkdir(parents=True, exist_ok=True)
         mood = self._cached_moodboard(references)
         prompt = self._prompt(mood, preferences)
-        paths = []
+        paths: list[Path] = []
+        errors: list[Exception] = []
         for index in range(1, 4):
-            response = self._next_image_client().images.generate(
-                model=self.model,
-                prompt=f"{prompt} Concept variation {index}: make it clearly different from the other two.",
-                n=1,
-                size="1024x1024",
-            )
-            item = response.data[0]
-            data = getattr(item, "b64_json", None)
-            if not data:
-                raise RuntimeError("Провайдер не вернул изображение в ожидаемом формате")
-            filename = output / f"idea_{index}_{hashlib.sha256(data.encode()).hexdigest()[:12]}.png"
-            filename.write_bytes(base64.b64decode(data))
-            paths.append(filename)
-        return paths
+            # Same variation index on retries: the refill must be a full third
+            # concept ("clearly different"), never a duplicate.
+            variation_prompt = f"{prompt} Concept variation {index}: make it clearly different from the other two."
+            path, error = self._generate_single_image(variation_prompt, index, output)
+            if path is not None:
+                paths.append(path)
+            elif error is not None:
+                errors.append(error)
+        if not paths:
+            raise errors[-1] if errors else RuntimeError("Провайдер не вернул ни одного изображения")
+        return {"images": paths, "failed": len(errors), "errors": errors}
+
+    def generate(self, reference_paths, output_dir: Path | str, preferences: str = "") -> list[Path]:
+        return self.generate_with_report(reference_paths, output_dir, preferences)["images"]
 
     def _moodboard_cache_path(self, references: list[Path]) -> Path:
         digest = hashlib.sha256()
