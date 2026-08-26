@@ -1,7 +1,8 @@
 const API = "https://nailmood-api.vinogradrossii.workers.dev";
 const telegram = window.Telegram?.WebApp;
+function loadFavorites() { try { const raw = localStorage.getItem("nailmood-favorites"); const parsed = raw ? JSON.parse(raw) : []; return new Set(Array.isArray(parsed) ? parsed.filter(Number.isSafeInteger) : []); } catch { localStorage.removeItem("nailmood-favorites"); return new Set(); } }
 const state = {
-  designs: [], filters: {}, favorites: new Set(JSON.parse(localStorage.getItem("nailmood-favorites") || "[]")),
+  designs: [], filters: {}, favorites: loadFavorites(),
   favoritesOnly: false, openDesign: null, collections: [], authenticated: Boolean(telegram?.initData),
 };
 const groups = [
@@ -16,7 +17,7 @@ function api(path, options = {}) {
 }
 function selected(key, value) { return (state.filters[key] || []).includes(value); }
 function toggle(key, value) { const values = state.filters[key] || []; state.filters[key] = values.includes(value) ? values.filter(item => item !== value) : [...values, value]; if (!state.filters[key].length) delete state.filters[key]; render(); }
-function persistFavorites() { localStorage.setItem("nailmood-favorites", JSON.stringify([...state.favorites])); }
+function persistFavorites() { try { localStorage.setItem("nailmood-favorites", JSON.stringify([...state.favorites])); } catch {} }
 async function toggleFavorite(id) {
   const wasFavorite = state.favorites.has(id); state.favorites[wasFavorite ? "delete" : "add"](id); render();
   try {

@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import secrets
 import uuid
 from datetime import datetime, timezone
@@ -238,10 +239,17 @@ async def apply_website_support_requests(owner_id: int, telegram_bot) -> None:
     category_labels = {"generation": "generation", "catalog": "catalog", "payment": "payment", "other": "other"}
     for item in requests:
         try:
-            access().create_support_request(
+            request = access().create_support_request(
                 int(item["telegram_id"]), "", "", item["text"], category_labels.get(item["category"], "other")
             )
             await asyncio.to_thread(remote.complete_website_support_request, owner_id, item["id"], "applied")
+            try:
+                await telegram_bot.send_message(
+                    int(item["telegram_id"]),
+                    f"✅ Обращение #{request['id']} отправлено в поддержку. Ответ придёт сюда.",
+                )
+            except Exception:
+                logging.exception("Не удалось уведомить пользователя об обращении с сайта %s", item.get("id"))
         except Exception as error:
             logging.exception("Не удалось импортировать обращение с сайта %s", item.get("id"))
             try:
@@ -531,7 +539,7 @@ def editor_value(card, field):
 
 def editor_text(card, step):
     field, label, _ = EDITOR_FIELDS[step]
-    return f"✏️ *Редактор карточки №{card['id']}*\n\nШаг {step + 1} из {len(EDITOR_FIELDS)}: *{label}*\nТекущее значение: _{editor_value(card, field)}_\n\nНажми «Изменить», чтобы заменить это поле, или перейди к другому шагу."
+    return f"✏️ *Редактор карточки №{card['id']}*\n\nШаг {step + 1} из {len(EDITOR_FIELDS)}: *{label}*\nТекущее значение: _{md_escape(editor_value(card, field))}_\n\nНажми «Изменить», чтобы заменить это поле, или перейди к другому шагу."
 
 
 def parse_editor_value(field, text):
@@ -625,16 +633,24 @@ def design_keyboard(design_id, favorite, page):
     ])
 
 
+_MD_SPECIALS = re.compile(r"([_*\[\]`])")
+
+
+def md_escape(value) -> str:
+    """Escape Markdown special characters in externally supplied text (usernames, names, user texts)."""
+    return _MD_SPECIALS.sub(r"\\\1", str(value))
+
+
 def format_design(item):
     def values(field):
         value = item[field]
-        return ", ".join(json.loads(value)) if value.startswith("[") else value
+        return md_escape(", ".join(json.loads(value)) if value.startswith("[") else value)
 
-    title = item["title"]
+    title = md_escape(item["title"])
     shape_length = f"{item['shape'].title()} · {item['length'].title()}"
     card_number = item.get("id")
     number_line = f"🆔 *Карточка №{card_number}*\n" if card_number is not None else ""
-    primary = f"{number_line}💅 *{title}*\n✦ *{shape_length}* ✦\n\n{item['description']}"
+    primary = f"{number_line}💅 *{title}*\n✦ *{shape_length}* ✦\n\n{md_escape(item['description'])}"
     secondary = [
         f"🎨 _Цвета: {values('colors') or '—'}_",
         f"🌷 _Стиль: {item['style'] or '—'}_",
@@ -647,7 +663,7 @@ def format_design(item):
     if item.get("ai_review_status") == "нужна проверка":
         secondary.append("⚠️ _AI-разметке нужна ручная проверка_")
     if item.get("catalog_kind") == "мастера":
-        creator = item.get("creator_username") or "мастер без username"
+        creator = md_escape(item.get("creator_username") or "мастер без username")
         secondary.append(f"_Работа мастера: {creator}_")
     return primary + "\n\n" + "\n".join(secondary)
 
@@ -1066,7 +1082,7 @@ async def receive_support_message(update: Update, context: ContextTypes.DEFAULT_
         else:
             await update.message.reply_text(format_design(card), parse_mode=ParseMode.MARKDOWN, reply_markup=master_draft_keyboard(master_draft_id))
         return
-    category = context.user_data.pop("support_active", None)
+    category = context.user_data.get("support_active")
     if not category:
         return
     text = (update.message.text or "").strip()
@@ -1342,7 +1358,7 @@ async def receive_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def receive_support_photo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    category = context.user_data.pop("support_active", None)
+    category = context.user_data.get("support_active")
     if not category:
         return
     SUPPORT_ROOT.mkdir(parents=True, exist_ok=True)
@@ -1425,7 +1441,7 @@ async def receive_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     schedule_catalog_publish(context)
     await update.message.reply_text(
-        f"✅ {count + 1}/{MAX_BATCH_UPLOADS}: добавлено и AI-размечено\n*{card['title']}*\n{card['description']}",
+        f"✅ {count + 1}/{MAX_BATCH_UPLOADS}: добавлено и AI-размечено\n*{md_escape(card['title'])}*\n{md_escape(card['description'])}",
         parse_mode=ParseMode.MARKDOWN,
         reply_markup=upload_keyboard(),
     )
@@ -1485,10 +1501,10 @@ def _format_reanalysis_preview(current, proposed):
         raw = card[field]
         return ", ".join(raw) if isinstance(raw, list) else raw
     changed = [field for field in fields if value(current, field) != value(proposed, field)]
-    lines = ["🔄 *Новая AI-разметка готова*", "", f"*Было:* {current['title']}", f"*Стало:* {proposed['title']}"]
+    lines = ["🔄 *Новая AI-разметка готова*", "", f"*Было:* {md_escape(current['title'])}", f"*Стало:* {md_escape(proposed['title'])}"]
     for field in changed:
         labels = {"shape": "Форма", "length": "Длина", "colors": "Цвета", "style": "Стиль", "decor": "Декор", "technique": "Техника", "design_types": "Вид"}
-        lines.append(f"*{labels[field]}:* {value(current, field) or '—'} → {value(proposed, field) or '—'}")
+        lines.append(f"*{labels[field]}:* {md_escape(value(current, field) or '—')} → {md_escape(value(proposed, field) or '—')}")
     lines.extend(["", "Выбери: применить новую разметку или оставить прежнюю. Исходные данные сохранятся в журнале."])
     return "\n".join(lines)
 
@@ -1821,6 +1837,7 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await begin_roles(update, context)
         return
     if data == "menu":
+        context.user_data.pop("support_active", None)
         await cancel_pending_payment(update, context)
         await _replace_with_text(query, menu_text(), menu_keyboard(user_role(update.effective_user.id)))
         return

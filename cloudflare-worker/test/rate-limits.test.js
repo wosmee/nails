@@ -1,0 +1,170 @@
+import { createHmac } from "node:crypto";
+import { randomUUID } from "node:crypto";
+import { describe, expect, it } from "vitest";
+import worker from "../src/index.js";
+
+const BOT_TOKEN = "telegram-token";
+
+function signedInitData(telegramId, botToken = BOT_TOKEN, authDate = Math.floor(Date.now() / 1000)) {
+  const params = new URLSearchParams({ user: JSON.stringify({ id: telegramId }), auth_date: String(authDate) });
+  const secret = createHmac("sha256", "WebAppData").update(botToken).digest();
+  const checkString = [...params.entries()].sort(([left], [right]) => left.localeCompare(right)).map(([key, value]) => `${key}=${value}`).join("\n");
+  params.set("hash", createHmac("sha256", secret).update(checkString).digest("hex"));
+  return params.toString();
+}
+
+function dbMock({ firstBySql, batchChanges = 1 } = {}) {
+  const calls = [];
+  return {
+    calls,
+    prepare(sql) {
+      const statement = {
+        sql,
+        boundArgs: [],
+        bind(...args) { statement.boundArgs = args; calls.push({ sql, args }); return statement; },
+        async first() {
+          if (firstBySql) {
+            const result = firstBySql(sql);
+            if (result !== undefined) return result;
+          }
+          if (String(sql).includes("SELECT id,telegram_id,role FROM users")) return { id: "user_1", telegram_id: "42", role: "user" };
+          return null;
+        },
+        async run() { return { success: true, meta: { changes: 1 } }; },
+        async all() { return { results: [] }; },
+      };
+      return statement;
+    },
+    async batch(statements) {
+      statements.forEach(statement => calls.push({ batch: [statement] }));
+      return statements.map(() => ({ success: true, meta: { changes: batchChanges } }));
+    },
+  };
+}
+
+const env = (db) => ({ DB: db, TELEGRAM_BOT_TOKEN: BOT_TOKEN });
+const post = (path, body, headers = {}) => new Request(`https://api.example${path}`, {
+  method: "POST",
+  headers: { "content-type": "application/json", "CF-Connecting-IP": "203.0.113.7", "X-Telegram-Init-Data": signedInitData(42), ...headers },
+  body: JSON.stringify(body),
+});
+
+describe("internal endpoint authentication", () => {
+  it("rejects unauthenticated access to internal generation completion", async () => {
+    const response = await worker.fetch(new Request(`https://api.example/internal/me/generation-access/${randomUUID()}/complete`, { method: "POST" }), env(dbMock()));
+    expect(response.status).toBe(401);
+    await expect(response.json()).resolves.toEqual({ error: "unauthorized" });
+  });
+
+  it("still allows the bot-HMAC refund endpoint without a browser session", async () => {
+    const db = dbMock();
+    const response = await worker.fetch(new Request(`https://api.example/internal/me/generation-access/${randomUUID()}/refund`, { method: "POST" }), env(db));
+    expect(response.status).not.toBe(401);
+    expect(response.status).toBe(409);
+  });
+});
+
+describe("trial claim rate limits", () => {
+  it("returns the trial for an honest first claim", async () => {
+    const db = dbMock({
+      firstBySql: (sql) => String(sql).includes("product_type='trial' ORDER BY") ? { id: "trial_1", generations_remaining: 2, expires_at: "soon" } : undefined,
+    });
+    const response = await worker.fetch(post("/me/trial", {}), env(db));
+    expect(response.status).toBe(200);
+    expect(db.calls.some(call => String(call.sql).includes("INSERT INTO entitlements"))).toBe(true);
+    expect(db.calls.some(call => Array.isArray(call.batch) && String(call.batch[0].sql).includes("INSERT INTO request_rate_limits"))).toBe(true);
+  });
+
+  it("rejects a repeated trial claim within the hour", async () => {
+    const db = dbMock({ batchChanges: 0 });
+    const response = await worker.fetch(post("/me/trial", {}), env(db));
+    expect(response.status).toBe(429);
+    await expect(response.json()).resolves.toEqual({ error: "Слишком много попыток. Попробуйте позже." });
+  });
+
+  it("enforces a per-IP daily cap of five trial claims", async () => {
+    const db = dbMock();
+    await worker.fetch(post("/me/trial", {}), env(db));
+    const trialLimitBatches = db.calls.filter(call => Array.isArray(call.batch) && String(call.batch[0].sql).includes("INSERT INTO request_rate_limits"));
+    expect(trialLimitBatches.length).toBe(3);
+    expect(trialLimitBatches.some(call => call.batch[0].boundArgs.includes("-86400 seconds"))).toBe(true);
+  });
+});
+
+describe("write endpoint rate limits and quotas", () => {
+  it("rate limits analytics events at 30 per 10 minutes", async () => {
+    const limited = dbMock({ batchChanges: 0 });
+    const blocked = await worker.fetch(post("/me/events", { eventType: "site_opened" }), env(limited));
+    expect(blocked.status).toBe(429);
+
+    const db = dbMock();
+    const ok = await worker.fetch(post("/me/events", { eventType: "site_opened" }), env(db));
+    expect(ok.status).toBe(202);
+    const limits = db.calls.filter(call => Array.isArray(call.batch) && String(call.batch[0].sql).includes("INSERT INTO request_rate_limits"));
+    expect(limits.length).toBe(2);
+    expect(limits.every(call => call.batch[0].boundArgs.includes("-600 seconds"))).toBe(true);
+  });
+
+  it("caps collections at fifty per user with a dedicated error", async () => {
+    const db = dbMock({ firstBySql: (sql) => String(sql).includes("COUNT(*) AS count FROM collections") ? { count: 50 } : undefined });
+    const response = await worker.fetch(post("/me/collections", { name: "Новая" }), env(db));
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toEqual({ error: "Слишком много коллекций" });
+    expect(db.calls.some(call => String(call.sql).includes("INSERT INTO collections"))).toBe(false);
+  });
+
+  it("creates a collection under the quota", async () => {
+    const db = dbMock();
+    const response = await worker.fetch(post("/me/collections", { name: "Новая" }), env(db));
+    expect(response.status).toBe(201);
+  });
+
+  it("blocks a fourth pending support request within a day", async () => {
+    const db = dbMock({ firstBySql: (sql) => String(sql).includes("FROM website_support_requests") && String(sql).includes("status='pending'") ? { count: 4 } : undefined });
+    const response = await worker.fetch(post("/me/support", { category: "payment", text: "Кнопка оплаты не работает" }), env(db));
+    expect(response.status).toBe(429);
+    expect(db.calls.some(call => String(call.sql).includes("INSERT INTO website_support_requests"))).toBe(false);
+  });
+
+  it("accepts a support request within the daily quota", async () => {
+    const db = dbMock();
+    const response = await worker.fetch(post("/me/support", { category: "payment", text: "Кнопка оплаты не работает" }), env(db));
+    expect(response.status).toBe(200);
+  });
+
+  it("keeps separate NAT-friendly IP limits: 10/hour for generations and 30/hour for payments", async () => {
+    const genDb = dbMock();
+    await worker.fetch(post("/me/generations", {}), env(genDb));
+    const genLimits = genDb.calls.filter(call => Array.isArray(call.batch) && String(call.batch[0].sql).includes("INSERT INTO request_rate_limits"));
+    expect(genLimits.length).toBe(2);
+    expect(genLimits.map(call => call.batch[0].boundArgs.at(-1)).sort()).toEqual([1, 10]);
+    expect(genLimits.map(call => call.batch[0].boundArgs.at(-2)).every(w => w === "-60 seconds" || w === "-3600 seconds")).toBe(true);
+
+    const payDb = dbMock();
+    await worker.fetch(post("/payments", { productId: "package-starter" }), env(payDb));
+    const payLimits = payDb.calls.filter(call => Array.isArray(call.batch) && String(call.batch[0].sql).includes("INSERT INTO request_rate_limits"));
+    expect(payLimits.length).toBe(2);
+    expect(payLimits.map(call => call.batch[0].boundArgs.at(-1)).sort()).toEqual([3, 30]);
+  });
+
+  it("rejects a second concurrent running generation with its own message", async () => {
+    const db = dbMock({ firstBySql: (sql) => String(sql).includes("status='running'") ? { count: 1 } : undefined });
+    const png = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 3]);
+    const reference = { type: "image/png", dataUrl: `data:image/png;base64,${Buffer.from(png).toString("base64")}` };
+    const response = await worker.fetch(post("/me/generations", { references: [reference] }), env(db));
+    expect(response.status).toBe(429);
+    await expect(response.json()).resolves.toEqual({ error: "Предыдущая генерация ещё выполняется." });
+  });
+});
+
+describe("scheduled maintenance", () => {
+  it("cleans old rate-limit rows, expires stuck generations, and refunds each credit once", async () => {
+    const db = dbMock();
+    await worker.scheduled({}, env(db), { waitUntil() {} });
+    const sqls = db.calls.flatMap(call => call.batch || []).map(s => String(s.sql));
+    expect(sqls.some(sql => sql.includes("DELETE FROM request_rate_limits") && sql.includes("-25 hours"))).toBe(true);
+    expect(sqls.some(sql => sql.includes("status='expired'") && sql.includes("-30 minutes") && sql.includes("refunded=0"))).toBe(true);
+    expect(sqls.some(sql => sql.includes("UPDATE entitlements SET generations_remaining=generations_remaining+1") && sql.includes("refunded=0"))).toBe(true);
+    expect(sqls.filter(sql => sql.includes("UPDATE generations SET refunded=1")).length).toBe(1);
+  });
+});

@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import worker, { generationRequest, validateReferenceImages, reportCriticalEvent } from "../src/index.js";
 
 function signedInitData(telegramId, botToken) {
-  const params = new URLSearchParams({ user: JSON.stringify({ id: telegramId }), auth_date: "1" });
+  const params = new URLSearchParams({ user: JSON.stringify({ id: telegramId }), auth_date: String(Math.floor(Date.now() / 1000)) });
   const secret = createHmac("sha256", "WebAppData").update(botToken).digest();
   const checkString = [...params.entries()].sort(([left], [right]) => left.localeCompare(right)).map(([key, value]) => `${key}=${value}`).join("\n");
   params.set("hash", createHmac("sha256", secret).update(checkString).digest("hex"));

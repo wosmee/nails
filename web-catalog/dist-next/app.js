@@ -30,7 +30,7 @@ function renderFilters() {
   const root = document.querySelector('#filterGroups'); root.replaceChildren();
   groups.forEach(([key, label, getter]) => {
     const row = document.createElement('div'); row.className = 'filter-group';
-    row.innerHTML = `<strong>${label}</strong>`;
+    const strong = document.createElement("strong"); strong.textContent = label; row.append(strong);
     allValues(key, getter).forEach(value => {
       const button = document.createElement('button'); button.className = 'filter-option'; button.type = 'button';
       button.textContent = value; button.setAttribute('aria-pressed', String(selected(key, value)));

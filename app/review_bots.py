@@ -224,6 +224,14 @@ async def support_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if action != "reply":
         await query.answer("Неизвестное действие.", show_alert=True)
         return
+    active_reply_id = context.user_data.get("support_reply_id")
+    if active_reply_id and active_reply_id != request_id:
+        await query.answer(
+            f"Сначала ответь на обращение #{active_reply_id}: отправь текст ответа одним сообщением "
+            "или напиши /cancel, чтобы отменить.",
+            show_alert=True,
+        )
+        return
     context.user_data["support_reply_id"] = request_id
     await query.message.reply_text("Отправь одним сообщением ответ пользователю. После отправки обращение будет закрыто.")
 
@@ -282,8 +290,17 @@ def run_master_bot():
     build_application("MASTER_REVIEW_BOT_TOKEN", setup).run_polling(allowed_updates=Update.ALL_TYPES)
 
 
+async def cancel_support_reply(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    request_id = context.user_data.pop("support_reply_id", None)
+    if request_id:
+        await update.message.reply_text(f"Ответ на обращение #{request_id} отменён. Обращение осталось в работе.")
+    else:
+        await update.message.reply_text("Нет активного ответа на обращение.")
+
+
 def run_support_bot():
     def setup(app):
+        app.add_handler(CommandHandler("cancel", cancel_support_reply))
         app.add_handler(CommandHandler("start", support_start))
         app.add_handler(CommandHandler("requests", list_support_requests))
         app.add_handler(CallbackQueryHandler(support_callbacks, pattern=r"^support:(take|reply):"))

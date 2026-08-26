@@ -6,6 +6,7 @@ import argparse
 import json
 import shutil
 import sqlite3
+import sys
 from pathlib import Path
 
 from PIL import Image, ImageOps
@@ -84,7 +85,7 @@ def main() -> None:
     conn.close()
     for kind, filename in (("общий", "catalog.json"), ("мастера", "masters.json")):
         (out / filename).write_text(json.dumps(catalogs[kind], ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
-    print(f"Готово: {len(catalogs['общий'])} идей и {len(catalogs['мастера'])} работ мастеров → {out}")
+    print(f"Готово: {len(catalogs['общий'])} идей и {len(catalogs['мастера'])} работ мастеров → {out}".encode("utf-8", errors="replace").decode(sys.stdout.encoding or "utf-8", errors="replace"))
 
 
 if __name__ == "__main__":

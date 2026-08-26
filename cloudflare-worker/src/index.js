@@ -17,20 +17,18 @@ function corsHeaders(request) {
   };
 }
 
+const INIT_DATA_MAX_AGE_SECONDS = 900;
+
 const json = (data, status = 200, request) => new Response(JSON.stringify(data), {
-  // Workers handle one request per invocation, so the stashed current request
-  // is always the one this response belongs to.
-  status, headers: { "content-type": "application/json", ...corsHeaders(request || CURRENT_REQUEST) },
+  status, headers: { "content-type": "application/json", ...corsHeaders(request) },
 });
 
-let CURRENT_REQUEST = null;
-
 const PRODUCTS = {
-  "package-starter": { type: "package", name: "Старт", amountMinor: 3500, masterAmountMinor: 2500, generations: 5 },
-  "package-fan": { type: "package", name: "Любитель", amountMinor: 5000, masterAmountMinor: 3500, generations: 10 },
-  "subscription-start": { type: "subscription", name: "Start", amountMinor: 14900, masterAmountMinor: 9900, generations: 5 },
-  "subscription-pro": { type: "subscription", name: "Pro", amountMinor: 19900, masterAmountMinor: 13900, generations: 8 },
-  "subscription-premium": { type: "subscription", name: "Premium", amountMinor: 25900, masterAmountMinor: 17900, generations: 11 },
+  "package-starter": { type: "package", name: "Старт", amountMinor: 3500, masterAmountMinor: 2500, generations: 5, durationDays: 3 },
+  "package-fan": { type: "package", name: "Любитель", amountMinor: 5000, masterAmountMinor: 3500, generations: 10, durationDays: 3 },
+  "subscription-start": { type: "subscription", name: "Start", amountMinor: 14900, masterAmountMinor: 9900, generations: 5, durationDays: 30 },
+  "subscription-pro": { type: "subscription", name: "Pro", amountMinor: 19900, masterAmountMinor: 13900, generations: 8, durationDays: 30 },
+  "subscription-premium": { type: "subscription", name: "Premium", amountMinor: 25900, masterAmountMinor: 17900, generations: 11, durationDays: 30 },
 };
 
 async function sha256(value) {
@@ -89,23 +87,24 @@ export async function createYooKassaPayment(db, input, config) {
 }
 
 export async function handleYooKassaWebhook(db, request, config) {
+  if (!await enforceRateLimit(db, "webhook", clientIp(request), 30, 3600)) return json({ ok: true }, 200, request);
   let notification;
-  try { notification = await request.json(); } catch { return json({ error: "bad request" }, 400); }
+  try { notification = await request.json(); } catch { return json({ error: "bad request" }, 400, request); }
   const paymentId = notification?.object?.id;
-  if (!paymentId || notification.event !== "payment.succeeded") return json({ ok: true });
+  if (!paymentId || notification.event !== "payment.succeeded") return json({ ok: true }, 200, request);
   const fetcher = config.fetcher || fetch;
   const response = await fetcher(`https://api.yookassa.ru/v3/payments/${encodeURIComponent(paymentId)}`, {
     headers: { Authorization: `Basic ${btoa(`${config.shopId}:${config.secretKey}`)}` },
   });
   const payment = await response.json().catch(() => ({}));
-  if (!response.ok || payment.id !== paymentId || payment.status !== "succeeded") return json({ error: "payment not confirmed" }, 409);
+  if (!response.ok || payment.id !== paymentId || payment.status !== "succeeded") return json({ error: "payment not confirmed" }, 409, request);
   const order = await db.prepare("SELECT orders.*, users.telegram_id FROM orders JOIN users ON users.id=orders.user_id WHERE provider='yookassa' AND provider_payment_id=?").bind(paymentId).first();
-  if (!order) return json({ error: "order not found" }, 404);
-  if (payment.metadata?.order_id !== order.id) return json({ error: "order mismatch" }, 409);
-  if (order.status === "paid") return json({ ok: true });
+  if (!order) return json({ error: "order not found" }, 404, request);
+  if (payment.metadata?.order_id !== order.id) return json({ error: "order mismatch" }, 409, request);
+  if (order.status === "paid") return json({ ok: true }, 200, request);
   const paidMinor = Math.round(Number(payment.amount?.value) * 100);
-  if (order.status !== "pending" || !Number.isSafeInteger(paidMinor) || paidMinor !== order.amount_minor || payment.amount?.currency !== order.currency) return json({ error: "amount mismatch" }, 409);
-  const access = entitlementDetails(order);
+  if (order.status !== "pending" || !Number.isSafeInteger(paidMinor) || paidMinor !== order.amount_minor || payment.amount?.currency !== order.currency) return json({ error: "amount mismatch" }, 409, request);
+  const access = entitlementDetails(order, payment.metadata?.product_id);
   await db.batch([
     db.prepare("INSERT INTO webhook_events (id,provider,event_type,payload_json) VALUES (?,?,?,?)").bind(`yookassa:${paymentId}`, "yookassa", "payment.succeeded", JSON.stringify({ payment_id: paymentId })),
     db.prepare("UPDATE orders SET status='paid',paid_at=datetime('now') WHERE id=? AND status='pending'").bind(order.id),
@@ -120,7 +119,7 @@ export async function handleYooKassaWebhook(db, request, config) {
       console.error("receipt notification failed", error?.message || error);
     }
   }
-  return json({ ok: true });
+  return json({ ok: true }, 200, request);
 }
 
 export function receiptNotificationText(order) {
@@ -140,12 +139,17 @@ async function sendReceiptNotification(config, order) {
   });
   if (!response.ok) throw new Error(`Telegram receipt notification failed: ${response.status}`);
 }
-function entitlementDetails(order) {
-  const generations = order.product_type === "package" ? (order.product_name === "Любитель" ? 10 : 5) : (order.product_name === "Premium" ? 11 : order.product_name === "Pro" ? 8 : 5);
+function entitlementDetails(order, productId) {
+  const product = productId ? PRODUCTS[productId] : undefined;
+  if (productId && !product) console.warn(`Unknown product_id in payment metadata: ${productId}`);
+  const generations = product
+    ? product.generations
+    : order.product_type === "package" ? (order.product_name === "Любитель" ? 10 : 5) : (order.product_name === "Premium" ? 11 : order.product_name === "Pro" ? 8 : 5);
+  const durationDays = product?.durationDays || (order.product_type === "package" ? 3 : 30);
   return {
     generations,
     remaining: order.product_type === "package" ? generations : 0,
-    expires: order.product_type === "package" ? "datetime('now','+72 hours')" : "datetime('now','+30 days')",
+    expires: `datetime('now','+${durationDays} days')`,
   };
 }
 
@@ -200,7 +204,7 @@ const rateLimitSubjects = (request, user) => [`user:${user.telegram_id}`, `ip:${
 
 const CRITICAL_ALERTS = Object.freeze({
   generation_failure: { threshold: 3, windowSeconds: 5 * 60, cooldownSeconds: 15 * 60, label: "сбоя генерации" },
-  webhook_failure: { threshold: 1, windowSeconds: 15 * 60, cooldownSeconds: 15 * 60, label: "сбое webhook" },
+  webhook_failure: { threshold: 5, windowSeconds: 30 * 60, cooldownSeconds: 120 * 60, label: "сбое webhook" },
 });
 
 export async function reportCriticalEvent(db, env, kind, details = {}) {
@@ -387,6 +391,8 @@ export async function verifyTelegramInitData(initData, botToken) {
   const key = await crypto.subtle.importKey("raw", secret, { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
   const signature = Uint8Array.from(hash.match(/.{1,2}/g) || [], value => Number.parseInt(value, 16));
   if (!await crypto.subtle.verify("HMAC", key, signature, encoder.encode(checkString))) throw new Error("Invalid Telegram init data");
+  const authDate = Number.parseInt(params.get("auth_date") || "", 10);
+  if (!Number.isSafeInteger(authDate) || Date.now() / 1000 - authDate > INIT_DATA_MAX_AGE_SECONDS) throw new Error("Invalid Telegram init data");
   const user = JSON.parse(params.get("user") || "null");
   if (!Number.isSafeInteger(user?.id)) throw new Error("Invalid Telegram init data");
   return user;
@@ -435,26 +441,26 @@ async function trackAnalyticsEvent(db, userId, eventType) {
 
 export default {
   async fetch(request, env) {
-  CURRENT_REQUEST = request;
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders(request) });
   const url = new URL(request.url);
   if (request.method === "GET" && url.pathname === "/catalog") {
     const kind = url.searchParams.get("kind") === "masters" ? "мастера" : "общий";
     const rows = await env.DB.prepare("SELECT payload_json FROM public_catalog WHERE catalog_kind=? ORDER BY id DESC").bind(kind).all();
-    return json({ designs: (rows.results || []).map(row => JSON.parse(row.payload_json)) });
+    return json({ designs: (rows.results || []).map(row => JSON.parse(row.payload_json)) }, 200, request);
   }
   const user = await authenticatedUser(env.DB, request, env.BOT_AUTH_SECRET, env.TELEGRAM_BOT_TOKEN);
     const ownerTelegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
     const configuredOwnerId = String(env.ADMIN_TELEGRAM_USER_ID || "");
     const isOwner = (user && user.telegram_id === configuredOwnerId) || ownerTelegramId === configuredOwnerId;
-    if (url.pathname.startsWith("/admin/") && !isOwner) return json({ error: "unauthorized" }, 401);
-    if (url.pathname.startsWith("/me/") && !user) return json({ error: "unauthorized" }, 401);
+    if (url.pathname.startsWith("/admin/") && !isOwner) return json({ error: "unauthorized" }, 401, request);
+    if (url.pathname.startsWith("/me/") && !user) return json({ error: "unauthorized" }, 401, request);
+    if (url.pathname.startsWith("/internal/me/") && !user && !url.pathname.endsWith("/refund")) return json({ error: "unauthorized" }, 401, request);
     if (request.method === "POST" && url.pathname === "/internal/public-catalog/sync") {
       const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
-      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401);
+      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
       const payload = await request.json();
       const cards = Array.isArray(payload?.cards) ? payload.cards : [];
-      if (cards.length > 500 || cards.some(card => !Number.isSafeInteger(card?.id) || card.id < 1 || typeof card.title !== "string" || !["опубликован", "черновик"].includes(card.status) || !["общий", "мастера"].includes(card.catalog_kind))) return json({ error: "invalid catalog" }, 400);
+      if (cards.length > 500 || cards.some(card => !Number.isSafeInteger(card?.id) || card.id < 1 || typeof card.title !== "string" || !["опубликован", "черновик"].includes(card.status) || !["общий", "мастера"].includes(card.catalog_kind))) return json({ error: "invalid catalog" }, 400, request);
       const published = cards.filter(card => card.status === "опубликован");
       await env.DB.batch([
         env.DB.prepare("DELETE FROM public_catalog"),
@@ -465,58 +471,58 @@ export default {
           sourceType: card.source_type || "", createdAt: card.created_at || "", catalogKind: card.catalog_kind,
         })))
       ]);
-      return json({ ok: true, count: published.length });
+      return json({ ok: true, count: published.length }, 200, request);
     }
     if (request.method === "POST" && url.pathname === "/internal/admin-users/sync") {
       const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
-      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401);
+      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
       const { users: syncedUsers } = await request.json();
-      if (!Array.isArray(syncedUsers) || syncedUsers.length > 1000 || syncedUsers.some(item => !Number.isSafeInteger(item?.user_id) || item.user_id < 1 || typeof item.role !== "string" || typeof item.username !== "string" || typeof item.display_name !== "string")) return json({ error: "invalid users" }, 400);
+      if (!Array.isArray(syncedUsers) || syncedUsers.length > 1000 || syncedUsers.some(item => !Number.isSafeInteger(item?.user_id) || item.user_id < 1 || typeof item.role !== "string" || typeof item.username !== "string" || typeof item.display_name !== "string")) return json({ error: "invalid users" }, 400, request);
       await env.DB.batch(syncedUsers.map(item => env.DB.prepare("INSERT INTO admin_users (telegram_id,username,display_name,role,created_at,updated_at) VALUES (?,?,?,?,COALESCE(?,datetime('now')),datetime('now')) ON CONFLICT(telegram_id) DO UPDATE SET username=excluded.username,display_name=excluded.display_name,role=excluded.role,updated_at=datetime('now')").bind(String(item.user_id), item.username, item.display_name, item.role, item.started_at || null)));
-      return json({ ok: true, count: syncedUsers.length });
+      return json({ ok: true, count: syncedUsers.length }, 200, request);
     }
     if (request.method === "GET" && url.pathname === "/internal/support-requests") {
       const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
-      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401);
+      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
       const rows = await env.DB.prepare("SELECT id,telegram_id,category,text FROM website_support_requests WHERE status='pending' ORDER BY created_at LIMIT 20").all();
-      return json({ requests: rows.results || [] });
+      return json({ requests: rows.results || [] }, 200, request);
     }
     if (request.method === "POST" && /^\/internal\/support-requests\/[^/]+\/complete$/.test(url.pathname)) {
       const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
-      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401);
+      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
       const requestId = url.pathname.split("/")[3];
       const { status: opStatus, error = "" } = await request.json();
-      if (!["applied", "failed"].includes(opStatus)) return json({ error: "invalid status" }, 400);
+      if (!["applied", "failed"].includes(opStatus)) return json({ error: "invalid status" }, 400, request);
       await env.DB.prepare("UPDATE website_support_requests SET status=?,error=?,applied_at=datetime('now') WHERE id=? AND status='pending'")
         .bind(opStatus, String(error).slice(0, 200), requestId).run();
-      return json({ ok: true });
+      return json({ ok: true }, 200, request);
     }
     if (request.method === "GET" && url.pathname === "/internal/admin-users/operations") {
       const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
-      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401);
+      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
       const rows = await env.DB.prepare("SELECT id,telegram_id,role FROM admin_user_operations WHERE status='pending' ORDER BY created_at LIMIT 50").all();
-      return json({ operations: rows.results || [] });
+      return json({ operations: rows.results || [] }, 200, request);
     }
     if (request.method === "POST" && /^\/internal\/admin-users\/operations\/[^/]+\/complete$/.test(url.pathname)) {
       const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
-      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401);
+      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
       const operationId = url.pathname.split("/")[4];
       const { status: operationStatus, error = "" } = await request.json();
-      if (!["applied", "failed"].includes(operationStatus)) return json({ error: "invalid status" }, 400);
+      if (!["applied", "failed"].includes(operationStatus)) return json({ error: "invalid status" }, 400, request);
       await env.DB.prepare("UPDATE admin_user_operations SET status=?,error=?,applied_at=datetime('now') WHERE id=? AND status='pending'").bind(operationStatus, String(error).slice(0, 200), operationId).run();
-      return json({ ok: true });
+      return json({ ok: true }, 200, request);
     }
     if (request.method === "PATCH" && /^\/admin\/users\/\d+$/.test(url.pathname)) {
       const telegramId = url.pathname.split("/").pop();
       const { role } = await request.json();
-      if (!["администратор", "мастер", "пользователь с подпиской", "пользователь без подписки"].includes(role)) return json({ error: "invalid role" }, 400);
+      if (!["администратор", "мастер", "пользователь с подпиской", "пользователь без подписки"].includes(role)) return json({ error: "invalid role" }, 400, request);
       const operationId = randomUUID();
       await env.DB.prepare("INSERT INTO admin_user_operations (id,telegram_id,role) VALUES (?,?,?)").bind(operationId, telegramId, role).run();
-      return json({ operationId, status: "pending" }, 202);
+      return json({ operationId, status: "pending" }, 202, request);
     }
     if (request.method === "GET" && url.pathname === "/admin/users") {
       const rows = await env.DB.prepare("SELECT telegram_id,username,display_name,role,created_at,updated_at FROM admin_users ORDER BY created_at DESC, telegram_id DESC LIMIT 500").all();
-      return json({ users: rows.results || [] });
+      return json({ users: rows.results || [] }, 200, request);
     }
     if (request.method === "GET" && url.pathname === "/admin/overview") {
       const [todayUsers, todayGenerations, todayPayments, failedGenerations, pendingReceipts, funnelRows] = await Promise.all([
@@ -528,28 +534,28 @@ export default {
         env.DB.prepare("SELECT event_type,COUNT(*) AS count FROM analytics_events WHERE created_at>=datetime('now','-7 day') GROUP BY event_type").all(),
       ]);
       const events = Object.fromEntries((funnelRows.results || []).map(row => [row.event_type, row.count]));
-      return json({ today: { users: todayUsers?.count || 0, generations: todayGenerations?.count || 0, payments: todayPayments?.count || 0 }, funnel: { days: 7, events }, attention: { failedGenerations: failedGenerations?.count || 0, pendingReceipts: pendingReceipts?.count || 0 } });
+      return json({ today: { users: todayUsers?.count || 0, generations: todayGenerations?.count || 0, payments: todayPayments?.count || 0 }, funnel: { days: 7, events }, attention: { failedGenerations: failedGenerations?.count || 0, pendingReceipts: pendingReceipts?.count || 0 } }, 200, request);
     }
     if (request.method === "POST" && url.pathname === "/internal/admin-catalog/sync") {
       const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
-      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401);
+      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
       const payload = await request.json();
       const cards = Array.isArray(payload?.cards) ? payload.cards : [payload];
-      if (!cards.length || cards.length > 200 || cards.some(card => !Number.isSafeInteger(card?.id) || card.id < 1 || typeof card.title !== "string")) return json({ error: "invalid card" }, 400);
+      if (!cards.length || cards.length > 200 || cards.some(card => !Number.isSafeInteger(card?.id) || card.id < 1 || typeof card.title !== "string")) return json({ error: "invalid card" }, 400, request);
       await env.DB.batch(cards.map(card => env.DB.prepare("INSERT INTO admin_catalog (id,payload_json,updated_at) VALUES (?,?,datetime('now')) ON CONFLICT(id) DO UPDATE SET payload_json=excluded.payload_json,updated_at=datetime('now')").bind(card.id, JSON.stringify(card))));
-      return json({ ok: true, count: cards.length });
+      return json({ ok: true, count: cards.length }, 200, request);
     }
     if (request.method === "GET" && /^\/admin\/catalog\/\d+$/.test(url.pathname)) {
       const id = Number(url.pathname.split("/").pop());
       const card = await env.DB.prepare("SELECT payload_json FROM admin_catalog WHERE id=?").bind(id).first();
-      return card ? json({ card: JSON.parse(card.payload_json) }) : json({ error: "card not found" }, 404);
+      return card ? json({ card: JSON.parse(card.payload_json) }, 200, request) : json({ error: "card not found" }, 404, request);
     }
     if (request.method === "DELETE" && /^\/internal\/admin-catalog\/\d+$/.test(url.pathname)) {
       const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
-      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401);
+      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
       const designId = Number(url.pathname.split("/").pop());
       await env.DB.prepare("DELETE FROM admin_catalog WHERE id=?").bind(designId).run();
-      return json({ ok: true });
+      return json({ ok: true }, 200, request);
     }
     if (["PATCH", "DELETE"].includes(request.method) && /^\/admin\/catalog\/\d+$/.test(url.pathname)) {
       const designId = Number(url.pathname.split("/").pop());
@@ -558,55 +564,55 @@ export default {
         const received = await request.json();
         const allowed = ["title", "description", "shape", "length", "colors", "style", "decor", "technique", "design_types", "status", "catalog_kind"];
         payload = Object.fromEntries(Object.entries(received || {}).filter(([key, value]) => allowed.includes(key) && (typeof value === "string" || Array.isArray(value))));
-        if (!Object.keys(payload).length) return json({ error: "no editable fields" }, 400);
+        if (!Object.keys(payload).length) return json({ error: "no editable fields" }, 400, request);
       }
       const operationId = randomUUID();
       await env.DB.prepare("INSERT INTO admin_catalog_operations (id,design_id,action,payload_json) VALUES (?,?,?,?)").bind(operationId, designId, request.method === "DELETE" ? "delete" : "update", JSON.stringify(payload)).run();
-      return json({ operationId, status: "pending" }, 202);
+      return json({ operationId, status: "pending" }, 202, request);
     }
     if (request.method === "GET" && url.pathname === "/internal/admin-catalog/operations") {
       const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
-      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401);
+      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
       const rows = await env.DB.prepare("SELECT id,design_id,action,payload_json FROM admin_catalog_operations WHERE status='pending' ORDER BY created_at LIMIT 20").all();
-      return json({ operations: (rows.results || []).map(row => ({ ...row, payload: JSON.parse(row.payload_json) })) });
+      return json({ operations: (rows.results || []).map(row => ({ ...row, payload: JSON.parse(row.payload_json) })) }, 200, request);
     }
     if (request.method === "POST" && /^\/internal\/admin-catalog\/operations\/[^/]+\/complete$/.test(url.pathname)) {
       const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
-      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401);
+      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
       const operationId = url.pathname.split("/")[4];
       const { status: operationStatus, error = "" } = await request.json();
-      if (!["applied", "failed"].includes(operationStatus)) return json({ error: "invalid status" }, 400);
+      if (!["applied", "failed"].includes(operationStatus)) return json({ error: "invalid status" }, 400, request);
       await env.DB.prepare("UPDATE admin_catalog_operations SET status=?,error=?,applied_at=datetime('now') WHERE id=? AND status='pending'").bind(operationStatus, String(error).slice(0, 200), operationId).run();
-      return json({ ok: true });
+      return json({ ok: true }, 200, request);
     }
     if (request.method === "GET" && url.pathname === "/admin/payments") {
       const [payments, receipts] = await Promise.all([
         env.DB.prepare("SELECT id,product_name,amount_minor,currency,status,provider,created_at,paid_at FROM orders ORDER BY created_at DESC LIMIT 100").all(),
         env.DB.prepare("SELECT payment_receipts.order_id,payment_receipts.status,payment_receipts.created_at,payment_receipts.sent_at,orders.product_name,orders.amount_minor,users.telegram_id FROM payment_receipts JOIN orders ON orders.id=payment_receipts.order_id JOIN users ON users.id=payment_receipts.user_id ORDER BY payment_receipts.created_at DESC LIMIT 100").all(),
       ]);
-      return json({ payments: payments.results || [], receipts: receipts.results || [] });
+      return json({ payments: payments.results || [], receipts: receipts.results || [] }, 200, request);
     }
-    if (request.method === "GET" && url.pathname === "/me/account") return json(await accountSummary(env.DB, user.id));
+    if (request.method === "GET" && url.pathname === "/me/account") return json(await accountSummary(env.DB, user.id), 200, request);
     if (url.pathname === "/internal/me/generation-access") {
-      if (!user) return json({ error: "unauthorized" }, 401);
+      if (!user) return json({ error: "unauthorized" }, 401, request);
       if (request.method === "GET") {
         const entitlement = await env.DB.prepare("SELECT 1 FROM entitlements WHERE user_id=? AND generations_remaining>0 AND (expires_at IS NULL OR expires_at>datetime('now')) LIMIT 1").bind(user.id).first();
-        return json({ available: Boolean(entitlement) });
+        return json({ available: Boolean(entitlement) }, 200, request);
       }
       if (request.method === "POST") {
         const entitlement = await env.DB.prepare("SELECT id FROM entitlements WHERE user_id=? AND generations_remaining>0 AND (expires_at IS NULL OR expires_at>datetime('now')) ORDER BY CASE product_type WHEN 'package' THEN 0 WHEN 'trial' THEN 0 ELSE 1 END, created_at LIMIT 1").bind(user.id).first();
-        if (!entitlement) return json({ error: "no active generation access" }, 409);
+        if (!entitlement) return json({ error: "no active generation access" }, 409, request);
         const reserved = await env.DB.prepare("UPDATE entitlements SET generations_remaining=generations_remaining-1 WHERE id=? AND generations_remaining>0").bind(entitlement.id).run();
-        if (!reserved.meta?.changes) return json({ error: "no active generation access" }, 409);
+        if (!reserved.meta?.changes) return json({ error: "no active generation access" }, 409, request);
         const generationId = randomUUID();
         await env.DB.prepare("INSERT INTO generations (id,user_id,entitlement_id,status) VALUES (?,?,?,'running')").bind(generationId, user.id, entitlement.id).run();
-        return json({ generationId });
+        return json({ generationId }, 200, request);
       }
     }
     if (request.method === "POST" && /^\/internal\/me\/generation-access\/[^/]+\/complete$/.test(url.pathname)) {
       const generationId = url.pathname.split("/")[4];
       const completed = await env.DB.prepare("UPDATE generations SET status='succeeded',completed_at=datetime('now') WHERE id=? AND user_id=? AND status='running'").bind(generationId, user.id).run();
-      return completed.meta?.changes ? json({ ok: true }) : json({ error: "generation unavailable" }, 409);
+      return completed.meta?.changes ? json({ ok: true }, 200, request) : json({ error: "generation unavailable" }, 409, request);
     }
     if (request.method === "POST" && /^\/internal\/me\/generation-access\/[^/]+\/refund$/.test(url.pathname)) {
       // Refunds are server-to-server (bot HMAC token) only: a browser client
@@ -620,94 +626,114 @@ export default {
       const generation = owner
         ? await env.DB.prepare("SELECT id,entitlement_id,status FROM generations WHERE id=? AND user_id=?").bind(generationId, owner.id).first()
         : null;
-      if (!generation || generation.status !== "running") return json({ error: "generation unavailable" }, 409);
+      if (!generation || generation.status !== "running") return json({ error: "generation unavailable" }, 409, request);
       await env.DB.batch([
         env.DB.prepare("UPDATE generations SET status='failed',completed_at=datetime('now') WHERE id=? AND status='running'").bind(generationId),
         env.DB.prepare("UPDATE entitlements SET generations_remaining=generations_remaining+1 WHERE id=?").bind(generation.entitlement_id),
       ]);
-      return json({ ok: true });
+      return json({ ok: true }, 200, request);
     }
     if (request.method === "POST" && url.pathname === "/me/events") {
+      const eventSubjects = rateLimitSubjects(request, user);
+      const eventsAllowed = await Promise.all(eventSubjects.map(subject => enforceRateLimit(env.DB, "events", subject, 30, 600)));
+      if (eventsAllowed.includes(false)) return json({ error: "Слишком много попыток. Попробуйте позже." }, 429, request);
       const { eventType } = await request.json();
       await trackAnalyticsEvent(env.DB, user.id, eventType);
-      return json({ ok: true }, 202);
+      return json({ ok: true }, 202, request);
     }
     if (request.method === "GET" && url.pathname === "/me/favorites") {
       const rows = await env.DB.prepare("SELECT design_id FROM favorites WHERE user_id=? ORDER BY created_at DESC").bind(user.id).all();
-      return json({ designIds: rows.results.map(row => row.design_id) });
+      return json({ designIds: rows.results.map(row => row.design_id) }, 200, request);
     }
     if (request.method === "POST" && url.pathname.startsWith("/me/favorites/")) {
       const designId = Number(url.pathname.split("/").pop());
-      if (!Number.isSafeInteger(designId) || designId < 1) return json({ error: "invalid design" }, 400);
+      if (!Number.isSafeInteger(designId) || designId < 1) return json({ error: "invalid design" }, 400, request);
+      const favoriteSubjects = rateLimitSubjects(request, user);
+      const favoritesAllowed = await Promise.all(favoriteSubjects.map(subject => enforceRateLimit(env.DB, "favorites", subject, 120, 600)));
+      if (favoritesAllowed.includes(false)) return json({ error: "Слишком много попыток. Попробуйте позже." }, 429, request);
       const result = await toggleFavorite(env.DB, user.id, designId);
       if (result.favorite) await trackAnalyticsEvent(env.DB, user.id, "favorite_added");
-      return json(result);
+      return json(result, 200, request);
     }
-    if (request.method === "GET" && url.pathname === "/me/collections") return json({ collections: await collectionRows(env.DB, user.id) });
+    if (request.method === "GET" && url.pathname === "/me/collections") return json({ collections: await collectionRows(env.DB, user.id) }, 200, request);
     if (request.method === "POST" && url.pathname === "/me/collections") {
+      const collectionSubjects = rateLimitSubjects(request, user);
+      const collectionsAllowed = await Promise.all(collectionSubjects.map(subject => enforceRateLimit(env.DB, "collections", subject, 20, 3600)));
+      if (collectionsAllowed.includes(false)) return json({ error: "Слишком много попыток. Попробуйте позже." }, 429, request);
       const { name } = await request.json();
       const cleanName = typeof name === "string" ? name.trim() : "";
-      if (!cleanName || cleanName.length > 80) return json({ error: "invalid collection name" }, 400);
+      if (!cleanName || cleanName.length > 80) return json({ error: "invalid collection name" }, 400, request);
+      const existingCollections = await env.DB.prepare("SELECT COUNT(*) AS count FROM collections WHERE user_id=?").bind(user.id).first();
+      if ((existingCollections?.count || 0) >= 50) return json({ error: "Слишком много коллекций" }, 400, request);
       const id = randomUUID();
       await env.DB.prepare("INSERT INTO collections (id,user_id,name) VALUES (?,?,?)").bind(id, user.id, cleanName).run();
-      return json({ id, name: cleanName }, 201);
+      return json({ id, name: cleanName }, 201, request);
     }
     if (request.method === "POST" && /^\/me\/collections\/[^/]+\/designs\/\d+$/.test(url.pathname)) {
       const [, , , collectionId, , designId] = url.pathname.split("/");
       const collection = await env.DB.prepare("SELECT id FROM collections WHERE id=? AND user_id=?").bind(collectionId, user.id).first();
-      if (!collection) return json({ error: "collection not found" }, 404);
+      if (!collection) return json({ error: "collection not found" }, 404, request);
       await env.DB.prepare("INSERT OR IGNORE INTO collection_designs (collection_id,design_id) VALUES (?,?)").bind(collectionId, Number(designId)).run();
-      return json({ ok: true });
+      return json({ ok: true }, 200, request);
     }
     if (request.method === "POST" && url.pathname === "/me/support") {
       // Mini App browsers authenticate with Telegram initData (same as every
       // other /me route), never with a bot HMAC token.
-      if (!user) return json({ error: "unauthorized" }, 401);
+      if (!user) return json({ error: "unauthorized" }, 401, request);
+      const supportSubjects = rateLimitSubjects(request, user);
+      const supportAllowed = await Promise.all(supportSubjects.map(subject => enforceRateLimit(env.DB, "support", subject, 5, 3600)));
+      if (supportAllowed.includes(false)) return json({ error: "Слишком много попыток. Попробуйте позже." }, 429, request);
       const telegramId = String(user.telegram_id);
+      const pendingSupport = await env.DB.prepare("SELECT COUNT(*) AS count FROM website_support_requests WHERE telegram_id=? AND status='pending' AND created_at>=datetime('now','-24 hours')").bind(telegramId).first();
+      if ((pendingSupport?.count || 0) > 3) return json({ error: "Слишком много попыток. Попробуйте позже." }, 429, request);
       const { category, text } = await request.json();
       const allowed = ["generation", "catalog", "payment", "other"];
       const cleanText = String(text || "").trim();
-      if (!allowed.includes(category)) return json({ error: "Выбери вид обращения" }, 400);
-      if (cleanText.length < 5 || cleanText.length > 2000) return json({ error: "Опиши обращение текстом (5–2000 символов)" }, 400);
+      if (!allowed.includes(category)) return json({ error: "Выбери вид обращения" }, 400, request);
+      if (cleanText.length < 5 || cleanText.length > 2000) return json({ error: "Опиши обращение текстом (5–2000 символов)" }, 400, request);
       const id = randomUUID();
       await env.DB.prepare("INSERT INTO website_support_requests (id,telegram_id,category,text) VALUES (?,?,?,?)")
         .bind(id, telegramId, category, cleanText).run();
-      return json({ ok: true, id });
+      return json({ ok: true, id }, 200, request);
     }
     if (request.method === "POST" && url.pathname === "/me/trial") {
+      const trialSubjects = rateLimitSubjects(request, user);
+      const trialAllowed = await Promise.all(trialSubjects.map(subject => enforceRateLimit(env.DB, "trial", subject, 1, 3600)));
+      const ipTrialAllowed = await enforceRateLimit(env.DB, "trial-ip", `ip:${clientIp(request)}`, 5, 86400);
+      if (trialAllowed.includes(false) || !ipTrialAllowed) return json({ error: "Слишком много попыток. Попробуйте позже." }, 429, request);
       try {
         const trial = await claimTrial(env.DB, user.id);
         await trackAnalyticsEvent(env.DB, user.id, "trial_claimed");
-        return json(trial);
+        return json(trial, 200, request);
       } catch (error) {
-        return json({ error: error.message }, 409);
+        return json({ error: error.message }, 409, request);
       }
     }
     if (request.method === "POST" && url.pathname === "/me/generations") {
-      const subjects = rateLimitSubjects(request, user);
-      const allowed = await Promise.all(subjects.map(subject => enforceRateLimit(env.DB, "generation", subject, 1, 60)));
-      if (allowed.includes(false)) return json({ error: "Слишком много попыток. Попробуйте позже." }, 429);
+      if (!await enforceRateLimit(env.DB, "generation", `user:${user.telegram_id}`, 1, 60)) return json({ error: "Слишком много попыток. Попробуйте позже." }, 429, request);
+      if (!await enforceRateLimit(env.DB, "generation", `ip:${clientIp(request)}`, 10, 3600)) return json({ error: "Слишком много попыток. Попробуйте позже." }, 429, request);
       let generation;
       try {
         const { references, preferences } = await request.json();
+        const running = await env.DB.prepare("SELECT COUNT(*) AS count FROM generations WHERE user_id=? AND status='running'").bind(user.id).first();
+        if ((running?.count || 0) >= 1) return json({ error: "Предыдущая генерация ещё выполняется." }, 429, request);
         await trackAnalyticsEvent(env.DB, user.id, "generation_started");
         generation = await generationRequest(env.DB, user, references);
         const images = await generateImages(env, references, preferences);
         await env.DB.prepare("UPDATE generations SET status='succeeded',completed_at=datetime('now') WHERE id=?").bind(generation.id).run();
         await trackAnalyticsEvent(env.DB, user.id, "generation_succeeded");
-        return json({ id: generation.id, images });
+        return json({ id: generation.id, images }, 200, request);
       } catch (error) {
         console.error("website generation failed", error?.message || error);
         if (generation) await refundGeneration(env.DB, generation);
         try { await reportCriticalEvent(env.DB, env, "generation_failure"); } catch (alertError) { console.error("critical alert failed", alertError?.message || alertError); }
-        return json({ error: "Не удалось создать идеи." }, 502);
+        return json({ error: "Не удалось создать идеи." }, 502, request);
       }
     }
     if (request.method === "POST" && url.pathname === "/payments") {
-      if (!user) return json({ error: "unauthorized" }, 401);
-      const subjects = rateLimitSubjects(request, user);
-      const allowed = await Promise.all(subjects.map(subject => enforceRateLimit(env.DB, "payment", subject, 3, 10 * 60)));
-      if (allowed.includes(false)) return json({ error: "Слишком много попыток. Попробуйте позже." }, 429);
+      if (!user) return json({ error: "unauthorized" }, 401, request);
+      if (!await enforceRateLimit(env.DB, "payment", `user:${user.telegram_id}`, 3, 600)) return json({ error: "Слишком много попыток. Попробуйте позже." }, 429, request);
+      if (!await enforceRateLimit(env.DB, "payment", `ip:${clientIp(request)}`, 30, 3600)) return json({ error: "Слишком много попыток. Попробуйте позже." }, 429, request);
       const { productId } = await request.json();
       try {
         const payment = await createYooKassaPayment(env.DB, { telegramId: user.telegram_id, productId }, {
@@ -716,32 +742,32 @@ export default {
           returnUrl: "https://nailmood-site.vinogradrossii.workers.dev/?payment=success",
         });
         await trackAnalyticsEvent(env.DB, user.id, "checkout_opened");
-        return json(payment);
+        return json(payment, 200, request);
       } catch (error) {
-        return json({ error: error.message }, error.message === "Unknown product" || error.message === "Unknown user" ? 400 : 502);
+        return json({ error: error.message }, error.message === "Unknown product" || error.message === "Unknown user" ? 400 : 502, request);
       }
     }
     if (request.method === "POST" && url.pathname === "/internal/user-role") {
       const actorTelegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
-      if (!actorTelegramId || actorTelegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401);
+      if (!actorTelegramId || actorTelegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
       const { telegram_id: targetTelegramId, role } = await request.json();
-      if (!/^\d+$/.test(String(targetTelegramId || "")) || !["master", "user"].includes(role)) return json({ error: "invalid role" }, 400);
+      if (!/^\d+$/.test(String(targetTelegramId || "")) || !["master", "user"].includes(role)) return json({ error: "invalid role" }, 400, request);
       await env.DB.prepare(
         "INSERT INTO users (id,telegram_id,role) VALUES (?,?,?) ON CONFLICT(telegram_id) DO UPDATE SET role=excluded.role"
       ).bind(randomUUID(), String(targetTelegramId), role).run();
-      return json({ telegramId: String(targetTelegramId), role });
+      return json({ telegramId: String(targetTelegramId), role }, 200, request);
     }
     if (/^\/internal\/receipts\/[^/]+$/.test(url.pathname)) {
       const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
-      if (!telegramId || telegramId !== String(env.ADMIN_TELEGRAM_USER_ID || "")) return json({ error: "unauthorized" }, 401);
+      if (!telegramId || telegramId !== String(env.ADMIN_TELEGRAM_USER_ID || "")) return json({ error: "unauthorized" }, 401, request);
       const orderId = url.pathname.split("/").pop();
       if (request.method === "GET") {
         const receipt = await env.DB.prepare("SELECT payment_receipts.status, users.telegram_id FROM payment_receipts JOIN users ON users.id=payment_receipts.user_id WHERE payment_receipts.order_id=?").bind(orderId).first();
-        return receipt ? json(receipt) : json({ error: "receipt not found" }, 404);
+        return receipt ? json(receipt, 200, request) : json({ error: "receipt not found" }, 404, request);
       }
       if (request.method === "POST") {
         const updated = await env.DB.prepare("UPDATE payment_receipts SET status='sent',sent_at=datetime('now') WHERE order_id=? AND status='pending'").bind(orderId).run();
-        return updated.meta?.changes ? json({ ok: true }) : json({ error: "receipt unavailable" }, 409);
+        return updated.meta?.changes ? json({ ok: true }, 200, request) : json({ error: "receipt unavailable" }, 409, request);
       }
     }
     if (request.method === "POST" && url.pathname === "/webhooks/yookassa") {
@@ -752,12 +778,20 @@ export default {
         receiptOwnerTelegramId: env.ADMIN_TELEGRAM_USER_ID,
         mainBotToken: env.TELEGRAM_BOT_TOKEN,
       });
-      if (!response.ok) {
+      if (response.status >= 500) {
         try { await reportCriticalEvent(env.DB, env, "webhook_failure", { provider: "YooKassa" }); } catch (alertError) { console.error("critical alert failed", alertError?.message || alertError); }
       }
       return response;
     }
-    return json({ error: "not found" }, 404);
+    return json({ error: "not found" }, 404, request);
+  },
+  async scheduled(event, env, ctx) {
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM request_rate_limits WHERE created_at < datetime('now','-25 hours')"),
+      env.DB.prepare("UPDATE generations SET status='expired',completed_at=datetime('now') WHERE status IN ('running','queued') AND created_at < datetime('now','-30 minutes') AND refunded=0"),
+      env.DB.prepare("UPDATE entitlements SET generations_remaining=generations_remaining+1 WHERE id IN (SELECT entitlement_id FROM generations WHERE status='expired' AND refunded=0 AND entitlement_id IS NOT NULL)"),
+      env.DB.prepare("UPDATE generations SET refunded=1 WHERE status='expired' AND refunded=0"),
+    ]);
   },
 };
 

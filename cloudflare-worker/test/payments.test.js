@@ -23,8 +23,8 @@ function dbMock(rows = {}) {
     },
     async batch(statements) {
       calls.push({ batch: statements });
-      if (rows.first) rows.first.status = "paid";
-      return [];
+      if (rows.first && statements.some((st) => String(st.sql).includes("INSERT INTO webhook_events"))) rows.first.status = "paid";
+      return statements.map(() => ({ success: true, meta: { changes: 1 } }));
     },
   };
 }
@@ -46,7 +46,8 @@ describe("YooKassa payments and entitlements", () => {
       async all() { return { results: [] }; },
       async run() { return { success: true, meta: { changes: 1 } }; },
     });
-    const params = new URLSearchParams({ user: JSON.stringify({ id: 42 }), auth_date: "1" });
+    db.batch = async () => [{ success: true, meta: { changes: 0 } }];
+    const params = new URLSearchParams({ user: JSON.stringify({ id: 42 }), auth_date: String(Math.floor(Date.now() / 1000)) });
     const secret = createHmac("sha256", "WebAppData").update("telegram-token").digest();
     const checkString = [...params.entries()].sort(([left], [right]) => left.localeCompare(right)).map(([key, value]) => `${key}=${value}`).join("\n");
     params.set("hash", createHmac("sha256", secret).update(checkString).digest("hex"));
@@ -133,7 +134,7 @@ describe("YooKassa payments and entitlements", () => {
   it("accepts website support requests authenticated by Telegram initData", async () => {
     // Regression: /me/support previously verified a BOT HMAC token, which a
     // browser Mini App can never present — every in-app support submit got 401.
-    const params = new URLSearchParams({ user: JSON.stringify({ id: 673947355 }), auth_date: "1" });
+    const params = new URLSearchParams({ user: JSON.stringify({ id: 673947355 }), auth_date: String(Math.floor(Date.now() / 1000)) });
     const secret = createHmac("sha256", "WebAppData").update("telegram-token").digest();
     const checkString = [...params.entries()].sort(([left], [right]) => left.localeCompare(right)).map(([key, value]) => `${key}=${value}`).join("\n");
     params.set("hash", createHmac("sha256", secret).update(checkString).digest("hex"));
@@ -232,7 +233,7 @@ describe("YooKassa payments and entitlements", () => {
     const second = await handleYooKassaWebhook(db, new Request("https://api.example/webhooks/yookassa", { method: "POST", body }), { shopId: "1426606", secretKey: "secret", fetcher });
     expect(first.status).toBe(200);
     expect(second.status).toBe(200);
-    expect(db.calls.filter((call) => call.batch).length).toBe(1);
+    expect(db.calls.filter((call) => call.batch && call.batch.some((st) => String(st.sql).includes("INSERT INTO webhook_events"))).length).toBe(1);
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
@@ -242,7 +243,7 @@ describe("YooKassa payments and entitlements", () => {
     db.prepare = (sql) => ({
       bind(...args) { db.calls.push({ sql, args }); return this; },
       async first() {
-        if (String(sql).includes("critical_event_alerts")) return { count: 1 };
+        if (String(sql).includes("critical_event_alerts")) return { count: 5 };
         return String(sql).includes("critical_alert_cooldowns") ? (cooldownChecks++ ? { id: "webhook_failure" } : null) : null;
       },
       async run() { return { success: true, meta: { changes: 1 } }; },
@@ -254,7 +255,7 @@ describe("YooKassa payments and entitlements", () => {
     await reportCriticalEvent(db, env, "webhook_failure", { provider: "YooKassa" });
 
     expect(fetcher).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(fetcher.mock.calls[0][1].body).text).toContain("сбое webhook YooKassa");
+    expect(JSON.parse(fetcher.mock.calls[0][1].body).text).toContain("5 сбое webhook YooKassa");
   });
 
   it("creates one pending receipt for a verified YooKassa payment", async () => {
@@ -266,5 +267,42 @@ describe("YooKassa payments and entitlements", () => {
     await handleYooKassaWebhook(db, new Request("https://api.example/webhooks/yookassa", { method: "POST", body }), { shopId: "1426606", secretKey: "secret", fetcher });
     expect(db.calls.filter((call) => call.batch).flatMap((call) => call.batch).some((statement) => statement.sql.includes("INSERT OR IGNORE INTO payment_receipts"))).toBe(true);
     expect(receiptNotificationText({ order_id: "order_1", display_name: "Анна", username: "anna", product_name: "Старт", amount_minor: 3500 })).toContain("@anna");
+  });
+  it("uses product_id metadata for the entitlement even when product_name was tampered with", async () => {
+    const db = dbMock({ first: { id: "order_1", user_id: "u1", product_type: "subscription", product_name: "Старт", amount_minor: 19900, currency: "RUB", status: "pending", provider_payment_id: "yk_payment_9", telegram_id: "42" } });
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      id: "yk_payment_9", status: "succeeded", amount: { value: "199.00", currency: "RUB" }, metadata: { order_id: "order_1", product_id: "subscription-pro" },
+    }), { status: 200 }));
+    const body = JSON.stringify({ event: "payment.succeeded", object: { id: "yk_payment_9" } });
+    await handleYooKassaWebhook(db, new Request("https://api.example/webhooks/yookassa", { method: "POST", body }), { shopId: "1426606", secretKey: "secret", fetcher });
+    const insert = db.calls.find((call) => String(call.sql).includes("INSERT INTO entitlements"));
+    expect(insert).toBeTruthy();
+    expect(insert.args[5]).toBe(8);
+  });
+
+  it("does not page the owner when YooKassa answers a client-level mismatch", async () => {
+    const db = dbMock();
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      id: "yk_payment_x", status: "succeeded", amount: { value: "35.00", currency: "RUB" }, metadata: { order_id: "other_order" },
+    }), { status: 200 }));
+    const body = JSON.stringify({ event: "payment.succeeded", object: { id: "yk_payment_x" } });
+    const response = await handleYooKassaWebhook(db, new Request("https://api.example/webhooks/yookassa", { method: "POST", body }), { shopId: "1426606", secretKey: "secret", fetcher });
+    expect([404, 409]).toContain(response.status);
+    expect(db.calls.some((call) => String(call.sql).includes("INSERT INTO critical_event_alerts"))).toBe(false);
+  });
+
+  it("swallows webhook floods from one IP without touching the YooKassa API", async () => {
+    const db = dbMock();
+    let limited = false;
+    db.batch = async () => { limited = true; return [{ success: true, meta: { changes: 0 } }]; };
+    const fetcher = vi.fn();
+    const body = JSON.stringify({ event: "payment.succeeded", object: { id: "yk_flood" } });
+    const response = await handleYooKassaWebhook(db, new Request("https://api.example/webhooks/yookassa", {
+      method: "POST", headers: { "CF-Connecting-IP": "198.51.100.9" }, body,
+    }), { shopId: "1426606", secretKey: "secret", fetcher });
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toEqual({ ok: true });
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(limited).toBe(true);
   });
 });
