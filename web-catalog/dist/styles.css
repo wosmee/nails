@@ -143,7 +143,7 @@ footer{border-top:1px solid var(--line);padding:27px max(24px,calc((100vw - 1180
 .heart-container .svg-outline{display:block;fill:none;stroke:var(--heart-color);stroke-width:1.7}
 .heart-container .svg-filled,.heart-container .svg-celebrate{display:none}
 .heart-container[data-active="true"] .svg-outline,.heart-container.fav-big-on .svg-outline{display:none}
-.heart-container[data-active="true"] .svg-filled,.heart-container.fav-big-on .svg-filled{display:block;animation:keyframes-svg-filled 1s}
+.heart-container[data-active="true"] .svg-filled,.heart-container.fav-big-on .svg-filled{display:block}.heart-container.fav-pop .svg-filled{display:block;animation:keyframes-svg-filled 1s}
 .heart-container[data-active="true"] .svg-celebrate,.heart-container.fav-big-on .svg-celebrate,.heart-container.fav-pop .svg-celebrate{display:block;stroke:var(--heart-color);fill:none;stroke-width:2px;animation:keyframes-svg-celebrate .5s;animation-fill-mode:forwards}
 .heart-container:hover .svg-outline{transform:scale(1.08)}
 @keyframes keyframes-svg-filled{0%{transform:scale(0)}25%{transform:scale(1.2)}50%{transform:scale(1);filter:brightness(1.5)}}
