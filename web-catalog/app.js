@@ -3,7 +3,7 @@ const telegram = window.Telegram?.WebApp;
 function loadFavorites() { try { const raw = localStorage.getItem("nailmood-favorites"); const parsed = raw ? JSON.parse(raw) : []; return new Set(Array.isArray(parsed) ? parsed.filter(Number.isSafeInteger) : []); } catch { localStorage.removeItem("nailmood-favorites"); return new Set(); } }
 const state = {
   designs: [], catalogs: { ideas: [], masters: [] }, activeCatalog: "ideas", filters: {}, catalogSearch: "", favorites: loadFavorites(),
-  generationToggle: null, favoritesOnly: false, openDesign: null, openCollection: null, collections: [], authenticated: Boolean(telegram?.initData), generationAccess: false, trialUsed: false,
+  generationToggle: null, favoritesOnly: false, openDesign: null, authenticated: Boolean(telegram?.initData), generationAccess: false, trialUsed: false,
 };
 const groups = [
   ['shape', 'Форма', design => design.shape ? [design.shape] : []], ['length', 'Длина', design => design.length ? [design.length] : []],
@@ -28,12 +28,43 @@ function clearFilters(event) {
   render();
 }
 function persistFavorites() { try { localStorage.setItem("nailmood-favorites", JSON.stringify([...state.favorites])); } catch {} }
+let searchTimer = null;
+function scheduleCatalogSearch() {
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(renderCards, 180);
+}
+function updateFavoritePresentation(id) {
+  const active = state.favorites.has(id);
+  document.querySelectorAll("[data-design-id]").forEach(node => {
+    if (node.dataset.designId !== String(id)) return;
+    const heart = node.querySelector(".heart");
+    if (!heart) return;
+    heart.dataset.active = String(active);
+    heart.setAttribute("aria-pressed", String(active));
+  });
+  const dialogFavButton = document.querySelector("#dialogFavorite");
+  if (state.openDesign?.id === id) {
+    dialogFavButton.classList.toggle("fav-big-on", active);
+    dialogFavButton.setAttribute("aria-label", active ? "Убрать из избранного" : "Добавить в избранное");
+    dialogFavButton.setAttribute("aria-pressed", String(active));
+  }
+  const favBadge = document.querySelector("#favoriteCountBadge");
+  favBadge.textContent = state.favorites.size;
+  favBadge.hidden = !state.favorites.size;
+  document.querySelector("#favoritesDock").setAttribute("aria-pressed", String(state.favoritesOnly));
+}
 async function toggleFavorite(id) {
-  const wasFavorite = state.favorites.has(id); state.favorites[wasFavorite ? "delete" : "add"](id); render();
+  const wasFavorite = state.favorites.has(id);
+  state.favorites[wasFavorite ? "delete" : "add"](id);
+  if (state.favoritesOnly) renderCards(); else updateFavoritePresentation(id);
   try {
     if (state.authenticated) await api(`/me/favorites/${id}`, { method: "POST" });
     persistFavorites();
-  } catch (error) { state.favorites[wasFavorite ? "add" : "delete"](id); render(); window.alert(error.message); }
+  } catch (error) {
+    state.favorites[wasFavorite ? "add" : "delete"](id);
+    if (state.favoritesOnly) renderCards(); else updateFavoritePresentation(id);
+    window.alert(error.message);
+  }
 }
 function allValues(key, getter) { return [...new Set(state.designs.flatMap(getter).filter(Boolean))].sort((a, b) => a.localeCompare(b, "ru")); }
 function shuffleDesigns(designs) { const shuffled = [...designs]; for (let index = shuffled.length - 1; index > 0; index -= 1) { const randomIndex = Math.floor(Math.random() * (index + 1)); [shuffled[index], shuffled[randomIndex]] = [shuffled[randomIndex], shuffled[index]]; } return shuffled; }
@@ -67,22 +98,9 @@ function matchesCatalogSearch(design, query) {
   const semanticSearchable = `${searchable} ${semanticSearchText(searchable)}`;
   return terms.every(term => searchTermsMatch(semanticSearchable, term));
 }
-function filteredDesigns() { const sort = document.querySelector("#sort").value; const collectionIds = state.openCollection ? new Set(JSON.parse(state.openCollection.design_ids || "[]").filter(Number.isSafeInteger)) : null; const source = collectionIds ? Object.values(state.catalogs).flat() : state.designs; const designs = source.filter(design => matchesCatalogSearch(design, state.catalogSearch) && (!collectionIds || collectionIds.has(design.id)) && (!state.favoritesOnly || state.favorites.has(design.id)) && groups.every(([key, , getter]) => !state.filters[key]?.length || state.filters[key].some(value => getter(design).includes(value)))); return sort === "random" ? designs : designs.sort((a, b) => sort === "title" ? a.title.localeCompare(b.title, "ru") : String(b.createdAt).localeCompare(String(a.createdAt))); }
+function filteredDesigns() { const sort = document.querySelector("#sort").value; const designs = state.designs.filter(design => matchesCatalogSearch(design, state.catalogSearch) && (!state.favoritesOnly || state.favorites.has(design.id)) && groups.every(([key, , getter]) => !state.filters[key]?.length || state.filters[key].some(value => getter(design).includes(value)))); return sort === "random" ? designs : designs.sort((a, b) => sort === "title" ? a.title.localeCompare(b.title, "ru") : String(b.createdAt).localeCompare(String(a.createdAt))); }
 function renderFilters() { const root = document.querySelector("#filterGroups"); const query = document.querySelector("#filterSearch").value.trim().toLocaleLowerCase("ru"); root.replaceChildren(); groups.forEach(([key, label, getter]) => { const values = allValues(key, getter); const matching = !query || label.toLocaleLowerCase("ru").includes(query) || values.some(value => value.toLocaleLowerCase("ru").includes(query)); if (!matching) return; const row = document.createElement("div"); row.className = "filter-group"; const strong = document.createElement("strong"); strong.textContent = label; row.append(strong); values.filter(value => !query || label.toLocaleLowerCase("ru").includes(query) || value.toLocaleLowerCase("ru").includes(query)).forEach(value => { const button = document.createElement("button"); button.className = "filter-option"; button.type = "button"; button.textContent = value; button.setAttribute("aria-pressed", String(selected(key, value))); button.addEventListener("click", () => toggle(key, value)); row.append(button); }); root.append(row); }); }
 function renderActiveFilters() { const root = document.querySelector("#activeFilters"); root.replaceChildren(); const entries = Object.entries(state.filters).flatMap(([key, values]) => values.map(value => [key, value])); document.querySelector("#activeFilterCount").textContent = entries.length; entries.forEach(([key, value]) => { const button = document.createElement("button"); button.type = "button"; button.className = "active-filter"; button.textContent = value; button.title = `Убрать фильтр: ${value}`; button.addEventListener("click", () => toggle(key, value)); root.append(button); }); }
-function renderCollections() {
-  const list = document.querySelector("#collectionsList"); list.replaceChildren();
-  state.collections.forEach(collection => { const row = document.createElement("button"); const ids = JSON.parse(collection.design_ids || "[]").filter(Number.isSafeInteger); row.className = "collection-row"; row.type = "button"; row.textContent = `${collection.name} · ${ids.length} дизайнов`; row.addEventListener("click", () => openCollection(collection)); list.append(row); });
-}
-
-async function openCollection(collection) {
-  if (pendingCollectionDesignId) {
-    try { await api(`/me/collections/${collection.id}/designs/${pendingCollectionDesignId}`, { method: "POST" }); pendingCollectionDesignId = null; }
-    catch (error) { window.alert(error.message); }
-  }
-  state.openCollection = collection; state.filters = {}; state.favoritesOnly = false; document.querySelector("#collectionsDialog").close(); render();
-}
-function closeCollection() { state.openCollection = null; render(); }
 function similarDesigns(design) {
   const fieldMatches = candidate => [
     candidate.shape === design.shape,
@@ -105,21 +123,21 @@ function openDesign(design) {
   const details = [["Цвета", design.colors], ["Стиль", design.style ? [design.style] : []], ["Декор", design.decor], ["Техника", design.technique], ["Вид дизайна", design.designTypes]]; const root = document.querySelector("#dialogDetails"); root.replaceChildren(); details.filter(([, values]) => values.length).forEach(([label, values]) => { const term = document.createElement("dt"); term.textContent = label; const definition = document.createElement("dd"); definition.textContent = values.join(" · "); root.append(term, definition); });
   const favBtn = document.querySelector("#dialogFavorite");
   favBtn.classList.toggle("fav-big-on", state.favorites.has(design.id));
-  favBtn.setAttribute("aria-label", state.favorites.has(design.id) ? "Убрать из избранного" : "Добавить в избранное");
-  renderCollections(); renderSimilarDesigns(design); if (!dialog.open) dialog.showModal();
+  favBtn.setAttribute("aria-label", state.favorites.has(design.id) ? "Убрать из избранного" : "Добавить в избранное"); favBtn.setAttribute("aria-pressed", String(state.favorites.has(design.id)));
+  renderSimilarDesigns(design); if (!dialog.open) dialog.showModal();
 }
-function renderCards() { const designs = filteredDesigns(); const root = document.querySelector("#cards"); root.replaceChildren(); document.querySelector("#resultCount").textContent = state.openCollection ? `${state.openCollection.name}: ${designs.length}` : `Найдено: ${designs.length}`; document.querySelector("#collectionViewClear").hidden = !state.openCollection; const favBadge = document.querySelector("#favoriteCountBadge");
+function renderCards() { const designs = filteredDesigns(); const root = document.querySelector("#cards"); root.replaceChildren(); document.querySelector("#resultCount").textContent = `Найдено: ${designs.length}`; const favBadge = document.querySelector("#favoriteCountBadge");
   favBadge.textContent = state.favorites.size;
-  favBadge.hidden = !state.favorites.size; document.querySelector("#favoritesDock").setAttribute("aria-pressed", String(state.favoritesOnly)); designs.forEach(design => { const node = document.querySelector("#cardTemplate").content.firstElementChild.cloneNode(true); const image = node.querySelector("img"); image.loading = "lazy"; image.decoding = "async"; image.src = design.thumbnail || design.image || ""; image.srcset = design.thumbnailSrcset || ""; image.sizes = "(max-width: 640px) 50vw, 280px"; image.alt = design.title; node.querySelector(".card-open").addEventListener("click", () => openDesign(design)); const heart = node.querySelector(".heart"); heart.dataset.active = String(state.favorites.has(design.id)); heart.textContent = state.favorites.has(design.id) ? "♥" : "♡"; heart.addEventListener("click", () => toggleFavorite(design.id)); node.querySelector(".meta").textContent = `№${design.id}`; node.querySelector("h2").textContent = design.title; node.querySelector(".description").textContent = design.description; [...design.colors, ...design.decor, ...design.technique, ...design.designTypes].slice(0, 5).forEach(value => { const tag = document.createElement("span"); tag.textContent = value; node.querySelector(".tags").append(tag); }); root.append(node); }); }
+  favBadge.hidden = !state.favorites.size; document.querySelector("#favoritesDock").setAttribute("aria-pressed", String(state.favoritesOnly)); designs.forEach(design => { const node = document.querySelector("#cardTemplate").content.firstElementChild.cloneNode(true); node.dataset.designId = String(design.id); const image = node.querySelector("img"); image.loading = "lazy"; image.decoding = "async"; image.src = design.thumbnail || design.image || ""; image.srcset = design.thumbnailSrcset || ""; image.sizes = "(max-width: 640px) 50vw, 280px"; image.alt = design.title; node.querySelector(".card-open").addEventListener("click", () => openDesign(design)); const heart = node.querySelector(".heart"); heart.dataset.active = String(state.favorites.has(design.id)); heart.setAttribute("aria-pressed", String(state.favorites.has(design.id))); heart.addEventListener("click", event => { event.stopPropagation(); toggleFavorite(design.id); heart.classList.remove("fav-pop"); void heart.offsetWidth; heart.classList.add("fav-pop"); }); node.querySelector(".meta").textContent = `№${design.id}`; node.querySelector("h2").textContent = design.title; node.querySelector(".description").textContent = design.description; [...design.colors, ...design.decor, ...design.technique, ...design.designTypes].slice(0, 5).forEach(value => { const tag = document.createElement("span"); tag.textContent = value; node.querySelector(".tags").append(tag); }); root.append(node); }); }
 function setCatalog(name) {
-  state.activeCatalog = name; state.designs = state.catalogs[name]; state.filters = {}; state.favoritesOnly = false; state.openDesign = null; state.openCollection = null;
+  state.activeCatalog = name; state.designs = state.catalogs[name]; state.filters = {}; state.favoritesOnly = false; state.openDesign = null;
   document.querySelector("#mastersDock").setAttribute("aria-pressed", String(name === "masters"));
   render(); track("catalog_viewed");
 }
 function render() {
   const openedDesign = state.openDesign;
   const dialogIsOpen = document.querySelector("#designDialog").open;
-  renderFilters(); renderActiveFilters(); renderCollections(); renderCards();
+  renderFilters(); renderActiveFilters(); renderCards();
   if (openedDesign && dialogIsOpen) openDesign(openedDesign);
 }
 async function syncLocalFavorites(remoteIds) {
@@ -151,9 +169,9 @@ async function loadAccount() {
   }
   telegram.ready(); telegram.expand(); document.querySelector("#accountStatus").textContent = "Синхронизация подключена…";
   try {
-    const [favorites, collections, account] = await Promise.all([api("/me/favorites"), api("/me/collections"), api("/me/account")]);
+    const [favorites, account] = await Promise.all([api("/me/favorites"), api("/me/account")]);
     state.favorites = await syncLocalFavorites(favorites.designIds);
-    persistFavorites(); state.collections = collections.collections;
+    persistFavorites();
     state.trialUsed = Boolean(account.trial_used); applyTrialAvailability();
     updatePlanPrices(account.role);
     state.generationAccess = account.entitlements.some(item => Number(item.generations_remaining) > 0);
@@ -171,12 +189,22 @@ async function fileToDataUrl(file) {
   if (!/^(image\/jpeg|image\/png|image\/webp)$/.test(file.type) || file.size > 2_000_000) throw new Error("Подойдут JPEG, PNG или WebP до 2 МБ");
   return new Promise((resolve, reject) => { const reader = new FileReader(); reader.onerror = () => reject(new Error("Не удалось прочитать фото")); reader.onload = () => resolve({ type: file.type, dataUrl: reader.result }); reader.readAsDataURL(file); });
 }
-function downloadGeneratedImage(event, source, index) {
+async function downloadGeneratedImage(event, source, index) {
   event.preventDefault();
-  const [header, encoded] = source.split(",", 2); const mime = /^data:([^;]+);base64$/.exec(header)?.[1] || "image/png";
-  const bytes = Uint8Array.from(atob(encoded), character => character.charCodeAt(0)); const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
-  const download = document.createElement("a"); download.href = url; download.download = `nailmood-ai-idea-${index + 1}.png`; document.body.append(download); download.click(); download.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1_000);
+  const download = event.currentTarget;
+  try {
+    const response = await fetch(source);
+    if (!response.ok) throw new Error("image download failed");
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url; link.download = `nailmood-ai-idea-${index + 1}.png`; link.rel = "noopener";
+    document.body.append(link); link.click(); link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1_000);
+  } catch (error) {
+    // Do not navigate away from the Web App if the browser blocks blob downloads.
+    window.alert("Не удалось скачать изображение. Нажми и удерживай картинку, чтобы сохранить её.");
+  }
 }
 function openGenerationImage(source, index) {
   const dialog = document.querySelector("#generationImageDialog"); const image = document.querySelector("#generationImage"); const download = document.querySelector("#generationImageDownload");
@@ -212,14 +240,12 @@ async function loadCatalogs() {
 }
 loadCatalogs().catch(() => { document.querySelector("#resultCount").textContent = "Не удалось загрузить каталог."; });
 
-document.querySelector("#clearFilters").addEventListener("click", clearFilters); document.querySelector("#catalogSearch").addEventListener("input", event => { state.catalogSearch = event.target.value; renderCards(); }); document.querySelector("#filterSearch").addEventListener("input", renderFilters); document.querySelector("#filterSearch").addEventListener("keydown", event => { if (event.key === "Enter" || event.key === "Search") { event.preventDefault(); event.target.blur(); } }); document.querySelector("#filtersToggle").addEventListener("click", () => document.querySelector("#filtersDialog").showModal()); document.querySelector("#closeFilters").addEventListener("click", () => document.querySelector("#filtersDialog").close()); document.querySelector("#closeFiltersIcon").addEventListener("click", () => document.querySelector("#filtersDialog").close()); document.querySelector("#applyFilters").addEventListener("click", () => document.querySelector("#filtersDialog").close()); document.querySelector("#sort").addEventListener("change", renderCards);
-document.querySelector("#closeCollections").addEventListener("click", () => document.querySelector("#collectionsDialog").close());
-document.querySelector("#collectionForm").addEventListener("submit", async event => { event.preventDefault(); const input = document.querySelector("#collectionName"); try { await api("/me/collections", { method: "POST", body: JSON.stringify({ name: input.value }) }); input.value = ""; await loadAccount(); } catch (error) { window.alert(error.message); } });
- document.querySelector("#closeDialog").addEventListener("click", () => document.querySelector("#designDialog").close());   document.querySelector("#collectionViewClear").addEventListener("click", closeCollection);
+document.querySelector("#clearFilters").addEventListener("click", clearFilters); document.querySelector("#catalogSearch").addEventListener("input", event => { state.catalogSearch = event.target.value; scheduleCatalogSearch(); }); document.querySelector("#catalogSearch").addEventListener("keydown", event => { if (event.key === "Enter" || event.key === "Search") { event.preventDefault(); event.target.blur(); } }); document.querySelector("#catalogSearch").addEventListener("search", event => { event.target.blur(); }); document.querySelector("#filterSearch").addEventListener("input", renderFilters); document.querySelector("#filterSearch").addEventListener("keydown", event => { if (event.key === "Enter" || event.key === "Search") { event.preventDefault(); event.target.blur(); } }); document.querySelector("#filtersToggle").addEventListener("click", () => document.querySelector("#filtersDialog").showModal()); document.querySelector("#closeFilters").addEventListener("click", () => document.querySelector("#filtersDialog").close()); document.querySelector("#closeFiltersIcon").addEventListener("click", () => document.querySelector("#filtersDialog").close()); document.querySelector("#applyFilters").addEventListener("click", () => document.querySelector("#filtersDialog").close()); document.querySelector("#sort").addEventListener("change", renderCards);
+ document.querySelector("#closeDialog").addEventListener("click", () => document.querySelector("#designDialog").close());  
 function showGenerationAccessError() {
   window.alert("На вашем аккаунте нет активного пакета или подписки для генерации идей. Оформите пакет или подписку в разделе «Пакеты и подписки».");
 }
-document.querySelector("#generationToggle").addEventListener("click", () => { if (state.generationAccess) document.querySelector("#generationDialog").showModal(); else showGenerationAccessError(); }); document.querySelector("#closeGeneration").addEventListener("click", () => document.querySelector("#generationDialog").close()); document.querySelector("#closeGenerationImage").addEventListener("click", () => document.querySelector("#generationImageDialog").close()); document.querySelector("#generationFiles").addEventListener("change", event => { const files = [...event.target.files]; document.querySelector("#generationFileStatus").textContent = files.length ? `Выбрано: ${files.length}/6` : ""; }); document.querySelector("#generationForm").addEventListener("submit", runGeneration);
+document.querySelector("#generationToggle").addEventListener("click", () => { const dialog = document.querySelector("#generationDialog"); if (state.generationAccess) { dialog.showModal(); dialog.classList.remove("generation-dialog-enter"); requestAnimationFrame(() => dialog.classList.add("generation-dialog-enter")); } else document.querySelector("#plansDialog").showModal(); }); document.querySelector("#closeGeneration").addEventListener("click", () => document.querySelector("#generationDialog").close()); document.querySelector("#closeGenerationImage").addEventListener("click", () => document.querySelector("#generationImageDialog").close()); document.querySelector("#generationFiles").addEventListener("change", event => { const files = [...event.target.files]; document.querySelector("#generationFileStatus").textContent = files.length ? `Выбрано: ${files.length}/6` : ""; }); document.querySelector("#generationForm").addEventListener("submit", runGeneration);
 document.querySelector("#closePlans").addEventListener("click", () => document.querySelector("#plansDialog").close()); document.querySelectorAll(".plan-select").forEach(button => button.addEventListener("click", async () => { const status = document.querySelector("#planStatus"); if (button.dataset.plan === "trial") { try { const trial = await api("/me/trial", { method: "POST" }); status.textContent = `Пробный пакет активирован: осталось ${trial.generations_remaining} из 2 генераций.`; await loadAccount(); } catch (error) { status.textContent = state.authenticated ? "Пробный пакет уже был использован." : "Открой сайт через Telegram, чтобы получить пробный пакет."; } return; } try { button.disabled = true; status.textContent = "Переходим к безопасной оплате..."; const payment = await api("/payments", { method: "POST", body: JSON.stringify({ productId: button.dataset.plan }) }); if (telegram?.openLink) telegram.openLink(payment.paymentUrl, { try_instant_view: false }); else window.location.assign(payment.paymentUrl); } catch (error) { status.textContent = error.message; button.disabled = false; } }));
 
 const dialogFavButton = document.querySelector("#dialogFavorite");
@@ -227,15 +253,7 @@ dialogFavButton.addEventListener("click", () => {
   if (!state.openDesign) return;
   toggleFavorite(state.openDesign.id);
   dialogFavButton.classList.remove("fav-pop"); void dialogFavButton.offsetWidth; dialogFavButton.classList.add("fav-pop");
-}); let pendingCollectionDesignId = null;
-document.querySelector("#dialogAddToCollection").addEventListener("click", () => {
-  if (!state.openDesign) return;
-  pendingCollectionDesignId = state.openDesign.id;
-  document.querySelector("#designDialog").close();
-  document.querySelector("#collectionsDialog").showModal();
 });
-document.querySelectorAll("#collectionsList .collection-row").forEach(() => {});
-
 function formatAccessDate(value) { return value ? new Intl.DateTimeFormat("ru-RU", { dateStyle: "medium" }).format(new Date(`${value.replace(" ", "T")}Z`)) : "без срока"; }
 function describeEntitlement(item) {
   const isSubscription = /подписк/i.test(item.product_name || "") || item.is_subscription;
@@ -281,7 +299,7 @@ function setActiveDock(name) {
 }
 function goToSection(name) {
   closePages();
-  state.openCollection = null;
+ 
   if (name === "profile") { setActiveDock("profile"); showProfile(); return; }
   setActiveDock(name);
   if (name === "masters") { setCatalog("masters"); }
