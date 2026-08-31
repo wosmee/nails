@@ -510,6 +510,7 @@ EDITOR_FIELDS = (
     ("colors", "Цвета", "Отправь цвета через запятую, например: молочный, золотой."),
     ("style", "Стиль", "Отправь стиль карточки."),
     ("decor", "Декор", "Отправь декор через запятую. Если декора нет — отправь «нет»."),
+    ("materials", "Материал / основа", "Отправь материал или основу через запятую. Если их нет — отправь «нет»."),
     ("technique", "Техника", "Отправь техники через запятую. Если их нет — отправь «нет»."),
     ("design_types", "Вид дизайна", "Отправь виды дизайна через запятую. Если их нет — отправь «нет»."),
 )
@@ -532,7 +533,7 @@ def editor_keyboard(design_id, step):
 
 def editor_value(card, field):
     value = card[field]
-    if field in {"colors", "decor", "technique", "design_types"}:
+    if field in {"colors", "decor", "materials", "technique", "design_types"}:
         return ", ".join(json.loads(value)) or "—"
     return value or "—"
 
@@ -544,7 +545,7 @@ def editor_text(card, step):
 
 def parse_editor_value(field, text):
     value = (text or "").strip()
-    if field in {"colors", "decor", "technique", "design_types"}:
+    if field in {"colors", "decor", "materials", "technique", "design_types"}:
         return [] if value.casefold() in {"нет", "—", "-"} else [item.strip() for item in value.split(",") if item.strip()]
     return value
 
@@ -1042,7 +1043,7 @@ async def receive_support_message(update: Update, context: ContextTypes.DEFAULT_
             return
         field, label, _ = EDITOR_FIELDS[step]
         value = parse_editor_value(field, update.message.text)
-        if not value and field not in {"colors", "decor", "technique", "design_types"}:
+        if not value and field not in {"colors", "decor", "materials", "technique", "design_types"}:
             context.user_data["card_edit_field"] = edit
             await update.message.reply_text(f"{label} не может быть пустым. Отправь новое значение.")
             return
@@ -1496,14 +1497,14 @@ def reanalyze_review_keyboard(design_id, page):
 
 
 def _format_reanalysis_preview(current, proposed):
-    fields = ("shape", "length", "colors", "style", "decor", "technique", "design_types")
+    fields = ("shape", "length", "colors", "style", "decor", "materials", "technique", "design_types")
     def value(card, field):
         raw = card[field]
         return ", ".join(raw) if isinstance(raw, list) else raw
     changed = [field for field in fields if value(current, field) != value(proposed, field)]
     lines = ["🔄 *Новая AI-разметка готова*", "", f"*Было:* {md_escape(current['title'])}", f"*Стало:* {md_escape(proposed['title'])}"]
     for field in changed:
-        labels = {"shape": "Форма", "length": "Длина", "colors": "Цвета", "style": "Стиль", "decor": "Декор", "technique": "Техника", "design_types": "Вид"}
+        labels = {"shape": "Форма", "length": "Длина", "colors": "Цвета", "style": "Стиль", "decor": "Декор", "materials": "Материал / основа", "technique": "Техника", "design_types": "Вид"}
         lines.append(f"*{labels[field]}:* {md_escape(value(current, field) or '—')} → {md_escape(value(proposed, field) or '—')}")
     lines.extend(["", "Выбери: применить новую разметку или оставить прежнюю. Исходные данные сохранятся в журнале."])
     return "\n".join(lines)
@@ -1530,8 +1531,8 @@ async def begin_reanalysis(update: Update, context: ContextTypes.DEFAULT_TYPE, d
         await progress.edit_text(f"Не удалось переанализировать фото: {error}")
         return
     await progress.delete()
-    proposed = {key: analyzed[key] for key in ("title", "description", "shape", "length", "colors", "style", "decor", "technique", "design_types")}
-    current = {**card, **{key: json.loads(card[key]) for key in ("colors", "decor", "technique", "design_types")}}
+    proposed = {key: analyzed[key] for key in ("title", "description", "shape", "length", "colors", "style", "decor", "materials", "technique", "design_types")}
+    current = {**card, **{key: json.loads(card[key]) for key in ("colors", "decor", "materials", "technique", "design_types")}}
     context.user_data["reanalyze_pending"] = {"design_id": design_id, "page": page, "changes": _analysis_changes(analyzed, card["ai_image_hash"]), "catalog_kind": card.get("catalog_kind", "общий")}
     await _replace_with_text(update.callback_query, _format_reanalysis_preview(current, proposed), reanalyze_review_keyboard(design_id, page))
 

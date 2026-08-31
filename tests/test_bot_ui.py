@@ -1,6 +1,13 @@
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
-from app.bot import AI_PROGRESS_MESSAGES, _format_reanalysis_preview, card_management_keyboard, catalog_keyboard, command_menu, editor_keyboard, filters_keyboard, format_design, generation_keyboard, menu_keyboard, menu_text, news_keyboard, news_text, options_keyboard, parse_editor_value, reanalyze_review_keyboard, welcome_text
+from app.bot import (AI_PROGRESS_MESSAGES, EDITOR_FIELDS, _format_reanalysis_preview, card_management_keyboard,
+                     catalog_keyboard, command_menu, editor_keyboard, editor_value, filters_keyboard, format_design,
+                     generation_keyboard, menu_keyboard, menu_text, news_keyboard, news_text, options_keyboard,
+                     parse_editor_value, reanalyze_review_keyboard, welcome_text)
+from app.catalog import Catalog
 
 
 class CatalogKeyboardTests(unittest.TestCase):
@@ -79,7 +86,7 @@ class CatalogKeyboardTests(unittest.TestCase):
         callbacks = [button.callback_data for row in keyboard.inline_keyboard for button in row]
         self.assertIn("reanalyze:apply:17:2", callbacks)
         self.assertIn("reanalyze:discard:17:2", callbacks)
-        card = {"title": "Было", "shape": "квадрат", "length": "средние", "colors": ["чёрный"], "style": "минимализм", "decor": [], "technique": ["френч"], "design_types": ["френч"]}
+        card = {"title": "Было", "shape": "квадрат", "length": "средние", "colors": ["чёрный"], "style": "минимализм", "decor": [], "materials": [], "technique": ["френч"], "design_types": ["френч"]}
         proposed = {**card, "title": "Стало", "shape": "овал"}
         preview = _format_reanalysis_preview(card, proposed)
         self.assertIn("Было", preview)
@@ -145,6 +152,64 @@ class CatalogKeyboardTests(unittest.TestCase):
         self.assertIn("Анна", text)
         self.assertIn("202", text)
         self.assertIn("2026-08-19 15:34:56", text)
+
+
+class CardEditorAgainstCatalogTests(unittest.TestCase):
+    """Шаг редактора обязан совпадать с колонкой каталога.
+
+    Расхождение имён даёт два молчаливых дефекта: чтение значения падает с KeyError,
+    а сохранение проходит впустую — бот отвечает «обновлено», база остаётся прежней.
+    """
+
+    SAMPLES = {
+        "title": "Новое название",
+        "description": "Новое описание",
+        "shape": "овал",
+        "length": "длинные",
+        "colors": ["чёрный"],
+        "style": "яркий",
+        "decor": ["банты"],
+        "materials": ["гель-лак"],
+        "technique": ["френч"],
+        "design_types": ["френч"],
+    }
+    LIST_FIELDS = {"colors", "decor", "materials", "technique", "design_types"}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.catalog = Catalog(Path(self.tmp.name) / "nails.db")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def create_design(self):
+        return self.catalog.create_design(
+            title="Дизайн", description="Описание", shape="миндаль", length="средние", colors=["розовый"],
+            style="минимализм", decor=[], technique=[], image_path="photos/design.jpg", design_types=[], materials=[],
+        )
+
+    def test_editor_steps_match_catalog_columns(self):
+        self.assertEqual({field for field, _, _ in EDITOR_FIELDS}, set(self.SAMPLES))
+
+    def test_every_editor_step_shows_and_saves_its_value(self):
+        design_id = self.create_design()
+        for step, (field, _label, _prompt) in enumerate(EDITOR_FIELDS):
+            with self.subTest(step=step, field=field):
+                card = self.catalog.get_design(design_id)
+                self.assertIn(field, card.keys())
+                self.assertIsInstance(editor_value(card, field), str)
+                value = parse_editor_value(field, ", ".join(self.SAMPLES[field]) if field in self.LIST_FIELDS else self.SAMPLES[field])
+                self.catalog.update_design(design_id, {field: value}, editor_id=1, reason="тест редактора")
+                stored = self.catalog.get_design(design_id)[field]
+                self.assertEqual(json.loads(stored) if field in self.LIST_FIELDS else stored, self.SAMPLES[field])
+
+    def test_reanalysis_preview_shows_only_changed_materials(self):
+        card = {"title": "Дизайн", "shape": "овал", "length": "средние", "colors": ["чёрный"], "style": "яркий",
+                "decor": [], "materials": ["гель-лак"], "technique": [], "design_types": []}
+        self.assertNotIn("Материал / основа", _format_reanalysis_preview(card, dict(card)))
+        changed = _format_reanalysis_preview(card, {**card, "materials": ["акрил"]})
+        self.assertIn("Материал / основа", changed)
+        self.assertIn("гель-лак → акрил", changed)
 
 
 if __name__ == "__main__":
