@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from app.catalog import Catalog, normalize_metadata_tags
+from app.catalog import Catalog, normalize_shape, normalize_metadata_tags
 
 
 class CatalogTests(unittest.TestCase):
@@ -157,6 +157,19 @@ class CatalogTests(unittest.TestCase):
         self.catalog.update_design(design_id, {"shape": "квадратная"})
         self.assertEqual(self.catalog.get_design(design_id)["shape"], "квадрат")
 
+    def test_new_shape_aliases_are_canonicalized(self):
+        cases = {
+            "гроб": "балерина",
+            "coffin": "балерина",
+            "sharp square": "острый квадрат",
+            "остроквадратная": "острый квадрат",
+            "squoval": "мягкий квадрат",
+            "soft square": "мягкий квадрат",
+            "мягкоквадратная": "мягкий квадрат",
+        }
+        for raw, expected in cases.items():
+            self.assertEqual(normalize_shape(raw), expected)
+
     def test_length_is_normalized_to_three_categories(self):
         design_id = self.create_design("Короткий", length="короткая")
         self.assertEqual(self.catalog.get_design(design_id)["length"], "короткие")
@@ -211,6 +224,13 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(total, repeated_total)
         self.assertEqual([item["id"] for item in first], [item["id"] for item in repeated])
         self.assertNotEqual([item["id"] for item in first], [item["id"] for item in other])
+
+    def test_materials_are_a_separate_filter_dimension(self):
+        self.create_design("Материал", technique=["френч"], materials=["гель-лак"])
+        self.create_design("Техника", technique=["омбре"], materials=["база"])
+        options = self.catalog.filter_options()
+        self.assertEqual(options["materials"], ["база", "гель-лак"])
+        self.assertEqual([item["title"] for item in self.catalog.list_designs(material="гель-лак")], ["Материал"])
 
     def test_filter_options_are_unique_and_independent(self):
         self.create_design("Первый", shape="миндаль", colors=["красный", "белый"], decor=["стразы"], technique=["френч"])

@@ -89,7 +89,7 @@ class PublicCatalogBuildTests(unittest.TestCase):
             self.assertEqual(search_result.returncode, 0, search_result.stderr)
             self.assertEqual(json.loads(search_result.stdout), {
                 "anime": [34],
-                "animals": [122, 119, 67, 65],
+                "animals": [140, 122, 119, 67, 65],
                 "cats": [65],
                 "newYear": [79],
             })
@@ -100,7 +100,11 @@ class PublicCatalogBuildTests(unittest.TestCase):
             self.assertNotIn('filterSearch").focus()', script)
             self.assertIn("state.filters = {};", script)
             self.assertIn("openDesign", script)
-            self.assertIn("function similarDesigns(design)", script)
+            self.assertIn("function openDesign(design)", script)
+            self.assertIn("const details = [[\"Цвета\", design.colors]", script)
+            self.assertIn("...(design.materials || [])", script)
+            self.assertIn("materials: Array.isArray(design.materials) ? design.materials : []", script)
+            self.assertIn("if (!dialog.open) dialog.showModal();", script)
             self.assertIn("#dialogSimilar", script)
             self.assertIn("Похожие дизайны", page)
             self.assertIn('id="dialogSimilar"', page)

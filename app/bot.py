@@ -69,8 +69,8 @@ WEB_CATALOG_URL = "https://nailmood.pages.dev/?v=20260817-web-generation2"
 ADMIN_WEBAPP_URL = "https://nailmood-admin.vinogradrossii.workers.dev/?v=20260823-owner-access"
 WORKER_API_URL = "https://nailmood-api.vinogradrossii.workers.dev"
 
-FILTERS = [("shape", "Форма"), ("length", "Длина"), ("color", "Цвет"), ("style", "Стиль"), ("decor", "Декор"), ("technique", "Техника"), ("design_type", "Вид дизайна")]
-OPTION_KEYS = {"color": "colors", "design_type": "design_types"}
+FILTERS = [("shape", "Форма"), ("length", "Длина"), ("color", "Цвет"), ("style", "Стиль"), ("decor", "Декор"), ("material", "Материал / основа"), ("technique", "Техника"), ("design_type", "Вид дизайна")]
+OPTION_KEYS = {"color": "colors", "material": "materials", "design_type": "design_types"}
 
 
 @lru_cache(maxsize=1)

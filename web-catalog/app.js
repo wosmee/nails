@@ -8,8 +8,12 @@ const state = {
 const groups = [
   ['shape', 'Форма', design => design.shape ? [design.shape] : []], ['length', 'Длина', design => design.length ? [design.length] : []],
   ['colors', 'Цвет', design => design.colors], ['style', 'Стиль', design => design.style ? [design.style] : []],
-  ['decor', 'Декор', design => design.decor], ['technique', 'Техника', design => design.technique], ['designTypes', 'Дизайн', design => design.designTypes],
+  ['decor', 'Декор', design => design.decor], ['materials', 'Материал / основа', design => design.materials], ['technique', 'Техника', design => design.technique], ['designTypes', 'Дизайн', design => design.designTypes],
 ];
+function asList(value) { return Array.isArray(value) ? value : value ? [value] : []; }
+function normalizeDesign(design) {
+  return { ...design, colors: asList(design.colors), decor: asList(design.decor), materials: Array.isArray(design.materials) ? design.materials : [], technique: asList(design.technique), designTypes: asList(design.designTypes) };
+}
 function api(path, options = {}) {
   if (!state.authenticated) return Promise.reject(new Error("Открой каталог через Telegram"));
   return fetch(API + path, { ...options, headers: { "content-type": "application/json", "X-Telegram-Init-Data": telegram.initData, ...(options.headers || {}) } })
@@ -94,7 +98,7 @@ function semanticSearchText(searchable) {
 function matchesCatalogSearch(design, query) {
   const terms = normalizedSearchTerms(query);
   if (!terms.length) return true;
-  const searchable = [design.title, design.description, design.shape, design.length, ...(design.colors || []), design.style, ...(design.decor || []), ...(design.technique || []), ...(design.designTypes || [])].filter(Boolean).join(" ").toLocaleLowerCase("ru").replace(/ё/g, "е");
+  const searchable = [design.title, design.description, design.shape, design.length, ...(design.colors || []), design.style, ...(design.decor || []), ...(design.materials || []), ...(design.technique || []), ...(design.designTypes || [])].filter(Boolean).join(" ").toLocaleLowerCase("ru").replace(/ё/g, "е");
   const semanticSearchable = `${searchable} ${semanticSearchText(searchable)}`;
   return terms.every(term => searchTermsMatch(semanticSearchable, term));
 }
@@ -108,6 +112,7 @@ function similarDesigns(design) {
     candidate.style === design.style,
     (candidate.colors || []).some(value => (design.colors || []).includes(value)),
     (candidate.decor || []).some(value => (design.decor || []).includes(value)),
+    (candidate.materials || []).some(value => (design.materials || []).includes(value)),
     (candidate.technique || []).some(value => (design.technique || []).includes(value)),
     (candidate.designTypes || []).some(value => (design.designTypes || []).includes(value)),
   ].filter(Boolean).length;
@@ -120,7 +125,7 @@ function renderSimilarDesigns(design) {
 function openDesign(design) {
   state.openDesign = design; const dialog = document.querySelector("#designDialog"); const image = document.querySelector("#dialogImage"); image.src = design.image || ""; image.alt = design.title; image.hidden = !design.image;
   document.querySelector("#dialogMeta").textContent = [`Карточка №${design.id}`, design.shape, design.length, design.sourceType].filter(Boolean).join(" · "); document.querySelector("#dialogTitle").textContent = design.title; document.querySelector("#dialogDescription").textContent = design.description;
-  const details = [["Цвета", design.colors], ["Стиль", design.style ? [design.style] : []], ["Декор", design.decor], ["Техника", design.technique], ["Вид дизайна", design.designTypes]]; const root = document.querySelector("#dialogDetails"); root.replaceChildren(); details.filter(([, values]) => values.length).forEach(([label, values]) => { const term = document.createElement("dt"); term.textContent = label; const definition = document.createElement("dd"); definition.textContent = values.join(" · "); root.append(term, definition); });
+  const details = [["Цвета", design.colors], ["Стиль", design.style ? [design.style] : []], ["Декор", design.decor], ["Материал / основа", design.materials], ["Техника", design.technique], ["Вид дизайна", design.designTypes]]; const root = document.querySelector("#dialogDetails"); root.replaceChildren(); details.filter(([, values]) => values.length).forEach(([label, values]) => { const term = document.createElement("dt"); term.textContent = label; const definition = document.createElement("dd"); definition.textContent = values.join(" · "); root.append(term, definition); });
   const favBtn = document.querySelector("#dialogFavorite");
   favBtn.classList.toggle("fav-big-on", state.favorites.has(design.id));
   favBtn.setAttribute("aria-label", state.favorites.has(design.id) ? "Убрать из избранного" : "Добавить в избранное"); favBtn.setAttribute("aria-pressed", String(state.favorites.has(design.id)));
@@ -235,7 +240,7 @@ async function loadCatalogs() {
     return response.json();
   };
   const [ideas, masters] = await Promise.all([load("ideas"), load("masters")]);
-  const withSiteImages = design => ({ ...design, image: design.image ? new URL(design.image, location.href).href : "", thumbnail: design.thumbnail ? new URL(design.thumbnail, location.href).href : "", thumbnailSrcset: design.thumbnailSrcset ? design.thumbnailSrcset.split(", ").map(item => { const [path, size] = item.split(" "); return `${new URL(path, location.href).href} ${size}`; }).join(", ") : "" });
+  const withSiteImages = design => { const normalized = normalizeDesign(design); return { ...normalized, image: normalized.image ? new URL(normalized.image, location.href).href : "", thumbnail: normalized.thumbnail ? new URL(normalized.thumbnail, location.href).href : "", thumbnailSrcset: normalized.thumbnailSrcset ? normalized.thumbnailSrcset.split(", ").map(item => { const [path, size] = item.split(" "); return `${new URL(path, location.href).href} ${size}`; }).join(", ") : "" }; };
   state.catalogs.ideas = shuffleDesigns(ideas.designs.map(withSiteImages)); state.catalogs.masters = shuffleDesigns(masters.designs.map(withSiteImages)); state.designs = state.catalogs.ideas; render(); await loadAccount(); track("site_opened"); track("catalog_viewed");
 }
 loadCatalogs().catch(() => { document.querySelector("#resultCount").textContent = "Не удалось загрузить каталог."; });

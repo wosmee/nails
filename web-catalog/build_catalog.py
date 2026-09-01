@@ -9,11 +9,13 @@ import sqlite3
 import sys
 from pathlib import Path
 
-from PIL import Image, ImageOps
-
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUT = Path(__file__).resolve().parent / "dist"
 DB = ROOT / "data" / "nails.db"
+
+sys.path.insert(0, str(ROOT))
+from app.catalog import Catalog
+from PIL import Image, ImageOps
 
 
 def as_list(value: str) -> list[str]:
@@ -38,10 +40,11 @@ def main() -> None:
     for name in ("index.html", "styles.css", "app.js", "_headers", "offer.html", "terms.html", "privacy.html"):
         shutil.copy2(Path(__file__).with_name(name), out / name)
 
+    Catalog(DB)
     conn = sqlite3.connect(DB)
     conn.row_factory = sqlite3.Row
     rows = conn.execute(
-        """SELECT id, title, description, shape, length, colors, style, decor,
+        """SELECT id, title, description, shape, length, colors, style, decor, materials,
                   technique, design_types, image_path, source_type, created_at, catalog_kind
            FROM designs
            WHERE status = 'опубликован' AND catalog_kind IN ('общий', 'мастера')
@@ -76,7 +79,7 @@ def main() -> None:
         catalogs[row["catalog_kind"]].append({
             "id": row["id"], "title": row["title"], "description": row["description"],
             "shape": row["shape"], "length": row["length"], "colors": as_list(row["colors"]),
-            "style": row["style"], "decor": as_list(row["decor"]),
+            "style": row["style"], "decor": as_list(row["decor"]), "materials": as_list(row["materials"]),
             "technique": as_list(row["technique"]), "designTypes": as_list(row["design_types"]),
             "image": image_url, "thumbnail": thumbnail_url, "thumbnailSrcset": thumbnail_srcset,
             "sourceType": row["source_type"], "createdAt": row["created_at"],

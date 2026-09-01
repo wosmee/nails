@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from app.catalog import Catalog
-from app.importer import AIQuotaError, _analysis_changes, _merge_verification, _validate_analysis, import_photos
+from app.importer import AIQuotaError, IrrelevantImageError, SHAPE_GUIDANCE, _analysis_changes, _merge_verification, _validate_analysis, import_photos
 
 
 class FakeAnalyzer:
@@ -118,6 +118,15 @@ class PhotoImportTests(unittest.TestCase):
 
     def test_quota_error_is_a_distinct_provider_error(self):
         self.assertTrue(issubclass(AIQuotaError, RuntimeError))
+
+    def test_shape_guidance_contains_visual_contrasts_for_five_reference_shapes(self):
+        for shape in ("балерина", "острый квадрат", "мягкий квадрат", "круг", "овал"):
+            self.assertIn(shape, SHAPE_GUIDANCE)
+        self.assertIn("сужение", SHAPE_GUIDANCE["балерина"])
+        self.assertIn("90", SHAPE_GUIDANCE["острый квадрат"])
+        self.assertIn("скруг", SHAPE_GUIDANCE["мягкий квадрат"])
+        self.assertIn("полукруг", SHAPE_GUIDANCE["круг"])
+        self.assertIn("эллипс", SHAPE_GUIDANCE["овал"])
 
     def test_analysis_normalizes_common_aliases_and_deduplicates_tags(self):
         result = _validate_analysis({
