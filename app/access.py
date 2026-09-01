@@ -1,8 +1,8 @@
 """Roles and permissions for the Nails Telegram bot."""
 
-import sqlite3
-from contextlib import contextmanager
 from pathlib import Path
+
+from app.db import sqlite_connection
 
 ROLE_OWNER = "владелец"
 ROLE_ADMIN = "администратор"
@@ -30,14 +30,8 @@ class AccessControl:
         if owner_id:
             self.bootstrap_owner(owner_id)
 
-    @contextmanager
     def _connection(self):
-        connection = sqlite3.connect(self.database_path)
-        connection.row_factory = sqlite3.Row
-        try:
-            yield connection
-        finally:
-            connection.close()
+        return sqlite_connection(self.database_path)
 
     def _initialize(self):
         with self._connection() as connection:

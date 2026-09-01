@@ -13,7 +13,7 @@ from telegram.error import BadRequest
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 from telegram.request import HTTPXRequest
 
-from app.access import AccessControl, ROLE_MASTER, ROLE_USER
+from app.access import AccessControl
 
 ROOT = Path(__file__).resolve().parents[1]
 load_dotenv(ROOT / ".env")

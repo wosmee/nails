@@ -37,3 +37,6 @@ class RemoteBilling:
 
     def complete(self, user_id: int, generation_id: str) -> None:
         self._request(user_id, f"/internal/me/generation-access/{generation_id}/complete", method="POST")
+
+    def grant_manual(self, owner_id: int, user_id: int, product_id: str) -> dict:
+        return self._request(owner_id, "/internal/generation-entitlement", method="POST", payload={"telegram_id": user_id, "product_id": product_id})

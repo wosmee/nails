@@ -18,6 +18,7 @@ from telegram.request import HTTPXRequest
 
 from app.access import (
     MASTER_GESTURES,
+    ROLE_ADMIN,
     ROLE_MASTER,
     ROLE_OWNER,
     ROLE_USER,
@@ -420,8 +421,9 @@ def menu_keyboard(role=ROLE_USER, is_admin=None):
         rows.append([InlineKeyboardButton("🔎 Поиск карточки", callback_data="card:search")])
     if role == ROLE_MASTER:
         rows.append([InlineKeyboardButton("🧑‍🎨 Добавить работу в каталог мастеров", callback_data="upload:start:мастера")])
-    if role == ROLE_OWNER:
+    if role in (ROLE_OWNER, ROLE_ADMIN):
         rows.append([InlineKeyboardButton("🛡 Управление", web_app=WebAppInfo(url=ADMIN_WEBAPP_URL))])
+    if role == ROLE_OWNER:
         rows.append([InlineKeyboardButton("👥 Управление ролями", callback_data="roles")])
     rows.extend([
         [InlineKeyboardButton("✨ Сгенерировать идеи", callback_data="generate:start")],
@@ -807,6 +809,12 @@ async def grant_subscription_command(update: Update, context: ContextTypes.DEFAU
         await update.message.reply_text("Формат: /grant_subscription ID_пользователя Start\nДоступно: " + ", ".join(SUBSCRIPTIONS))
         return
     plan = SUBSCRIPTIONS[name]
+    remote = remote_billing()
+    if remote:
+        try:
+            await asyncio.to_thread(remote.grant_manual, update.effective_user.id, target_id, f"subscription-{name.casefold()}")
+        except RuntimeError:
+            logging.exception("Не удалось синхронизировать ручную подписку %s с сайтом", target_id)
     await update.message.reply_text(f"✅ Пользователю {target_id} выдана подписка «{name}» на 30 дней.")
     try:
         await context.bot.send_message(target_id, f"🎁 Тебе вручную выдана подписка «{name}» на 30 дней — {plan['daily_generations']} генераций в день.")
