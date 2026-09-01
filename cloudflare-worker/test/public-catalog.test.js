@@ -27,6 +27,14 @@ function catalogDb() {
 }
 
 describe("public catalog API", () => {
+  it("allows the deployed admin WebApp origin for authenticated API calls", async () => {
+    const response = await worker.fetch(new Request("https://api.example/me/account", {
+      headers: { Origin: "https://nailmood-admin.vinogradrossii.workers.dev" },
+    }), { DB: catalogDb() });
+
+    expect(response.headers.get("access-control-allow-origin")).toBe("https://nailmood-admin.vinogradrossii.workers.dev");
+  });
+
   it("returns published catalog cards without Telegram authentication", async () => {
     const response = await worker.fetch(new Request("https://api.example/catalog?kind=ideas"), { DB: catalogDb() });
 

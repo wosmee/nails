@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto";
 const ALLOWED_ORIGINS = new Set([
   "https://nailmood.pages.dev",
   "https://nailmood-site.vinogradrossii.workers.dev",
+  "https://nailmood-admin.vinogradrossii.workers.dev",
 ]);
 
 function corsHeaders(request) {
@@ -13,7 +14,7 @@ function corsHeaders(request) {
     "access-control-allow-origin": ALLOWED_ORIGINS.has(origin) ? origin : "",
     "vary": "origin",
     "access-control-allow-headers": "authorization, content-type, x-telegram-init-data",
-    "access-control-allow-methods": "GET, POST, OPTIONS",
+    "access-control-allow-methods": "GET, POST, PATCH, OPTIONS",
   };
 }
 
@@ -87,7 +88,7 @@ export async function createYooKassaPayment(db, input, config) {
 }
 
 export async function handleYooKassaWebhook(db, request, config) {
-  if (!await enforceRateLimit(db, "webhook", clientIp(request), 30, 3600)) return json({ ok: true }, 200, request);
+  if (!await enforceRateLimit(db, "webhook", clientIp(request), 30, 3600)) return json({ error: "temporarily unavailable" }, 503, request);
   let notification;
   try { notification = await request.json(); } catch { return json({ error: "bad request" }, 400, request); }
   const paymentId = notification?.object?.id;
@@ -105,13 +106,17 @@ export async function handleYooKassaWebhook(db, request, config) {
   const paidMinor = Math.round(Number(payment.amount?.value) * 100);
   if (order.status !== "pending" || !Number.isSafeInteger(paidMinor) || paidMinor !== order.amount_minor || payment.amount?.currency !== order.currency) return json({ error: "amount mismatch" }, 409, request);
   const access = entitlementDetails(order, payment.metadata?.product_id);
-  await db.batch([
-    db.prepare("INSERT INTO webhook_events (id,provider,event_type,payload_json) VALUES (?,?,?,?)").bind(`yookassa:${paymentId}`, "yookassa", "payment.succeeded", JSON.stringify({ payment_id: paymentId })),
-    db.prepare("UPDATE orders SET status='paid',paid_at=datetime('now') WHERE id=? AND status='pending'").bind(order.id),
-    db.prepare(`INSERT INTO entitlements (id,user_id,order_id,product_type,product_name,generations_total,generations_remaining,expires_at,source) VALUES (?,?,?,?,?,?,?,${access.expires},?)`).bind(randomUUID(), order.user_id, order.id, order.product_type, order.product_name, access.generations, access.remaining, "yookassa"),
-    db.prepare("INSERT OR IGNORE INTO payment_receipts (order_id,user_id) VALUES (?,?)").bind(order.id, order.user_id),
-    db.prepare("INSERT INTO analytics_events (id,user_id,event_type) VALUES (?,?,?)").bind(randomUUID(), order.user_id, "payment_succeeded"),
+  // A duplicate event is ignored without aborting the batch. Every following
+  // statement is gated by changes() from its predecessor, so only the request
+  // that claimed the event can transition the order and grant access.
+  const batchResult = await db.batch([
+    db.prepare("INSERT OR IGNORE INTO webhook_events (id,provider,event_type,payload_json) VALUES (?,?,?,?)").bind(`yookassa:${paymentId}`, "yookassa", "payment.succeeded", JSON.stringify({ payment_id: paymentId })),
+    db.prepare("UPDATE orders SET status='paid',paid_at=datetime('now') WHERE id=? AND status='pending' AND changes()=1").bind(order.id),
+    db.prepare(`INSERT INTO entitlements (id,user_id,order_id,product_type,product_name,generations_total,generations_remaining,expires_at,daily_generations,allowance_date,source) SELECT ?,?,?,?,?,?,${access.expires},?,?,? WHERE changes()=1`).bind(randomUUID(), order.user_id, order.id, order.product_type, order.product_name, access.generations, access.remaining, access.dailyGenerations, access.allowanceDate, "yookassa"),
+    db.prepare("INSERT OR IGNORE INTO payment_receipts (order_id,user_id) SELECT ?,? WHERE changes()=1").bind(order.id, order.user_id),
+    db.prepare("INSERT INTO analytics_events (id,user_id,event_type) SELECT ?,? WHERE changes()=1").bind(randomUUID(), order.user_id, "payment_succeeded"),
   ]);
+  if (!batchResult?.[0]?.meta?.changes) return json({ ok: true }, 200, request);
   if (config.receiptBotToken && config.receiptOwnerTelegramId) {
     try {
       await sendReceiptNotification(config, order);
@@ -146,9 +151,15 @@ function entitlementDetails(order, productId) {
     ? product.generations
     : order.product_type === "package" ? (order.product_name === "Любитель" ? 10 : 5) : (order.product_name === "Premium" ? 11 : order.product_name === "Pro" ? 8 : 5);
   const durationDays = product?.durationDays || (order.product_type === "package" ? 3 : 30);
+  // Subscriptions are sold as "N generations per day" (web-catalog/offer.html
+  // section 3). Packages and trial are one-time, so they keep a NULL daily
+  // portion and their existing lump-sum behaviour.
+  const isSubscription = product ? product.type === "subscription" : order.product_type === "subscription";
   return {
     generations,
-    remaining: order.product_type === "package" ? generations : 0,
+    remaining: generations,
+    dailyGenerations: isSubscription ? generations : null,
+    allowanceDate: isSubscription ? todayUTC() : null,
     expires: `datetime('now','+${durationDays} days')`,
   };
 }
@@ -168,13 +179,6 @@ export async function toggleFavorite(db, userId, designId) {
   }
   await db.prepare("INSERT INTO favorites (user_id,design_id) VALUES (?,?)").bind(userId, designId).run();
   return { designId, favorite: true };
-}
-
-export async function collectionRows(db, userId) {
-  const result = await db.prepare(
-    "SELECT c.id,c.name,c.created_at,COALESCE(json_group_array(cd.design_id), '[]') AS design_ids FROM collections c LEFT JOIN collection_designs cd ON cd.collection_id=c.id WHERE c.user_id=? GROUP BY c.id ORDER BY c.created_at DESC"
-  ).bind(userId).all();
-  return result.results;
 }
 
 export async function claimTrial(db, userId) {
@@ -205,7 +209,18 @@ const rateLimitSubjects = (request, user) => [`user:${user.telegram_id}`, `ip:${
 const CRITICAL_ALERTS = Object.freeze({
   generation_failure: { threshold: 3, windowSeconds: 5 * 60, cooldownSeconds: 15 * 60, label: "сбоя генерации" },
   webhook_failure: { threshold: 5, windowSeconds: 30 * 60, cooldownSeconds: 120 * 60, label: "сбое webhook" },
+  generation_abuse: { threshold: 3, windowSeconds: 5 * 60, cooldownSeconds: 60 * 60, label: "блокировок генераций по лимиту" },
 });
+
+const INTERNAL_GENERATION_LIMITS = Object.freeze({
+  perUser: { limit: 1, windowSeconds: 60 },
+  global: { limit: 60, windowSeconds: 3600 },
+});
+
+function internalGenerationGlobalLimit(env) {
+  const configured = Number(env.INTERNAL_GENERATION_GLOBAL_LIMIT);
+  return Number.isSafeInteger(configured) && configured > 0 ? configured : INTERNAL_GENERATION_LIMITS.global.limit;
+}
 
 export async function reportCriticalEvent(db, env, kind, details = {}) {
   const policy = CRITICAL_ALERTS[kind];
@@ -305,8 +320,36 @@ export function validateReferenceImages(references) {
   });
 }
 
+function todayUTC() {
+  // YYYY-MM-DD in UTC, matching SQLite date('now'). Used for the daily
+  // subscription allowance so resets land on the same calendar day everywhere.
+  return new Date().toISOString().slice(0, 10);
+}
+
+// Top a user's active subscriptions up to their per-day generation allowance.
+// Subscriptions grant `daily_generations` each UTC day; any balance left unused
+// at the next refill is forfeited (the offer states the daily portion does not
+// roll over). Packages, trial and manual one-shot grants have a NULL
+// daily_generations and are left untouched.
+async function refillDailyAllowances(db, userId) {
+  await db.prepare(`
+    UPDATE entitlements
+    SET generations_remaining = daily_generations,
+        allowance_date = date('now')
+    WHERE user_id = ?
+      AND product_type = 'subscription'
+      AND daily_generations IS NOT NULL
+      AND (allowance_date IS NULL OR allowance_date < date('now'))
+      AND (expires_at IS NULL OR expires_at > datetime('now'))
+  `).bind(userId).run();
+}
+
 export async function generationRequest(db, user, references) {
   validateReferenceImages(references);
+  // Top up any subscription that has a fresh daily allowance before reserving a
+  // generation, so "N per day" is enforced at request time and does not depend
+  // on the nightly cron having already run.
+  await refillDailyAllowances(db, user.id);
 
   const entitlement = await db.prepare("SELECT id,product_type FROM entitlements WHERE user_id=? AND generations_remaining>0 AND (expires_at IS NULL OR expires_at>datetime('now')) ORDER BY CASE product_type WHEN 'package' THEN 0 WHEN 'trial' THEN 0 ELSE 1 END, created_at LIMIT 1").bind(user.id).first();
   if (!entitlement) throw new Error("No active generation access");
@@ -452,7 +495,8 @@ export default {
     const ownerTelegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
     const configuredOwnerId = String(env.ADMIN_TELEGRAM_USER_ID || "");
     const isOwner = (user && user.telegram_id === configuredOwnerId) || ownerTelegramId === configuredOwnerId;
-    if (url.pathname.startsWith("/admin/") && !isOwner) return json({ error: "unauthorized" }, 401, request);
+    const isAdmin = user?.role === "администратор";
+    if (url.pathname.startsWith("/admin/") && !isOwner && !isAdmin) return json({ error: "unauthorized" }, 401, request);
     if (url.pathname.startsWith("/me/") && !user) return json({ error: "unauthorized" }, 401, request);
     if (url.pathname.startsWith("/internal/me/") && !user && !url.pathname.endsWith("/refund")) return json({ error: "unauthorized" }, 401, request);
     if (request.method === "POST" && url.pathname === "/internal/public-catalog/sync") {
@@ -600,6 +644,20 @@ export default {
         return json({ available: Boolean(entitlement) }, 200, request);
       }
       if (request.method === "POST") {
+        // The bot path spends exactly the same credit as /me/generations, so it
+        // inherits the site's per-user throttle and its single-flight rule.
+        // The site's per-IP cap is deliberately NOT inherited: every bot request
+        // arrives from one host, so an IP cap would throttle all users at once.
+        // A global hourly cap bounds the damage instead — it is the only guard
+        // that holds when a leaked bot token is spread across many identities.
+        if (!await enforceRateLimit(env.DB, "generation", `user:${user.telegram_id}`, INTERNAL_GENERATION_LIMITS.perUser.limit, INTERNAL_GENERATION_LIMITS.perUser.windowSeconds)) return json({ error: "Слишком много попыток. Попробуйте позже." }, 429, request);
+        if (!await enforceRateLimit(env.DB, "generation-global", "global", internalGenerationGlobalLimit(env), INTERNAL_GENERATION_LIMITS.global.windowSeconds)) {
+          try { await reportCriticalEvent(env.DB, env, "generation_abuse", { telegramId: String(user.telegram_id) }); } catch (alertError) { console.error("critical alert failed", alertError?.message || alertError); }
+          return json({ error: "Слишком много попыток. Попробуйте позже." }, 429, request);
+        }
+        const running = await env.DB.prepare("SELECT COUNT(*) AS count FROM generations WHERE user_id=? AND status='running'").bind(user.id).first();
+        if ((running?.count || 0) >= 1) return json({ error: "Предыдущая генерация ещё выполняется." }, 429, request);
+        await refillDailyAllowances(env.DB, user.id);
         const entitlement = await env.DB.prepare("SELECT id FROM entitlements WHERE user_id=? AND generations_remaining>0 AND (expires_at IS NULL OR expires_at>datetime('now')) ORDER BY CASE product_type WHEN 'package' THEN 0 WHEN 'trial' THEN 0 ELSE 1 END, created_at LIMIT 1").bind(user.id).first();
         if (!entitlement) return json({ error: "no active generation access" }, 409, request);
         const reserved = await env.DB.prepare("UPDATE entitlements SET generations_remaining=generations_remaining-1 WHERE id=? AND generations_remaining>0").bind(entitlement.id).run();
@@ -654,27 +712,6 @@ export default {
       const result = await toggleFavorite(env.DB, user.id, designId);
       if (result.favorite) await trackAnalyticsEvent(env.DB, user.id, "favorite_added");
       return json(result, 200, request);
-    }
-    if (request.method === "GET" && url.pathname === "/me/collections") return json({ collections: await collectionRows(env.DB, user.id) }, 200, request);
-    if (request.method === "POST" && url.pathname === "/me/collections") {
-      const collectionSubjects = rateLimitSubjects(request, user);
-      const collectionsAllowed = await Promise.all(collectionSubjects.map(subject => enforceRateLimit(env.DB, "collections", subject, 20, 3600)));
-      if (collectionsAllowed.includes(false)) return json({ error: "Слишком много попыток. Попробуйте позже." }, 429, request);
-      const { name } = await request.json();
-      const cleanName = typeof name === "string" ? name.trim() : "";
-      if (!cleanName || cleanName.length > 80) return json({ error: "invalid collection name" }, 400, request);
-      const existingCollections = await env.DB.prepare("SELECT COUNT(*) AS count FROM collections WHERE user_id=?").bind(user.id).first();
-      if ((existingCollections?.count || 0) >= 50) return json({ error: "Слишком много коллекций" }, 400, request);
-      const id = randomUUID();
-      await env.DB.prepare("INSERT INTO collections (id,user_id,name) VALUES (?,?,?)").bind(id, user.id, cleanName).run();
-      return json({ id, name: cleanName }, 201, request);
-    }
-    if (request.method === "POST" && /^\/me\/collections\/[^/]+\/designs\/\d+$/.test(url.pathname)) {
-      const [, , , collectionId, , designId] = url.pathname.split("/");
-      const collection = await env.DB.prepare("SELECT id FROM collections WHERE id=? AND user_id=?").bind(collectionId, user.id).first();
-      if (!collection) return json({ error: "collection not found" }, 404, request);
-      await env.DB.prepare("INSERT OR IGNORE INTO collection_designs (collection_id,design_id) VALUES (?,?)").bind(collectionId, Number(designId)).run();
-      return json({ ok: true }, 200, request);
     }
     if (request.method === "POST" && url.pathname === "/me/support") {
       // Mini App browsers authenticate with Telegram initData (same as every
@@ -757,6 +794,21 @@ export default {
       ).bind(randomUUID(), String(targetTelegramId), role).run();
       return json({ telegramId: String(targetTelegramId), role }, 200, request);
     }
+    if (request.method === "POST" && url.pathname === "/internal/generation-entitlement") {
+      const actorTelegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
+      if (!actorTelegramId || actorTelegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
+      const { telegram_id: targetTelegramId, product_id: productId } = await request.json();
+      const product = PRODUCTS[productId];
+      if (!/^\d+$/.test(String(targetTelegramId || "")) || !product) return json({ error: "invalid product" }, 400, request);
+      const target = await env.DB.prepare("SELECT id FROM users WHERE telegram_id=?").bind(String(targetTelegramId)).first();
+      if (!target) return json({ error: "unknown user" }, 404, request);
+      const entitlementId = randomUUID();
+      const expires = product.durationDays === 3 ? "datetime('now','+3 days')" : "datetime('now','+30 days')";
+      const isSubscription = product.type === "subscription";
+      await env.DB.prepare(`INSERT INTO entitlements (id,user_id,product_type,product_name,generations_total,generations_remaining,expires_at,daily_generations,allowance_date,source) VALUES (?,?,?,?,?,?,${expires},?,?,?)`)
+        .bind(entitlementId, target.id, product.type, product.name, product.generations, product.generations, isSubscription ? product.generations : null, isSubscription ? todayUTC() : null, "manual").run();
+      return json({ entitlementId, telegramId: String(targetTelegramId), productId }, 200, request);
+    }
     if (/^\/internal\/receipts\/[^/]+$/.test(url.pathname)) {
       const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
       if (!telegramId || telegramId !== String(env.ADMIN_TELEGRAM_USER_ID || "")) return json({ error: "unauthorized" }, 401, request);
@@ -787,6 +839,17 @@ export default {
   },
   async scheduled(event, env, ctx) {
     await env.DB.batch([
+      // Reset every active subscription to its per-day allowance. Runs nightly so
+      // balances recover at midnight even without any generation activity.
+      env.DB.prepare(`
+        UPDATE entitlements
+        SET generations_remaining = daily_generations,
+            allowance_date = date('now')
+        WHERE product_type = 'subscription'
+          AND daily_generations IS NOT NULL
+          AND (allowance_date IS NULL OR allowance_date < date('now'))
+          AND (expires_at IS NULL OR expires_at > datetime('now'))
+      `),
       env.DB.prepare("DELETE FROM request_rate_limits WHERE created_at < datetime('now','-25 hours')"),
       env.DB.prepare("UPDATE generations SET status='expired',completed_at=datetime('now') WHERE status IN ('running','queued') AND created_at < datetime('now','-30 minutes') AND refunded=0"),
       env.DB.prepare("UPDATE entitlements SET generations_remaining=generations_remaining+1 WHERE id IN (SELECT entitlement_id FROM generations WHERE status='expired' AND refunded=0 AND entitlement_id IS NOT NULL)"),

@@ -220,4 +220,25 @@ describe("website generations", () => {
     await expect(response.json()).resolves.toMatchObject({ images: ["data:image/png;base64,cG5n", "data:image/png;base64,cG5n", "data:image/png;base64,cG5n"] });
     expect(db.calls.some(call => String(call.sql).includes("status='succeeded'"))).toBe(true);
   });
+
+  it("refills a subscription's daily allowance before reserving a generation", async () => {
+    const db = dbMock();
+    db.prepare = (sql) => ({
+      bind(...args) { db.calls.push({ sql, args }); return this; },
+      async first() { return String(sql).includes("FROM entitlements") ? { id: "credit_1", product_type: "subscription" } : null; },
+      async run() { return { success: true, meta: { changes: 1 } }; },
+    });
+    await generationRequest(db, { id: "user_1" }, [{ ...validReference() }]);
+    expect(db.calls.some(call => String(call.sql).includes("daily_generations") && String(call.sql).includes("allowance_date") && String(call.sql).includes("generations_remaining = daily_generations"))).toBe(true);
+    expect(db.calls.some(call => String(call.sql).includes("UPDATE entitlements SET generations_remaining=generations_remaining-1"))).toBe(true);
+  });
+
+  it("refills all active subscriptions on the nightly cron", async () => {
+    const db = dbMock();
+    const prepared = [];
+    db.prepare = (sql) => { prepared.push(sql); return { bind(..._a) { return this; }, async run() { return { success: true, meta: { changes: 1 } }; } }; };
+    db.batch = async (statements) => statements.map(() => ({ success: true, meta: { changes: 1 } }));
+    await worker.scheduled({}, { DB: db }, { waitUntil() {} });
+    expect(prepared.some(sql => String(sql).includes("daily_generations") && String(sql).includes("allowance_date") && String(sql).includes("generations_remaining = daily_generations"))).toBe(true);
+  });
 });

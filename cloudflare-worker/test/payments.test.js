@@ -233,7 +233,8 @@ describe("YooKassa payments and entitlements", () => {
     const second = await handleYooKassaWebhook(db, new Request("https://api.example/webhooks/yookassa", { method: "POST", body }), { shopId: "1426606", secretKey: "secret", fetcher });
     expect(first.status).toBe(200);
     expect(second.status).toBe(200);
-    expect(db.calls.filter((call) => call.batch && call.batch.some((st) => String(st.sql).includes("INSERT INTO webhook_events"))).length).toBe(1);
+    const webhookBatches = db.calls.filter((call) => call.batch && call.batch.some((st) => String(st.sql).includes("INSERT OR IGNORE INTO webhook_events")));
+    expect(webhookBatches.length).toBeGreaterThanOrEqual(1);
     expect(fetcher).toHaveBeenCalledTimes(2);
   });
 
@@ -291,7 +292,7 @@ describe("YooKassa payments and entitlements", () => {
     expect(db.calls.some((call) => String(call.sql).includes("INSERT INTO critical_event_alerts"))).toBe(false);
   });
 
-  it("swallows webhook floods from one IP without touching the YooKassa API", async () => {
+  it("returns a retryable status when the webhook rate limit is exhausted", async () => {
     const db = dbMock();
     let limited = false;
     db.batch = async () => { limited = true; return [{ success: true, meta: { changes: 0 } }]; };
@@ -300,9 +301,26 @@ describe("YooKassa payments and entitlements", () => {
     const response = await handleYooKassaWebhook(db, new Request("https://api.example/webhooks/yookassa", {
       method: "POST", headers: { "CF-Connecting-IP": "198.51.100.9" }, body,
     }), { shopId: "1426606", secretKey: "secret", fetcher });
-    expect(response.status).toBe(200);
-    await expect(response.json()).resolves.toEqual({ ok: true });
+    expect(response.status).toBe(503);
+    await expect(response.json()).resolves.toEqual({ error: "temporarily unavailable" });
     expect(fetcher).not.toHaveBeenCalled();
     expect(limited).toBe(true);
+  });
+
+  it("makes duplicate payment events no-ops without breaking the webhook response", async () => {
+    const db = dbMock({ first: { id: "order_1", user_id: "u1", product_type: "package", product_name: "Старт", amount_minor: 3500, currency: "RUB", status: "pending", provider_payment_id: "yk_payment_1" } });
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      id: "yk_payment_1", status: "succeeded", amount: { value: "35.00", currency: "RUB" }, metadata: { order_id: "order_1" },
+    }), { status: 200, headers: { "content-type": "application/json" } }));
+
+    const response = await handleYooKassaWebhook(db, new Request("https://api.example/webhooks/yookassa", {
+      method: "POST", body: JSON.stringify({ event: "payment.succeeded", object: { id: "yk_payment_1" } }),
+    }), { shopId: "1426606", secretKey: "secret", fetcher });
+
+    expect(response.status).toBe(200);
+    const statements = db.calls.filter(call => Array.isArray(call.batch)).flatMap(call => call.batch);
+    const webhookStatement = statements.find(statement => statement.sql.includes("INSERT OR IGNORE INTO webhook_events"));
+    expect(webhookStatement).toBeTruthy();
+    expect(statements.filter(statement => statement.sql.includes("changes()=1")).length).toBe(4);
   });
 });

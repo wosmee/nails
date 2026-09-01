@@ -37,7 +37,7 @@ function dbMock({ firstBySql, batchChanges = 1 } = {}) {
     },
     async batch(statements) {
       statements.forEach(statement => calls.push({ batch: [statement] }));
-      return statements.map(() => ({ success: true, meta: { changes: batchChanges } }));
+      return statements.map(statement => ({ success: true, meta: { changes: typeof batchChanges === "function" ? Number(batchChanges(statement)) : batchChanges } }));
     },
   };
 }
@@ -105,19 +105,7 @@ describe("write endpoint rate limits and quotas", () => {
     expect(limits.every(call => call.batch[0].boundArgs.includes("-600 seconds"))).toBe(true);
   });
 
-  it("caps collections at fifty per user with a dedicated error", async () => {
-    const db = dbMock({ firstBySql: (sql) => String(sql).includes("COUNT(*) AS count FROM collections") ? { count: 50 } : undefined });
-    const response = await worker.fetch(post("/me/collections", { name: "Новая" }), env(db));
-    expect(response.status).toBe(400);
-    await expect(response.json()).resolves.toEqual({ error: "Слишком много коллекций" });
-    expect(db.calls.some(call => String(call.sql).includes("INSERT INTO collections"))).toBe(false);
-  });
 
-  it("creates a collection under the quota", async () => {
-    const db = dbMock();
-    const response = await worker.fetch(post("/me/collections", { name: "Новая" }), env(db));
-    expect(response.status).toBe(201);
-  });
 
   it("blocks a fourth pending support request within a day", async () => {
     const db = dbMock({ firstBySql: (sql) => String(sql).includes("FROM website_support_requests") && String(sql).includes("status='pending'") ? { count: 4 } : undefined });
@@ -154,6 +142,63 @@ describe("write endpoint rate limits and quotas", () => {
     const response = await worker.fetch(post("/me/generations", { references: [reference] }), env(db));
     expect(response.status).toBe(429);
     await expect(response.json()).resolves.toEqual({ error: "Предыдущая генерация ещё выполняется." });
+  });
+});
+
+describe("internal bot generation limits", () => {
+  const reserve = () => post("/internal/me/generation-access", {});
+  const limitBatches = (db) => db.calls.filter(call => Array.isArray(call.batch) && String(call.batch[0].sql).includes("INSERT INTO request_rate_limits"));
+
+  it("throttles the bot path with the same per-user limit as the site", async () => {
+    const db = dbMock();
+    const response = await worker.fetch(reserve(), env(db));
+    expect(response.status).toBe(409);
+    const perUser = limitBatches(db).find(call => call.batch[0].boundArgs.includes("generation"));
+    expect(perUser.batch[0].boundArgs).toContain("user:42");
+    expect(perUser.batch[0].boundArgs.at(-1)).toBe(1);
+    expect(perUser.batch[0].boundArgs.at(-2)).toBe("-60 seconds");
+  });
+
+  it("rejects the bot path once the per-user limit is spent", async () => {
+    const db = dbMock({ batchChanges: 0 });
+    const response = await worker.fetch(reserve(), env(db));
+    expect(response.status).toBe(429);
+    await expect(response.json()).resolves.toEqual({ error: "Слишком много попыток. Попробуйте позже." });
+    expect(db.calls.some(call => String(call.sql).includes("INSERT INTO generations (id,user_id,entitlement_id,status)"))).toBe(false);
+  });
+
+  it("caps the whole bot path at sixty generations an hour, configurable per environment", async () => {
+    const blocked = dbMock({ batchChanges: statement => (statement.boundArgs?.includes("generation-global") ? 0 : 1) });
+    const blockedResponse = await worker.fetch(reserve(), env(blocked));
+    expect(blockedResponse.status).toBe(429);
+    expect(blocked.calls.some(call => String(call.sql).includes("INSERT INTO critical_event_alerts"))).toBe(true);
+
+    const db = dbMock();
+    await worker.fetch(reserve(), env(db));
+    const globalLimit = limitBatches(db).find(call => call.batch[0].boundArgs.includes("generation-global"));
+    expect(globalLimit.batch[0].boundArgs.at(-1)).toBe(60);
+    expect(globalLimit.batch[0].boundArgs.at(-2)).toBe("-3600 seconds");
+
+    const tuned = dbMock();
+    await worker.fetch(reserve(), { ...env(tuned), INTERNAL_GENERATION_GLOBAL_LIMIT: "15" });
+    const tunedLimit = limitBatches(tuned).find(call => call.batch[0].boundArgs.includes("generation-global"));
+    expect(tunedLimit.batch[0].boundArgs.at(-1)).toBe(15);
+  });
+
+  it("rejects a second generation while the previous one is still running", async () => {
+    const db = dbMock({ firstBySql: sql => String(sql).includes("status='running'") ? { count: 1 } : undefined });
+    const response = await worker.fetch(reserve(), env(db));
+    expect(response.status).toBe(429);
+    await expect(response.json()).resolves.toEqual({ error: "Предыдущая генерация ещё выполняется." });
+  });
+
+  it("reserves a credit for an honest bot request", async () => {
+    const db = dbMock({ firstBySql: sql => String(sql).includes("FROM entitlements") && String(sql).includes("generations_remaining>0") ? { id: "credit_1" } : undefined });
+    const response = await worker.fetch(reserve(), env(db));
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(typeof body.generationId).toBe("string");
+    expect(db.calls.some(call => String(call.sql).includes("UPDATE entitlements SET generations_remaining=generations_remaining-1"))).toBe(true);
   });
 });
 
