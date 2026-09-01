@@ -65,7 +65,7 @@ def _end_operation(context: ContextTypes.DEFAULT_TYPE, key: str) -> None:
 
 
 BILLING_GUIDE_URL = "https://telegra.ph/NailMood-Purchase-Guide-08-16"
-WEB_CATALOG_URL = "https://nailmood.pages.dev/?v=20260817-web-generation2"
+WEB_CATALOG_URL = "https://nailmood.pages.dev/?v=20260831-filter-scroll-fix"
 ADMIN_WEBAPP_URL = "https://nailmood-admin.vinogradrossii.workers.dev/?v=20260823-owner-access"
 WORKER_API_URL = "https://nailmood-api.vinogradrossii.workers.dev"
 
