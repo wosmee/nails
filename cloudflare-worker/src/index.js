@@ -376,6 +376,20 @@ async function fetchWithTransientRetries(fetcher, url, options, attempts = 3) {
   return response;
 }
 
+async function imageToDataUrl(fetcher, item) {
+  const encoded = typeof item?.b64_json === "string" ? item.b64_json : "";
+  if (encoded && /^[A-Za-z0-9+/=]+$/.test(encoded)) return `data:image/png;base64,${encoded}`;
+  // Some gateways (ofox) ignore response_format and only return a temporary URL.
+  const url = typeof item?.url === "string" ? item.url.trim() : "";
+  if (!url) throw new Error("Image API returned no image");
+  const response = await fetchWithTransientRetries(fetcher, url, { headers: { "User-Agent": "nailmood-generator" } });
+  if (!response.ok) throw new Error(`Image download failed: ${response.status}`);
+  const bytes = new Uint8Array(await response.arrayBuffer());
+  let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) binary += String.fromCharCode.apply(null, bytes.subarray(offset, offset + 0x8000));
+  return `data:image/png;base64,${btoa(binary)}`;
+}
+
 async function generateImages(env, references, preferences) {
   const fetcher = env.FETCH || fetch;
   const secret = (value) => typeof value === "string" ? value.trim() : "";
@@ -386,6 +400,9 @@ async function generateImages(env, references, preferences) {
   const imageKey2 = secret(env.IMAGE_AI_API_KEY_2);
   const imageBaseUrl = secret(env.IMAGE_AI_BASE_URL);
   const imageModel = secret(env.IMAGE_AI_MODEL);
+  // The second key may live on another gateway: *_2 overrides keep it untouched.
+  const imageBaseUrl2 = secret(env.IMAGE_AI_BASE_URL_2) || imageBaseUrl;
+  const imageModel2 = secret(env.IMAGE_AI_MODEL_2) || imageModel;
   if (![visionKey, visionBaseUrl, visionModel, imageKey, imageBaseUrl, imageModel].every(Boolean)) throw new Error("AI generation is not configured");
   const vision = await fetchWithTransientRetries(fetcher, `${visionBaseUrl.replace(/\/$/, "")}/chat/completions`, {
     method: "POST",
@@ -401,16 +418,18 @@ async function generateImages(env, references, preferences) {
   if (!mood) throw new Error("Vision API returned no moodboard analysis");
   const prompt = `Create an original, realistic manicure concept image. Use this moodboard interpretation only as high-level inspiration: ${mood}. User preferences: ${typeof preferences === "string" && preferences.trim() ? preferences.trim() : "balanced original interpretation"}. Do not copy exact designs, logos, text, or identifiable artwork. Show a clean close-up of one hand with well-formed nails, natural anatomy and coherent lighting. No text, watermark, collage, or multiple hands.`;
   const requests = [1, 2, 3].map(async index => {
-    const apiKey = index % 2 === 0 && imageKey2 ? imageKey2 : imageKey;
-    const response = await fetchWithTransientRetries(fetcher, `${imageBaseUrl.replace(/\/$/, "")}/images/generations`, {
+    const second = index % 2 === 0 && imageKey2;
+    const apiKey = second ? imageKey2 : imageKey;
+    const baseUrl = second ? imageBaseUrl2 : imageBaseUrl;
+    const model = second ? imageModel2 : imageModel;
+    const response = await fetchWithTransientRetries(fetcher, `${baseUrl.replace(/\/$/, "")}/images/generations`, {
       method: "POST",
       headers: { Authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
-      body: JSON.stringify({ model: imageModel, prompt: `${prompt} Variation ${index}: make it clearly distinct from the other two.`, n: 1, size: "1024x1024" }),
+      body: JSON.stringify({ model, prompt: `${prompt} Variation ${index}: make it clearly distinct from the other two.`, n: 1, size: "1024x1024" }),
     });
     if (!response.ok) throw new Error(`Image API request failed: ${response.status} ${(await response.text()).slice(0, 500)}`);
-    const image = (await response.json()).data?.[0]?.b64_json;
-    if (!image || !/^[A-Za-z0-9+/=]+$/.test(image)) throw new Error("Image API returned no image");
-    return `data:image/png;base64,${image}`;
+    const payload = await response.json();
+    return imageToDataUrl(fetcher, payload?.data?.[0]);
   });
   return Promise.all(requests);
 }

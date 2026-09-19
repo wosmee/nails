@@ -111,6 +111,65 @@ describe("website generations", () => {
     expect(response.status).toBe(200);
   });
 
+  it("downloads the image when the provider answers with a URL instead of base64", async () => {
+    const db = dbMock();
+    db.prepare = (sql) => ({
+      bind(...args) { db.calls.push({ sql, args }); return this; },
+      async first() { return String(sql).includes("FROM entitlements") || String(sql).includes("SELECT id,telegram_id,role FROM users") ? { id: "user_1", telegram_id: "42", role: "user" } : null; },
+      async run() { return { success: true, meta: { changes: 1 } }; },
+    });
+    const pixels = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]);
+    const fetcher = async (url, options) => {
+      if (String(url).endsWith("/chat/completions")) return Response.json({ choices: [{ message: { content: "молочная палитра" } }] });
+      if (String(url).endsWith("/images/generations")) return Response.json({ data: [{ url: "https://cdn.example/generated.png" }] });
+      expect(String(url)).toBe("https://cdn.example/generated.png");
+      return new Response(pixels, { status: 200 });
+    };
+    const request = new Request("https://api.example/me/generations", {
+      method: "POST",
+      headers: { "content-type": "application/json", "X-Telegram-Init-Data": signedInitData(42, "telegram-token") },
+      body: JSON.stringify({ references: [{ ...validReference() }] }),
+    });
+
+    const response = await worker.fetch(request, { DB: db, TELEGRAM_BOT_TOKEN: "telegram-token", AI_API_KEY: "vision-key", AI_BASE_URL: "https://api.example/v1", AI_MODEL: "vision", IMAGE_AI_API_KEY: "image-key", IMAGE_AI_BASE_URL: "https://api.example/v1", IMAGE_AI_MODEL: "image", FETCH: fetcher });
+
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.images).toHaveLength(3);
+    expect(body.images[0]).toBe(`data:image/png;base64,${Buffer.from(pixels).toString("base64")}`);
+  });
+
+  it("sends the second image key to its own gateway and model", async () => {
+    const db = dbMock();
+    db.prepare = (sql) => ({
+      bind(...args) { db.calls.push({ sql, args }); return this; },
+      async first() { return String(sql).includes("FROM entitlements") || String(sql).includes("SELECT id,telegram_id,role FROM users") ? { id: "user_1", telegram_id: "42", role: "user" } : null; },
+      async run() { return { success: true, meta: { changes: 1 } }; },
+    });
+    const seen = [];
+    const fetcher = async (url, options) => {
+      if (String(url).endsWith("/chat/completions")) return Response.json({ choices: [{ message: { content: "молочная палитра" } }] });
+      seen.push({ url: String(url), key: options.headers.Authorization, model: JSON.parse(options.body).model });
+      return Response.json({ data: [{ b64_json: "cG5n" }] });
+    };
+    const request = new Request("https://api.example/me/generations", {
+      method: "POST",
+      headers: { "content-type": "application/json", "X-Telegram-Init-Data": signedInitData(42, "telegram-token") },
+      body: JSON.stringify({ references: [{ ...validReference() }] }),
+    });
+
+    const response = await worker.fetch(request, { DB: db, TELEGRAM_BOT_TOKEN: "telegram-token", AI_API_KEY: "vision-key", AI_BASE_URL: "https://api.example/v1", AI_MODEL: "vision", IMAGE_AI_API_KEY: "image-key", IMAGE_AI_BASE_URL: "https://api.example/v1", IMAGE_AI_MODEL: "image", IMAGE_AI_API_KEY_2: "second-key", IMAGE_AI_BASE_URL_2: "https://second.example/v1", IMAGE_AI_MODEL_2: "image-2", FETCH: fetcher });
+
+    expect(response.status).toBe(200);
+    expect(seen.map(entry => entry.url)).toEqual([
+      "https://api.example/v1/images/generations",
+      "https://second.example/v1/images/generations",
+      "https://api.example/v1/images/generations",
+    ]);
+    expect(seen.map(entry => entry.key)).toEqual(["Bearer image-key", "Bearer second-key", "Bearer image-key"]);
+    expect(seen.map(entry => entry.model)).toEqual(["image", "image-2", "image"]);
+  });
+
   it("retries a temporary vision gateway timeout before generating ideas", async () => {
     const db = dbMock();
     db.prepare = (sql) => ({
