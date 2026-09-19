@@ -48,11 +48,12 @@ class VisionAnalyzer:
 
     def __init__(self):
         load_dotenv(ROOT / ".env")
-        self.model = os.environ.get("AI_MODEL")
+        # The analyzer has its own model: the generator's moodboard step keeps AI_MODEL.
+        self.model = os.environ.get("AI_ANALYZER_MODEL") or os.environ.get("AI_MODEL")
         api_key = os.environ.get("AI_API_KEY")
         base_url = os.environ.get("AI_BASE_URL")
         if not all((self.model, api_key, base_url)):
-            raise RuntimeError("Для AI-разметки нужны AI_API_KEY, AI_BASE_URL и AI_MODEL в .env")
+            raise RuntimeError("Для AI-разметки нужны AI_API_KEY, AI_BASE_URL и AI_ANALYZER_MODEL (или AI_MODEL) в .env")
         self.client = OpenAI(api_key=api_key, base_url=base_url)
 
     def analyze(self, image_path: Path, shape_hint: str, length_hint: str) -> dict:

@@ -30,6 +30,8 @@ services:
         sync: false
       - key: AI_MODEL
         sync: false
+      - key: AI_ANALYZER_MODEL
+        sync: false
       - key: IMAGE_AI_API_KEY
         sync: false
       - key: IMAGE_AI_BASE_URL
@@ -37,4 +39,8 @@ services:
       - key: IMAGE_AI_MODEL
         sync: false
       - key: IMAGE_AI_API_KEY_2
+        sync: false
+      - key: IMAGE_AI_BASE_URL_2
+        sync: false
+      - key: IMAGE_AI_MODEL_2
         sync: false
