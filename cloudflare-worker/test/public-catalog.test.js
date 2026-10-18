@@ -54,4 +54,68 @@ describe("public catalog API", () => {
     expect(await response.json()).toEqual({ ok: true, count: 1 });
     expect(db.calls.some(call => String(call.sql).includes("public_catalog"))).toBe(true);
   });
+
+  it("advertises DELETE in the CORS preflight response", async () => {
+    const response = await worker.fetch(new Request("https://api.example/internal/admin-catalog/42", {
+      method: "OPTIONS",
+      headers: { Origin: "https://nailmood-admin.vinogradrossii.workers.dev", "Access-Control-Request-Method": "DELETE" },
+    }), { DB: catalogDb() });
+
+    expect(response.status).toBe(204);
+    expect(response.headers.get("access-control-allow-methods")).toContain("DELETE");
+  });
+
+  it("passes synced card materials through to the public catalog payload", async () => {
+    const db = catalogDb();
+    const response = await worker.fetch(new Request("https://api.example/internal/public-catalog/sync", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${signedBotToken(99, "bot-secret")}`, "content-type": "application/json" },
+      body: JSON.stringify({ cards: [{ id: 8, title: "С материалами", status: "опубликован", catalog_kind: "общий", materials: '["гель-лак"]', decor: '["стразы"]' }] }),
+    }), { DB: db, BOT_AUTH_SECRET: "bot-secret", ADMIN_TELEGRAM_USER_ID: "99" });
+
+    expect(response.status).toBe(200);
+    const insert = db.calls.find(call => String(call.sql).includes("INSERT INTO public_catalog") && call.args.length);
+    expect(insert).toBeTruthy();
+    const payload = JSON.parse(insert.args[2]);
+    expect(payload.materials).toEqual(["гель-лак"]);
+    expect(payload.decor).toEqual(["стразы"]);
+  });
+
+  it("defaults missing materials to an empty array in the synced payload", async () => {
+    const db = catalogDb();
+    const response = await worker.fetch(new Request("https://api.example/internal/public-catalog/sync", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${signedBotToken(99, "bot-secret")}`, "content-type": "application/json" },
+      body: JSON.stringify({ cards: [{ id: 9, title: "Без материалов", status: "опубликован", catalog_kind: "общий" }] }),
+    }), { DB: db, BOT_AUTH_SECRET: "bot-secret", ADMIN_TELEGRAM_USER_ID: "99" });
+
+    expect(response.status).toBe(200);
+    const insert = db.calls.find(call => String(call.sql).includes("INSERT INTO public_catalog") && call.args.length);
+    expect(JSON.parse(insert.args[2]).materials).toEqual([]);
+  });
+
+  it("rejects an empty snapshot instead of wiping the showcase", async () => {
+    const db = catalogDb();
+    const response = await worker.fetch(new Request("https://api.example/internal/public-catalog/sync", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${signedBotToken(99, "bot-secret")}`, "content-type": "application/json" },
+      body: JSON.stringify({ cards: [] }),
+    }), { DB: db, BOT_AUTH_SECRET: "bot-secret", ADMIN_TELEGRAM_USER_ID: "99" });
+
+    expect(response.status).toBe(400);
+    expect(await response.json()).toEqual({ error: "empty catalog" });
+    expect(db.calls.some(call => call.batch)).toBe(false);
+  });
+
+  it("rejects a drafts-only snapshot so the live catalog survives", async () => {
+    const db = catalogDb();
+    const response = await worker.fetch(new Request("https://api.example/internal/public-catalog/sync", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${signedBotToken(99, "bot-secret")}`, "content-type": "application/json" },
+      body: JSON.stringify({ cards: [{ id: 10, title: "Черновик", status: "черновик", catalog_kind: "общий" }] }),
+    }), { DB: db, BOT_AUTH_SECRET: "bot-secret", ADMIN_TELEGRAM_USER_ID: "99" });
+
+    expect(response.status).toBe(400);
+    expect(db.calls.some(call => call.batch)).toBe(false);
+  });
 });

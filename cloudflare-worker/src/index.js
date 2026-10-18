@@ -14,7 +14,7 @@ function corsHeaders(request) {
     "access-control-allow-origin": ALLOWED_ORIGINS.has(origin) ? origin : "",
     "vary": "origin",
     "access-control-allow-headers": "authorization, content-type, x-telegram-init-data",
-    "access-control-allow-methods": "GET, POST, PATCH, OPTIONS",
+    "access-control-allow-methods": "GET, POST, PATCH, DELETE, OPTIONS",
   };
 }
 
@@ -92,13 +92,19 @@ export async function handleYooKassaWebhook(db, request, config) {
   let notification;
   try { notification = await request.json(); } catch { return json({ error: "bad request" }, 400, request); }
   const paymentId = notification?.object?.id;
-  if (!paymentId || notification.event !== "payment.succeeded") return json({ ok: true }, 200, request);
+  if (!paymentId || !["payment.succeeded", "payment.refunded"].includes(notification.event)) return json({ ok: true }, 200, request);
   const fetcher = config.fetcher || fetch;
   const response = await fetcher(`https://api.yookassa.ru/v3/payments/${encodeURIComponent(paymentId)}`, {
     headers: { Authorization: `Basic ${btoa(`${config.shopId}:${config.secretKey}`)}` },
   });
   const payment = await response.json().catch(() => ({}));
   if (!response.ok || payment.id !== paymentId || payment.status !== "succeeded") return json({ error: "payment not confirmed" }, 409, request);
+  if (notification.event === "payment.refunded") {
+    // A refund does not change the payment status; the provider marks it with
+    // refunded_amount. Without a real refunded amount there is nothing to act on.
+    if (!(Number(payment.refunded_amount?.value) > 0)) return json({ error: "refund not confirmed" }, 409, request);
+    return handleRefund(db, request, paymentId);
+  }
   const order = await db.prepare("SELECT orders.*, users.telegram_id FROM orders JOIN users ON users.id=orders.user_id WHERE provider='yookassa' AND provider_payment_id=?").bind(paymentId).first();
   if (!order) return json({ error: "order not found" }, 404, request);
   if (payment.metadata?.order_id !== order.id) return json({ error: "order mismatch" }, 409, request);
@@ -112,9 +118,9 @@ export async function handleYooKassaWebhook(db, request, config) {
   const batchResult = await db.batch([
     db.prepare("INSERT OR IGNORE INTO webhook_events (id,provider,event_type,payload_json) VALUES (?,?,?,?)").bind(`yookassa:${paymentId}`, "yookassa", "payment.succeeded", JSON.stringify({ payment_id: paymentId })),
     db.prepare("UPDATE orders SET status='paid',paid_at=datetime('now') WHERE id=? AND status='pending' AND changes()=1").bind(order.id),
-    db.prepare(`INSERT INTO entitlements (id,user_id,order_id,product_type,product_name,generations_total,generations_remaining,expires_at,daily_generations,allowance_date,source) SELECT ?,?,?,?,?,?,${access.expires},?,?,? WHERE changes()=1`).bind(randomUUID(), order.user_id, order.id, order.product_type, order.product_name, access.generations, access.remaining, access.dailyGenerations, access.allowanceDate, "yookassa"),
+    db.prepare(`INSERT INTO entitlements (id,user_id,order_id,product_type,product_name,generations_total,generations_remaining,expires_at,daily_generations,allowance_date,source) SELECT ?,?,?,?,?,?,?,${access.expires},?,?,? WHERE changes()=1`).bind(randomUUID(), order.user_id, order.id, order.product_type, order.product_name, access.generations, access.remaining, access.dailyGenerations, access.allowanceDate, "yookassa"),
     db.prepare("INSERT OR IGNORE INTO payment_receipts (order_id,user_id) SELECT ?,? WHERE changes()=1").bind(order.id, order.user_id),
-    db.prepare("INSERT INTO analytics_events (id,user_id,event_type) SELECT ?,? WHERE changes()=1").bind(randomUUID(), order.user_id, "payment_succeeded"),
+    db.prepare("INSERT INTO analytics_events (id,user_id,event_type) SELECT ?,?,? WHERE changes()=1").bind(randomUUID(), order.user_id, "payment_succeeded"),
   ]);
   if (!batchResult?.[0]?.meta?.changes) return json({ ok: true }, 200, request);
   if (config.receiptBotToken && config.receiptOwnerTelegramId) {
@@ -124,6 +130,25 @@ export async function handleYooKassaWebhook(db, request, config) {
       console.error("receipt notification failed", error?.message || error);
     }
   }
+  return json({ ok: true }, 200, request);
+}
+
+async function handleRefund(db, request, paymentId) {
+  const order = await db.prepare("SELECT orders.*, users.telegram_id FROM orders JOIN users ON users.id=orders.user_id WHERE provider='yookassa' AND provider_payment_id=?").bind(paymentId).first();
+  if (!order) return json({ error: "order not found" }, 404, request);
+  if (order.status === "refunded") return json({ ok: true }, 200, request);
+  // Refunding anything but a paid order is an anomaly: pending/cancelled/failed
+  // orders never granted access, so there is nothing to revoke.
+  if (order.status !== "paid") return json({ error: "refund not applicable" }, 409, request);
+  // Duplicate deliveries are absorbed by the unique webhook_events key; every
+  // following statement is gated by changes() from its predecessor, so only the
+  // request that claimed the event can flip the order and revoke the access.
+  // A duplicate (changes=0) and a fresh claim both end in the same 200 ok.
+  await db.batch([
+    db.prepare("INSERT OR IGNORE INTO webhook_events (id,provider,event_type,payload_json) VALUES (?,?,?,?)").bind(`yookassa:refund:${paymentId}`, "yookassa", "payment.refunded", JSON.stringify({ payment_id: paymentId })),
+    db.prepare("UPDATE orders SET status='refunded' WHERE id=? AND status='paid' AND changes()=1").bind(order.id),
+    db.prepare("UPDATE entitlements SET generations_remaining=0,expires_at=datetime('now') WHERE order_id=? AND changes()=1").bind(order.id),
+  ]);
   return json({ ok: true }, 200, request);
 }
 
@@ -525,11 +550,14 @@ export default {
       const cards = Array.isArray(payload?.cards) ? payload.cards : [];
       if (cards.length > 500 || cards.some(card => !Number.isSafeInteger(card?.id) || card.id < 1 || typeof card.title !== "string" || !["опубликован", "черновик"].includes(card.status) || !["общий", "мастера"].includes(card.catalog_kind))) return json({ error: "invalid catalog" }, 400, request);
       const published = cards.filter(card => card.status === "опубликован");
+      // An empty snapshot (no cards, or drafts only) must never wipe the live
+      // showcase: the batch below starts with DELETE FROM public_catalog.
+      if (!published.length) return json({ error: "empty catalog" }, 400, request);
       await env.DB.batch([
         env.DB.prepare("DELETE FROM public_catalog"),
         ...published.map(card => env.DB.prepare("INSERT INTO public_catalog (id,catalog_kind,payload_json,updated_at) VALUES (?,?,?,datetime('now'))").bind(card.id, card.catalog_kind, JSON.stringify({
           id: card.id, title: card.title, description: card.description || "", shape: card.shape || "", length: card.length || "",
-          colors: JSON.parse(card.colors || "[]"), style: card.style || "", decor: JSON.parse(card.decor || "[]"), technique: JSON.parse(card.technique || "[]"),
+          colors: JSON.parse(card.colors || "[]"), style: card.style || "", decor: JSON.parse(card.decor || "[]"), materials: JSON.parse(card.materials || "[]"), technique: JSON.parse(card.technique || "[]"),
           designTypes: JSON.parse(card.design_types || "[]"), image: `images/${card.id}.webp`, thumbnail: `images/${card.id}-480.webp`, thumbnailSrcset: `images/${card.id}-320.webp 320w, images/${card.id}-480.webp 480w`,
           sourceType: card.source_type || "", createdAt: card.created_at || "", catalogKind: card.catalog_kind,
         })))
