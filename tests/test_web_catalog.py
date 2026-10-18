@@ -116,6 +116,7 @@ class PublicCatalogBuildTests(unittest.TestCase):
             self.assertIn("const details = [[\"Цвета\", design.colors]", script)
             self.assertIn("...(design.materials || [])", script)
             self.assertIn("materials: Array.isArray(design.materials) ? design.materials : []", script)
+            self.assertIn("if (!values.length) return;", script)
             self.assertIn("if (!dialog.open) dialog.showModal();", script)
             self.assertIn("#dialogSimilar", script)
             self.assertIn("Похожие дизайны", page)

@@ -98,7 +98,6 @@ class MasterWorkSiteSyncTests(unittest.TestCase):
         context = self.make_context()
         card = {"id": 9, "creator_id": 202, "status": "черновик"}
         with (
-            patch("app.bot.cancel_pending_payment", new=AsyncMock()),
             patch("app.bot.catalog") as catalog,
             patch("app.bot.schedule_catalog_publish") as schedule,
             patch("app.bot._replace_with_text", new=AsyncMock()),
@@ -116,7 +115,6 @@ class MasterWorkSiteSyncTests(unittest.TestCase):
         update = self.make_update("card:editdone:9")
         context = self.make_context({"card_edit_field": {"design_id": 9, "step": 0}, "card_edit_dirty": True})
         with (
-            patch("app.bot.cancel_pending_payment", new=AsyncMock()),
             patch("app.bot.access") as access,
             patch("app.bot.catalog") as catalog,
             patch("app.bot.schedule_catalog_publish") as schedule,
@@ -136,7 +134,6 @@ class MasterWorkSiteSyncTests(unittest.TestCase):
         update = self.make_update("card:editdone:9")
         context = self.make_context({})
         with (
-            patch("app.bot.cancel_pending_payment", new=AsyncMock()),
             patch("app.bot.access") as access,
             patch("app.bot.catalog") as catalog,
             patch("app.bot.schedule_catalog_publish") as schedule,

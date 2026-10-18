@@ -74,8 +74,8 @@ class CatalogKeyboardTests(unittest.TestCase):
         self.assertIn("catalog:0", cleared)
 
     def test_generation_keyboard_hides_bot_purchase_actions_when_access_is_missing(self):
-        locked = generation_keyboard(False, trial_available=False)
-        unlocked = generation_keyboard(True, trial_available=False)
+        locked = generation_keyboard(False)
+        unlocked = generation_keyboard(True)
         locked_callbacks = [button.callback_data for row in locked.inline_keyboard for button in row]
         unlocked_callbacks = [button.callback_data for row in unlocked.inline_keyboard for button in row]
         self.assertNotIn("generate:run", locked_callbacks)

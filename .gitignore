@@ -27,6 +27,9 @@ nul
 .DS_Store
 logs_four_bots.log
 # Local scratch / debug artifacts (not part of the project)
+tmp/
+.serena/
+.codebase-memory/
 .wip-backup*/
 _extract.py
 _msg.txt

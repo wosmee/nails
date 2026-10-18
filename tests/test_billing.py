@@ -2,7 +2,6 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from unittest.mock import patch
 
 from app.billing import GenerationLedger, PACKAGES, SUBSCRIPTIONS
 from app import bot
@@ -136,23 +135,17 @@ class BillingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.ledger.create_order(7, "package", "Нет такого")
 
-    def test_purchase_keyboard_links_to_the_guide(self):
-        with patch.object(bot, "access") as mocked_access:
-            mocked_access.return_value.has_discount.return_value = False
-            keyboard = bot.billing_keyboard("package", 7)
-
-        guide_buttons = [button for row in keyboard.inline_keyboard for button in row if button.url == bot.BILLING_GUIDE_URL]
-        self.assertEqual(len(guide_buttons), 1)
-        self.assertEqual(guide_buttons[0].text, "ℹ️ Подробнее о пакетах и подписках")
+    def test_bot_no_longer_exposes_stars_checkout_ui(self):
+        for name in ("billing_keyboard", "show_billing", "create_payment_invoice", "pre_checkout", "successful_payment", "cancel_pending_payment", "trial_available"):
+            self.assertFalse(hasattr(bot, name), f"{name} должен быть удалён вместе со Stars-биллингом")
 
     def test_generation_keyboard_does_not_offer_bot_checkout_when_access_is_missing(self):
-        keyboard = bot.generation_keyboard(can_generate=False, trial_available=True)
+        keyboard = bot.generation_keyboard(can_generate=False)
         labels = [button.text for row in keyboard.inline_keyboard for button in row]
+        callbacks = [button.callback_data for row in keyboard.inline_keyboard for button in row]
 
-        self.assertNotIn("📦 Купить пакет", labels)
-        self.assertNotIn("📅 Купить подписку", labels)
-        self.assertNotIn("🎁 Пробный пакет · 2 генерации", labels)
         self.assertNotIn("✨ Создать 3 AI-идеи", labels)
+        self.assertFalse(any(callback and callback.startswith("billing:") for callback in callbacks))
 
 
 if __name__ == "__main__":

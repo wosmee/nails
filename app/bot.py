@@ -11,9 +11,9 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
-from telegram import BotCommand, BotCommandScopeChat, InputFile, InlineKeyboardButton, InlineKeyboardMarkup, LabeledPrice, Update, WebAppInfo
+from telegram import BotCommand, BotCommandScopeChat, InputFile, InlineKeyboardButton, InlineKeyboardMarkup, Update, WebAppInfo
 from telegram.constants import ParseMode
-from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, PreCheckoutQueryHandler, filters
+from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 from telegram.request import HTTPXRequest
 
 from app.access import (
@@ -65,10 +65,10 @@ def _end_operation(context: ContextTypes.DEFAULT_TYPE, key: str) -> None:
     context.application.bot_data.setdefault("active_operations", set()).discard(key)
 
 
-BILLING_GUIDE_URL = "https://telegra.ph/NailMood-Purchase-Guide-08-16"
-WEB_CATALOG_URL = "https://nailmood.pages.dev/?v=20260831-filter-scroll-fix"
+WEB_CATALOG_URL = "https://nailmood.pages.dev/?v=20261019-materials-filter"
 ADMIN_WEBAPP_URL = "https://nailmood-admin.vinogradrossii.workers.dev/?v=20260823-owner-access"
 WORKER_API_URL = "https://nailmood-api.vinogradrossii.workers.dev"
+PACKAGE_PRODUCTS = {"Старт": "package-starter", "Любитель": "package-fan"}
 
 FILTERS = [("shape", "Форма"), ("length", "Длина"), ("color", "Цвет"), ("style", "Стиль"), ("decor", "Декор"), ("material", "Материал / основа"), ("technique", "Техника"), ("design_type", "Вид дизайна")]
 OPTION_KEYS = {"color": "colors", "material": "materials", "design_type": "design_types"}
@@ -217,7 +217,7 @@ async def apply_admin_user_operations(owner_id: int, telegram_bot) -> None:
     for operation in operations:
         try:
             access().assign_role(int(operation["telegram_id"]), operation["role"], owner_id)
-            await sync_website_role(int(operation["telegram_id"]), operation["role"])
+            await sync_website_role(int(operation["telegram_id"]), operation["role"], owner_id)
             await refresh_user_menu(telegram_bot, int(operation["telegram_id"]))
             await asyncio.to_thread(remote.complete_admin_user_operation, owner_id, operation["id"], "applied")
         except Exception as error:
@@ -286,6 +286,9 @@ async def sync_admin_catalog_snapshot(context: ContextTypes.DEFAULT_TYPE) -> Non
         return
     cards = [catalog().get_design(item["id"]) for status in ("опубликован", "черновик") for kind in ("общий", "мастера") for item in catalog().list_designs(status=status, catalog_kind=kind)]
     cards = [card for card in cards if card]
+    if not cards:
+        logging.warning("Снимок каталога для админ-WebApp пуст — синхронизация пропущена, чтобы не стереть данные на сайте")
+        return
     try:
         for start in range(0, len(cards), 200):
             await asyncio.to_thread(remote.sync_admin_cards, int(configured_id), cards[start:start + 200])
@@ -304,6 +307,9 @@ async def sync_public_catalog_snapshot() -> bool:
         for card in (catalog().get_design(item["id"]) for item in catalog().list_designs(status="опубликован", catalog_kind=kind))
         if card
     ]
+    if not cards:
+        logging.warning("Публичный снимок каталога пуст — синхронизация пропущена, чтобы не стереть витрину на сайте")
+        return False
     try:
         await asyncio.to_thread(remote.sync_public_catalog, int(configured_id), cards)
         return True
@@ -461,7 +467,7 @@ def news_keyboard():
     return InlineKeyboardMarkup([[InlineKeyboardButton("📰 Подписаться на новости", url="https://t.me/nailbotnews")]])
 
 
-def generation_keyboard(can_generate=False, trial_available=False):
+def generation_keyboard(can_generate=False):
     rows = []
     if can_generate:
         rows.append([InlineKeyboardButton("✨ Создать 3 AI-идеи", callback_data="generate:run")])
@@ -469,22 +475,6 @@ def generation_keyboard(can_generate=False, trial_available=False):
         [InlineKeyboardButton("🧹 Очистить мудборд", callback_data="generate:clear")],
         [InlineKeyboardButton("🏠 Меню", callback_data="menu")],
     ])
-    return InlineKeyboardMarkup(rows)
-
-
-def billing_keyboard(order_type, user_id):
-    catalog = PACKAGES if order_type == "package" else SUBSCRIPTIONS
-    rows = []
-    discounted = access().has_discount(user_id)
-    for name, plan in catalog.items():
-        if not plan["stars"]:
-            continue
-        price = billing().price(order_type, name, discounted)
-        suffix = " · скидка мастера" if discounted and price != plan["stars"] else ""
-        rows.append([InlineKeyboardButton(f"{name} · {price} ⭐{suffix}", callback_data=f"billing:buy:{order_type}:{name}")])
-    rows.append([InlineKeyboardButton("ℹ️ Подробнее о пакетах и подписках", url=BILLING_GUIDE_URL)])
-    rows.append([InlineKeyboardButton("← К генерации", callback_data="generate:start")])
-    rows.append([InlineKeyboardButton("🏠 Меню", callback_data="menu")])
     return InlineKeyboardMarkup(rows)
 
 
@@ -671,10 +661,6 @@ def format_design(item):
     return primary + "\n\n" + "\n".join(secondary)
 
 
-def trial_available(user_id: int) -> bool:
-    return not billing().has_claimed_trial(user_id)
-
-
 def format_first_start_log(entries: list[dict]) -> str:
     if not entries:
         return "Журнал первых запусков пока пуст."
@@ -771,7 +757,7 @@ async def ideas_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Отправь от 1 до 6 фото: это могут быть ногти, палитры, одежда, интерьеры или любой мудборд вайба. "
         "Можно добавить пожелание в подписи к фото. Когда закончишь — нажми «Создать 3 AI-идеи».\n\n"
         "Пакет или подписку для генераций можно оформить только на сайте: " + WEB_CATALOG_URL,
-        reply_markup=generation_keyboard(trial_available=trial_available(update.effective_user.id)),
+        reply_markup=generation_keyboard(),
     )
 
 
@@ -782,11 +768,19 @@ async def grant_package_command(update: Update, context: ContextTypes.DEFAULT_TY
     try:
         target_id = int(context.args[0])
         name = " ".join(context.args[1:]).strip()
-        if not name:
+        if name not in PACKAGE_PRODUCTS:
             raise ValueError
-        package_id = billing().grant_package(target_id, name, source=f"manual:{update.effective_user.id}")
     except (ValueError, IndexError):
-        await update.message.reply_text("Формат: /grant_package ID_пользователя Старт\nДоступно: " + ", ".join(PACKAGES))
+        await update.message.reply_text("Формат: /grant_package ID_пользователя Старт\nДоступно: " + ", ".join(PACKAGE_PRODUCTS))
+        return
+    remote = remote_billing()
+    try:
+        if not remote:
+            raise RuntimeError("Синхронизация доступа к сайту не настроена")
+        await asyncio.to_thread(remote.grant_manual, update.effective_user.id, target_id, PACKAGE_PRODUCTS[name])
+    except RuntimeError:
+        logging.exception("Не удалось выдать пакет %s пользователю %s через сайт", name, target_id)
+        await update.message.reply_text("Не удалось выдать пакет: сайт недоступен. Попробуй позже.")
         return
     await update.message.reply_text(f"✅ Пользователю {target_id} выдан пакет «{name}».")
     try:
@@ -1149,74 +1143,8 @@ async def begin_generation(update: Update, context: ContextTypes.DEFAULT_TYPE):
         update.callback_query,
         "Отправь от 1 до 6 фото: это могут быть ногти, палитры, одежда, интерьеры или любой мудборд вайба. "
         "Можно добавить пожелание в подписи к фото. Когда закончишь — нажми «Создать 3 AI-идеи».",
-        generation_keyboard(trial_available=trial_available(update.effective_user.id)),
+        generation_keyboard(),
     )
-
-
-async def show_billing(update: Update, context: ContextTypes.DEFAULT_TYPE, order_type: str):
-    label = "пакет" if order_type == "package" else "подписку"
-    discounted = access().has_discount(update.effective_user.id)
-    note = "\nДля твоей роли применена скидка мастера." if discounted else ""
-    await _replace_with_text(
-        update.callback_query,
-        f"Выбери {label}. Перед покупкой можно открыть подробное описание условий и сравнение вариантов.{note}",
-        billing_keyboard(order_type, update.effective_user.id),
-    )
-
-
-async def cancel_pending_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    pending_payment = context.user_data.pop("pending_payment", None)
-    if not pending_payment:
-        return
-    billing().cancel_order(pending_payment["payload"], update.effective_user.id)
-    try:
-        await context.bot.delete_message(pending_payment["chat_id"], pending_payment["message_id"])
-    except Exception:
-        logging.exception("Не удалось удалить отменённый счёт")
-
-
-async def create_payment_invoice(update: Update, context: ContextTypes.DEFAULT_TYPE, order_type: str, name: str):
-    user_id = update.effective_user.id
-    try:
-        order = billing().create_order(user_id, order_type, name, access().has_discount(user_id))
-    except ValueError as error:
-        await update.callback_query.answer(str(error), show_alert=True)
-        return
-    description = "Пакет генераций для AI-идей." if order_type == "package" else "Подписка на 30 дней с ежедневным лимитом генераций."
-    await update.callback_query.answer()
-    invoice = await update.callback_query.message.reply_invoice(title=f"NailMood: {name}", description=description, payload=order["payload"], provider_token="", currency="XTR", prices=[LabeledPrice(name, order["stars"])])
-    context.user_data["pending_payment"] = {
-        "payload": order["payload"],
-        "chat_id": invoice.chat_id,
-        "message_id": invoice.message_id,
-    }
-
-
-async def pre_checkout(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.pre_checkout_query
-    order = billing().order_for_payload(query.invoice_payload)
-    if not order or order["user_id"] != query.from_user.id or order["status"] != "pending" or query.currency != "XTR" or query.total_amount != order["stars"]:
-        await query.answer(ok=False, error_message="Заказ устарел или не совпадает с оплатой. Открой меню покупки заново.")
-        return
-    await query.answer(ok=True)
-
-
-async def successful_payment(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    payment = update.message.successful_payment
-    try:
-        order, applied = billing().complete_order(payment.invoice_payload, payment.telegram_payment_charge_id)
-    except ValueError as error:
-        logging.error("Не удалось зачислить оплату %s: %s", payment.invoice_payload, error)
-        await update.message.reply_text("Оплата получена, но зачисление задержалось. Напиши в поддержку и укажи код: " + payment.telegram_payment_charge_id)
-        return
-    if not applied:
-        return
-    if order["order_type"] == "package":
-        text = f"✅ Оплата получена. Пакет «{order['product_name']}» активирован — доступно {PACKAGES[order['product_name']]['generations']} генераций."
-    else:
-        plan = SUBSCRIPTIONS[order["product_name"]]
-        text = f"✅ Оплата получена. Подписка «{order['product_name']}» активирована на 30 дней — {plan['daily_generations']} генераций в день."
-    await update.message.reply_text(text, reply_markup=menu_keyboard(user_role(update.effective_user.id)))
 
 
 async def receive_generation_reference(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1224,7 +1152,7 @@ async def receive_generation_reference(update: Update, context: ContextTypes.DEF
         return False
     references = context.user_data.setdefault("generation_references", [])
     if len(references) >= MAX_GENERATION_REFERENCES:
-        await update.message.reply_text(f"Можно добавить не больше {MAX_GENERATION_REFERENCES} фото. Теперь нажми «Создать 3 AI-идеи».", reply_markup=generation_keyboard(billing().available(update.effective_user.id) > 0, trial_available(update.effective_user.id)))
+        await update.message.reply_text(f"Можно добавить не больше {MAX_GENERATION_REFERENCES} фото. Теперь нажми «Создать 3 AI-идеи».", reply_markup=generation_keyboard(await website_generation_access(update.effective_user.id)))
         return True
     MOODBOARDS_ROOT.mkdir(parents=True, exist_ok=True)
     destination = MOODBOARDS_ROOT / f"{update.effective_user.id}_{uuid.uuid4().hex}.jpg"
@@ -1252,7 +1180,7 @@ async def receive_generation_reference(update: Update, context: ContextTypes.DEF
     await update.message.reply_text(
         f"✅ Референс {len(references)}/{MAX_GENERATION_REFERENCES} добавлен. "
         "Добавь ещё фото или нажми «Создать 3 AI-идеи».",
-        reply_markup=generation_keyboard(billing().available(update.effective_user.id) > 0, trial_available(update.effective_user.id)),
+        reply_markup=generation_keyboard(await website_generation_access(update.effective_user.id)),
     )
     return True
 
@@ -1267,7 +1195,7 @@ async def _send_generation_album_confirmation(context, message, album_key, user_
     await message.reply_text(
         f"✅ Добавлен альбом из {count} фото ({count}/{MAX_GENERATION_REFERENCES}). "
         "Добавь ещё фото или нажми «Создать 3 AI-идеи».",
-        reply_markup=generation_keyboard(True, trial_available(user_id)),
+        reply_markup=generation_keyboard(True),
     )
 
 
@@ -1301,7 +1229,7 @@ async def run_generation(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await asyncio.to_thread(remote.refund, user_id, consumption_token)
             logging.exception("AI-генерация не удалась; операция %s", operation_id)
             await notify_owner_of_technical_failure("ai_generation", operation_id, error)
-            await status.edit_text(f"Генерация не удалась: {error}", reply_markup=generation_keyboard(billing().available(update.effective_user.id) > 0, trial_available(update.effective_user.id)))
+            await status.edit_text(f"Генерация не удалась: {error}", reply_markup=generation_keyboard(await website_generation_access(update.effective_user.id)))
             return
         context.user_data.pop("generation_active", None)
         context.user_data.pop("generation_references", None)
@@ -1335,7 +1263,7 @@ async def clear_generation(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await _replace_with_text(
         update.callback_query,
         "Мудборд очищен. Добавь новые фото или вернись в меню.",
-        generation_keyboard(trial_available=trial_available(update.effective_user.id)),
+        generation_keyboard(),
     )
 
 
@@ -1637,41 +1565,8 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     data = query.data
-    if not data.startswith("billing:buy:"):
-        await cancel_pending_payment(update, context)
     if data == "generate:start":
         await begin_generation(update, context)
-        return
-    if data == "billing:trial":
-        operation = f"trial:{update.effective_user.id}"
-        if not _begin_operation(context, operation):
-            await query.answer("Пробный пакет уже оформляется.", show_alert=True)
-            return
-        try:
-            if not billing().ensure_trial(update.effective_user.id):
-                await query.answer("Пробный пакет уже был получен.", show_alert=True)
-                return
-            await query.answer("Пробный пакет активирован: 2 генерации.", show_alert=True)
-            await begin_generation(update, context)
-        finally:
-            _end_operation(context, operation)
-        return
-    if data == "billing:packages":
-        await show_billing(update, context, "package")
-        return
-    if data == "billing:subscriptions":
-        await show_billing(update, context, "subscription")
-        return
-    if data.startswith("billing:buy:"):
-        _, _, order_type, name = data.split(":", 3)
-        operation = f"payment:{update.effective_user.id}:{order_type}:{name}"
-        if not _begin_operation(context, operation):
-            await query.answer("Счёт уже создаётся.", show_alert=True)
-            return
-        try:
-            await create_payment_invoice(update, context, order_type, name)
-        finally:
-            _end_operation(context, operation)
         return
     if data == "support:start":
         await begin_support(update, context)
@@ -1847,7 +1742,6 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if data == "menu":
         context.user_data.pop("support_active", None)
-        await cancel_pending_payment(update, context)
         await _replace_with_text(query, menu_text(), menu_keyboard(user_role(update.effective_user.id)))
         return
     if data.startswith("catalog:"):
@@ -1946,8 +1840,6 @@ def main():
     app.add_handler(CommandHandler("grant_package", grant_package_command))
     app.add_handler(CommandHandler("grant_subscription", grant_subscription_command))
     app.add_handler(CallbackQueryHandler(callbacks))
-    app.add_handler(PreCheckoutQueryHandler(pre_checkout))
-    app.add_handler(MessageHandler(filters.SUCCESSFUL_PAYMENT, successful_payment))
     app.add_handler(MessageHandler(filters.VIDEO_NOTE, receive_master_video_note))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, receive_support_message))
     app.add_handler(MessageHandler(filters.PHOTO, receive_photo))

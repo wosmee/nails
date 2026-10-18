@@ -27,6 +27,20 @@ class AdminCatalogOperationsTests(unittest.TestCase):
             asyncio.run(__import__("app.bot", fromlist=["remove_admin_card"]).remove_admin_card(99, 17))
         remote.remove_admin_card.assert_called_once_with(99, 17)
 
+    def test_user_operations_sync_website_role_signed_by_owner(self):
+        """F-N1-03: set_role обязан вызываться с actor_id владельца, иначе воркер отвечает 401."""
+        from app.bot import apply_admin_user_operations
+
+        remote = unittest.mock.Mock()
+        remote.pending_admin_user_operations.return_value = [
+            {"id": "op-1", "telegram_id": "202", "role": "мастер"},
+        ]
+        with patch("app.bot.remote_favorites", return_value=remote), patch("app.bot.access"), patch("app.bot.refresh_user_menu", new=AsyncMock()):
+            asyncio.run(apply_admin_user_operations(99, unittest.mock.Mock()))
+
+        remote.set_role.assert_called_once_with(202, "master", 99)
+        remote.complete_admin_user_operation.assert_called_once_with(99, "op-1", "applied")
+
     def test_bot_deletion_schedules_admin_snapshot_removal_for_owner(self):
         from app.bot import schedule_admin_card_removal
 

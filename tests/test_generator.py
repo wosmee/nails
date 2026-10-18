@@ -5,7 +5,7 @@ import time
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from app import bot
 from app.generator import NailIdeaGenerator
@@ -195,7 +195,7 @@ class GenerationReferenceTests(unittest.IsolatedAsyncioTestCase):
         class Context:
             user_data = {"generation_active": True}
 
-        with TemporaryDirectory() as directory, patch.object(bot, "MOODBOARDS_ROOT", Path(directory)):
+        with TemporaryDirectory() as directory, patch.object(bot, "MOODBOARDS_ROOT", Path(directory)), patch.object(bot, "website_generation_access", new=AsyncMock(return_value=True)):
             messages = [Message() for _ in range(4)]
             for message in messages:
                 await bot.receive_generation_reference(Update(message), Context())
@@ -228,7 +228,7 @@ class GenerationReferenceTests(unittest.IsolatedAsyncioTestCase):
         class Context:
             user_data = {"generation_active": True}
 
-        with TemporaryDirectory() as directory, patch.object(bot, "MOODBOARDS_ROOT", Path(directory)):
+        with TemporaryDirectory() as directory, patch.object(bot, "MOODBOARDS_ROOT", Path(directory)), patch.object(bot, "website_generation_access", new=AsyncMock(return_value=True)):
             handled = await bot.receive_generation_reference(Update(), Context())
 
         self.assertTrue(handled)

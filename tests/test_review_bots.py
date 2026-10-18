@@ -1,6 +1,94 @@
 import unittest
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
 from app.review_bots import master_application_text, support_request_text, notification_bot_token, telegram_error_context
+
+
+class RequestsCommandGuardTests(unittest.IsolatedAsyncioTestCase):
+    """F-N1-01: /requests обязан проверять права модератора, а не только /start."""
+
+    def make_update(self, user_id):
+        message = SimpleNamespace(reply_text=AsyncMock(), reply_photo=AsyncMock())
+        return SimpleNamespace(
+            message=message,
+            effective_user=SimpleNamespace(id=user_id),
+            effective_chat=SimpleNamespace(id=user_id),
+        )
+
+    def make_context(self):
+        return SimpleNamespace(
+            bot=SimpleNamespace(send_video_note=AsyncMock(), send_message=AsyncMock()),
+            user_data={},
+        )
+
+    async def test_master_requests_refuse_non_moderator(self):
+        from app.review_bots import list_master_requests
+
+        update, context = self.make_update(777), self.make_context()
+        access = Mock()
+        access.has_permission.return_value = False
+        with patch("app.review_bots.access", return_value=access):
+            await list_master_requests(update, context)
+
+        access.has_permission.assert_called_once_with(777, "moderate_master_requests")
+        update.message.reply_text.assert_awaited_once_with("У тебя нет доступа к рассмотрению заявок мастеров.")
+        access.pending_master_requests.assert_not_called()
+        context.bot.send_video_note.assert_not_awaited()
+        context.bot.send_message.assert_not_awaited()
+
+    async def test_support_requests_refuse_non_moderator(self):
+        from app.review_bots import list_support_requests
+
+        update, context = self.make_update(777), self.make_context()
+        access = Mock()
+        access.has_permission.return_value = False
+        with patch("app.review_bots.access", return_value=access):
+            await list_support_requests(update, context)
+
+        access.has_permission.assert_called_once_with(777, "moderate_support")
+        update.message.reply_text.assert_awaited_once_with("У тебя нет доступа к обращениям поддержки.")
+        access.pending_support_requests.assert_not_called()
+
+    async def test_master_requests_still_work_for_moderator(self):
+        from app.review_bots import list_master_requests
+
+        update, context = self.make_update(99), self.make_context()
+        access = Mock()
+        access.has_permission.return_value = True
+        access.pending_master_requests.return_value = []
+        with patch("app.review_bots.access", return_value=access):
+            await list_master_requests(update, context)
+
+        update.message.reply_text.assert_awaited_once_with("✅ Нет заявок, ожидающих рассмотрения.")
+
+    async def test_support_requests_still_work_for_moderator(self):
+        from app.review_bots import list_support_requests
+
+        update, context = self.make_update(99), self.make_context()
+        access = Mock()
+        access.has_permission.return_value = True
+        access.pending_support_requests.return_value = []
+        with patch("app.review_bots.access", return_value=access):
+            await list_support_requests(update, context)
+
+        update.message.reply_text.assert_awaited_once_with("✅ Нет обращений, ожидающих ответа.")
+
+    async def test_start_commands_delegate_to_guarded_listings(self):
+        from app.review_bots import master_start, support_start
+
+        update, context = self.make_update(777), self.make_context()
+        access = Mock()
+        access.has_permission.return_value = False
+        with patch("app.review_bots.access", return_value=access):
+            await master_start(update, context)
+            await support_start(update, context)
+
+        texts = [call.args[0] for call in update.message.reply_text.await_args_list]
+        self.assertEqual(texts, [
+            "У тебя нет доступа к рассмотрению заявок мастеров.",
+            "У тебя нет доступа к обращениям поддержки.",
+        ])
 
 
 class ReviewBotFormattingTests(unittest.TestCase):

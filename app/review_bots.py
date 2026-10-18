@@ -123,13 +123,13 @@ def support_keyboard(request_id, status="ожидает"):
 
 
 async def master_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not access().has_permission(update.effective_user.id, "moderate_master_requests"):
-        await update.message.reply_text("У тебя нет доступа к рассмотрению заявок мастеров.")
-        return
     await list_master_requests(update, context)
 
 
 async def list_master_requests(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not access().has_permission(update.effective_user.id, "moderate_master_requests"):
+        await update.message.reply_text("У тебя нет доступа к рассмотрению заявок мастеров.")
+        return
     requests = access().pending_master_requests()
     if not requests:
         await update.message.reply_text("✅ Нет заявок, ожидающих рассмотрения.")
@@ -180,13 +180,13 @@ async def master_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def support_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not access().has_permission(update.effective_user.id, "moderate_support"):
-        await update.message.reply_text("У тебя нет доступа к обращениям поддержки.")
-        return
     await list_support_requests(update, context)
 
 
 async def list_support_requests(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not access().has_permission(update.effective_user.id, "moderate_support"):
+        await update.message.reply_text("У тебя нет доступа к обращениям поддержки.")
+        return
     requests = access().pending_support_requests()
     if not requests:
         await update.message.reply_text("✅ Нет обращений, ожидающих ответа.")
