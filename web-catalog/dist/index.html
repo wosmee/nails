@@ -29,6 +29,14 @@
     <section id="activeFilters" class="active-filters" aria-live="polite"></section>
     <section class="result-bar"><span id="resultCount">Загружаем каталог…</span><label class="sort-mini">Сортировка <select id="sort"><option value="random" selected>Случайный</option><option value="new">Новое</option><option value="title">А–Я</option></select></label></section>
     <section id="cards" class="cards" aria-live="polite"></section>
+    <section id="catalogNotice" class="load-notice" role="alert" hidden>
+      <p id="catalogNoticeText" class="load-notice-text"></p>
+      <button id="catalogRetry" class="load-retry" type="button">Повторить</button>
+    </section>
+    <section id="accountNotice" class="load-notice" role="status" hidden>
+      <p id="accountNoticeText" class="load-notice-text"></p>
+      <button id="accountRetry" class="load-retry" type="button">Повторить</button>
+    </section>
   </main>
 <section id="profilePage" class="page" hidden>
       <div class="page-head"><button class="icon-btn back-btn" type="button" data-back>←</button><h2 class="page-title">Профиль</h2></div>
