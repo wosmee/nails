@@ -1,0 +1,1806 @@
+{
+  "audit": {
+    "project": "nailmood",
+    "date": "2026-10-18",
+    "branch": "main",
+    "head": "626c7d3357ac261b840128a642b336e72d3f134b",
+    "dirty_at_start": [
+      ".serena/",
+      "AGENTS.md",
+      "AUDIT_PROMPT_FULL_2026-10-18.md"
+    ],
+    "prod": {
+      "pages": "https://nailmood.pages.dev/",
+      "worker": "nailmood-api",
+      "worker_deployed": "2026-09-19T15:56:19Z",
+      "bot_service": "render:nailmood-telegram-bots-prod"
+    }
+  },
+  "summary": {
+    "critical": 2,
+    "high": 5,
+    "medium": 23,
+    "low": 23,
+    "info": 14
+  },
+  "findings": [
+    {
+      "id": "F-017",
+      "title": "Broken SQL in webhook batch: payments cannot be confirmed in prod",
+      "area": "billing",
+      "severity": "Critical",
+      "confidence": "confirmed",
+      "component": "cloudflare-worker/src/index.js:115,117",
+      "evidence": [
+        {
+          "type": "test",
+          "ref": "tmp/audit-2026-10-18/repro/billing-results.json",
+          "observed": "P0: handleYooKassaWebhook threw \"10 values for 11 columns\", order stays pending, no entitlement, batch rolled back"
+        },
+        {
+          "type": "http",
+          "ref": "tmp/audit-2026-10-18/prod-worker-bundle.js",
+          "observed": "deployed bundle contains both broken statements verbatim"
+        },
+        {
+          "type": "code",
+          "ref": "git show 5970f41",
+          "observed": "bug introduced 2026-09-01, deployed 2026-09-19; last real paid order 2026-08-20 (before deploy) - no victims yet"
+        }
+      ],
+      "reproduction": "node tmp/audit-2026-10-18/repro/p0-entitlement-insert.mjs",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-002",
+      "title": "Production storefront lags behind source since 31.08 (material filter not deployed)",
+      "area": "showcase",
+      "severity": "High",
+      "confidence": "confirmed",
+      "component": "web-catalog/dist/app.js",
+      "evidence": [
+        {
+          "type": "http",
+          "ref": "tmp/audit-2026-10-18/n4/prod-app.js",
+          "observed": "prod bundle byte-identical to stale committed dist; 87-line diff vs source"
+        }
+      ],
+      "reproduction": "diff web-catalog/app.js web-catalog/dist/app.js",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-024",
+      "title": "Telegram Stars billing in bot is a dead path; orphan payments possible via old invoices",
+      "area": "bots",
+      "severity": "High",
+      "confidence": "confirmed",
+      "component": "app/bot.py:1636-1675, app/billing.py",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "app/bot.py:475-488",
+          "observed": "no keyboard emits billing:packages/subscriptions/trial; handlers registered for pre_checkout/successful_payment"
+        },
+        {
+          "type": "db",
+          "ref": "tmp/audit-2026-10-18/repro/local-db-counts.json",
+          "observed": "billing_orders=3, generation_packages=4, generation_subscriptions=1 in local ledger, not honored by generation access (checks remote D1 only)"
+        }
+      ],
+      "reproduction": "grep billing: app/*.py",
+      "fix_estimate": "medium"
+    },
+    {
+      "id": "F-005",
+      "title": "Refund race: double credit return (batch second statement not gated by changes())",
+      "area": "billing",
+      "severity": "Medium",
+      "confidence": "confirmed",
+      "component": "cloudflare-worker/src/index.js:694-711",
+      "evidence": [
+        {
+          "type": "test",
+          "ref": "tmp/audit-2026-10-18/repro/billing-results.json",
+          "observed": "P4: ungated remaining=2, gated remaining=1"
+        }
+      ],
+      "reproduction": "node tmp/audit-2026-10-18/repro/billing-harness.mjs (P4)",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-001",
+      "title": "critical_event_alerts CHECK lacks generation_abuse: abuse alerts silently dropped",
+      "area": "worker",
+      "severity": "Medium",
+      "confidence": "confirmed",
+      "component": "cloudflare-worker/src/index.js:209-213,672-676",
+      "evidence": [
+        {
+          "type": "db",
+          "ref": "tmp/audit-2026-10-18/02-live-probes.json",
+          "observed": "prod CHECK IN (generation_failure, webhook_failure); code inserts generation_abuse; insert fails, exception swallowed"
+        }
+      ],
+      "reproduction": "wrangler d1 execute --command \"SELECT sql FROM sqlite_master WHERE name='critical_event_alerts'\"",
+      "fix_estimate": "small"
+    },
+    {
+      "id": "F-003",
+      "title": "Migration 0004 edited after apply: prod orders.provider default is robokassa, repo says yookassa",
+      "area": "data",
+      "severity": "Medium",
+      "confidence": "confirmed",
+      "component": "cloudflare-worker/migrations/0004_robokassa_orders.sql",
+      "evidence": [
+        {
+          "type": "db",
+          "ref": "tmp/audit-2026-10-18/01-schema.txt",
+          "observed": "table_info_orders dflt_value='robokassa'; git log -p shows edit in 1f7cc1b after migration applied"
+        }
+      ],
+      "reproduction": "PRAGMA table_info(orders) on prod",
+      "fix_estimate": "small"
+    },
+    {
+      "id": "F-007",
+      "title": "Role администратор unreachable in users: site admin gate dead; three role dictionaries diverged",
+      "area": "worker",
+      "severity": "Medium",
+      "confidence": "confirmed",
+      "component": "cloudflare-worker/src/index.js:517,806-814; app/bot.py:123-131",
+      "evidence": [
+        {
+          "type": "db",
+          "ref": "tmp/audit-2026-10-18/01-schema.txt",
+          "observed": "users_roles: only user (21); sync_website_role maps everything except master to user"
+        }
+      ],
+      "reproduction": "SELECT role,COUNT(*) FROM users GROUP BY role (prod)",
+      "fix_estimate": "medium"
+    },
+    {
+      "id": "F-009",
+      "title": "CORS allow-methods lacks DELETE: admin card delete button dead in prod",
+      "area": "worker",
+      "severity": "Medium",
+      "confidence": "confirmed",
+      "component": "cloudflare-worker/src/index.js:17",
+      "evidence": [
+        {
+          "type": "http",
+          "ref": "tmp/audit-2026-10-18/02-live-probes.json",
+          "observed": "preflight-delete: allow-methods GET, POST, PATCH, OPTIONS"
+        }
+      ],
+      "reproduction": "OPTIONS /admin/catalog/1 with Access-Control-Request-Method: DELETE",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-011",
+      "title": "YooKassa payment.refunded events ignored: manual refund does not revoke access",
+      "area": "billing",
+      "severity": "Medium",
+      "confidence": "confirmed",
+      "component": "cloudflare-worker/src/index.js:95",
+      "evidence": [
+        {
+          "type": "test",
+          "ref": "tmp/audit-2026-10-18/repro/billing-results.json",
+          "observed": "P3e: refunded event -> 200 ok, provider not called, order stays paid"
+        }
+      ],
+      "reproduction": "billing-harness P3e",
+      "fix_estimate": "medium"
+    },
+    {
+      "id": "F-018",
+      "title": "Repeat checkout creates second YooKassa payment; paying dead link strands money until manual refund",
+      "area": "billing",
+      "severity": "Medium",
+      "confidence": "probable",
+      "component": "cloudflare-worker/src/index.js:49-88",
+      "evidence": [
+        {
+          "type": "test",
+          "ref": "tmp/audit-2026-10-18/repro/billing-results.json",
+          "observed": "P6: two createPayment calls -> 1 pending + 1 cancelled locally, 2 live provider payments"
+        }
+      ],
+      "reproduction": "billing-harness P6",
+      "fix_estimate": "small"
+    },
+    {
+      "id": "F-021",
+      "title": "Blocking telegram-web-app.js delays whole site when telegram.org unreachable",
+      "area": "showcase",
+      "severity": "Medium",
+      "confidence": "confirmed",
+      "component": "web-catalog/index.html:103-104",
+      "evidence": [
+        {
+          "type": "dom",
+          "ref": "tmp/audit-2026-10-18/06-ui.md",
+          "observed": "live run: script failed after 10.04s, first /catalog fetch 0.1s after; page showed Найдено: 0 meanwhile"
+        }
+      ],
+      "reproduction": "open https://nailmood.pages.dev/ with telegram.org unreachable",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-N3-01",
+      "title": "No CI, no git hooks; deploy_all.py deploys 4 layers without running tests",
+      "area": "tests",
+      "severity": "High",
+      "confidence": "confirmed",
+      "component": "tools/deploy_all.py, .github/",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "tmp/audit-2026-10-18/n3-tests.md",
+          "observed": ".github absent, hooks sample-only, deploy_all runs build+deploy chain with no test step"
+        }
+      ],
+      "reproduction": "read tools/deploy_all.py",
+      "fix_estimate": "small"
+    },
+    {
+      "id": "F-N3-02",
+      "title": "pytest-only tests (incl. md_escape security fix) invisible to documented unittest gate",
+      "area": "tests",
+      "severity": "Medium",
+      "confidence": "confirmed",
+      "component": "tests/test_deploy_all.py, tests/test_md_escape.py",
+      "evidence": [
+        {
+          "type": "test",
+          "ref": "tmp/audit-2026-10-18/n3/unittest.log",
+          "observed": "unittest discover: Ran 156 tests; pytest files collected 0"
+        }
+      ],
+      "reproduction": "python -m unittest discover -s tests vs pytest tests/",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-N3-03",
+      "title": "requirements: httpx used but undeclared; fastapi/uvicorn/python-multipart/telethon declared but unused",
+      "area": "config",
+      "severity": "Medium",
+      "confidence": "confirmed",
+      "component": "requirements.txt",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "tmp/audit-2026-10-18/n3-tests.md",
+          "observed": "grep imports vs requirements"
+        }
+      ],
+      "reproduction": "grep -r \"import httpx\" app/ ; cat requirements.txt",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-N3-04",
+      "title": "Webhook idempotency tests use fake db always returning changes:1 — gate removal undetected",
+      "area": "tests",
+      "severity": "Medium",
+      "confidence": "confirmed",
+      "component": "cloudflare-worker/test/payments.test.js:24-27",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "tmp/audit-2026-10-18/n3-tests.md",
+          "observed": "fake batch returns {changes:1} without executing SQL; F-017 passed all 77 tests"
+        }
+      ],
+      "reproduction": "read payments.test.js fake db",
+      "fix_estimate": "small"
+    },
+    {
+      "id": "F-N3-05",
+      "title": "11 worker routes have zero tests incl. generation-entitlement, receipts, admin syncs, refund happy path",
+      "area": "tests",
+      "severity": "Medium",
+      "confidence": "confirmed",
+      "component": "cloudflare-worker/test/",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "tmp/audit-2026-10-18/n3-tests.md",
+          "observed": "route-by-route grep"
+        }
+      ],
+      "reproduction": "n3-tests.md coverage table",
+      "fix_estimate": "medium"
+    },
+    {
+      "id": "F-N3-06",
+      "title": "remote_billing.py (bot-worker HMAC credit contract) has zero tests",
+      "area": "tests",
+      "severity": "Medium",
+      "confidence": "confirmed",
+      "component": "app/remote_billing.py",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "tmp/audit-2026-10-18/n3-tests.md",
+          "observed": "grep across tests/"
+        }
+      ],
+      "reproduction": "grep -r remote_billing tests/",
+      "fix_estimate": "small"
+    },
+    {
+      "id": "F-N2-02",
+      "title": "Material filter dead end-to-end: API /catalog does not return materials field",
+      "area": "showcase",
+      "severity": "Medium",
+      "confidence": "confirmed",
+      "component": "web-catalog/app.js, cloudflare-worker/src/index.js:530-535",
+      "evidence": [
+        {
+          "type": "http",
+          "ref": "tmp/audit-2026-10-18/n2/catalog_compare.txt",
+          "observed": "payload_json lacks materials; static catalog.json unread"
+        }
+      ],
+      "reproduction": "GET /catalog and inspect fields",
+      "fix_estimate": "small"
+    },
+    {
+      "id": "F-N4-02",
+      "title": "dist under git: 744 files/16.6MB, history 26-29MB, drift mechanism behind F-002",
+      "area": "cleanup",
+      "severity": "Medium",
+      "confidence": "confirmed",
+      "component": "web-catalog/dist, admin-webapp/dist",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "tmp/audit-2026-10-18/n4/dist-stats.txt",
+          "observed": "counts and bytes"
+        }
+      ],
+      "reproduction": "git ls-files web-catalog/dist | measure",
+      "fix_estimate": "medium"
+    },
+    {
+      "id": "F-N4-03",
+      "title": "docs contradict reality (non-git claim, Supabase plans as fact, missing run_job_worker.py)",
+      "area": "documentation",
+      "severity": "Medium",
+      "confidence": "confirmed",
+      "component": "docs/",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "tmp/audit-2026-10-18/n4-cleanup.md",
+          "observed": "per-doc verification"
+        }
+      ],
+      "reproduction": "read n4-cleanup.md",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-004",
+      "title": "Only paid order predates receipt logic — no payment_receipts row (historical, not current bug)",
+      "area": "billing",
+      "severity": "Low",
+      "confidence": "confirmed",
+      "component": "prod D1 orders/payment_receipts",
+      "evidence": [
+        {
+          "type": "db",
+          "ref": "tmp/audit-2026-10-18/01-schema.txt",
+          "observed": "receipts=0, paid=1 (2026-08-20, before 31.08 deploy)"
+        }
+      ],
+      "reproduction": "SELECT COUNT(*) FROM payment_receipts",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-006",
+      "title": "Duplicate migration number 0007 (both applied; order is lexicographic)",
+      "area": "data",
+      "severity": "Low",
+      "confidence": "confirmed",
+      "component": "cloudflare-worker/migrations/",
+      "evidence": [
+        {
+          "type": "db",
+          "ref": "tmp/audit-2026-10-18/migrations-applied.txt",
+          "observed": "both rows in d1_migrations, second applied after 0012"
+        }
+      ],
+      "reproduction": "SELECT name FROM d1_migrations",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-008",
+      "title": "Admin panel shows admin_users roles while gate checks users.role — two truths",
+      "area": "admin",
+      "severity": "Low",
+      "confidence": "confirmed",
+      "component": "cloudflare-worker/src/index.js:517,586-588",
+      "evidence": [
+        {
+          "type": "db",
+          "ref": "tmp/audit-2026-10-18/01-schema.txt",
+          "observed": "admin_users 29 rows w/ russian roles vs users all user"
+        }
+      ],
+      "reproduction": "compare /admin/users output vs gate",
+      "fix_estimate": "small"
+    },
+    {
+      "id": "F-010",
+      "title": "Malformed base64 in Authorization -> unhandled atob -> 500",
+      "area": "worker",
+      "severity": "Low",
+      "confidence": "confirmed",
+      "component": "cloudflare-worker/src/index.js:488",
+      "evidence": [
+        {
+          "type": "http",
+          "ref": "tmp/audit-2026-10-18/02-live-probes.json",
+          "observed": "malformed-auth-me: 500 on prod"
+        }
+      ],
+      "reproduction": "GET /me/account with Authorization: Bearer aaa.!!!!",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-012",
+      "title": "Webhook rate limit 30/h counts all events per YooKassa IP",
+      "area": "billing",
+      "severity": "Low",
+      "confidence": "confirmed",
+      "component": "cloudflare-worker/src/index.js:91",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "cloudflare-worker/src/index.js:91",
+          "observed": "enforceRateLimit before event filter"
+        }
+      ],
+      "reproduction": "read code",
+      "fix_estimate": "small"
+    },
+    {
+      "id": "F-013",
+      "title": "orders ORDER BY created_at scans (no index); fine at 13 rows",
+      "area": "performance",
+      "severity": "Low",
+      "confidence": "confirmed",
+      "component": "cloudflare-worker/src/index.js:653",
+      "evidence": [
+        {
+          "type": "db",
+          "ref": "tmp/audit-2026-10-18/01-schema.txt",
+          "observed": "EQP: SCAN orders + TEMP B-TREE"
+        }
+      ],
+      "reproduction": "EXPLAIN QUERY PLAN",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-015",
+      "title": "analytics_events/critical_event_alerts never cleaned by cron",
+      "area": "operations",
+      "severity": "Low",
+      "confidence": "confirmed",
+      "component": "cloudflare-worker/src/index.js:859-877",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "index.js cron",
+          "observed": "only request_rate_limits cleaned"
+        }
+      ],
+      "reproduction": "read cron",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-016",
+      "title": "D1 error text leaks to /payments response body (table/index names)",
+      "area": "security",
+      "severity": "Low",
+      "confidence": "confirmed",
+      "component": "cloudflare-worker/src/index.js:802-804",
+      "evidence": [
+        {
+          "type": "test",
+          "ref": "tmp/audit-2026-10-18/repro/billing-results.json",
+          "observed": "P6 unique_conflict_error_text: \"UNIQUE constraint failed: orders.user_id, ...\""
+        }
+      ],
+      "reproduction": "race two POST /payments same product",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-019",
+      "title": "Garbage JSON body throws 500 on multiple routes; catalog sync dies on bad colors/decor JSON",
+      "area": "worker",
+      "severity": "Low",
+      "confidence": "confirmed",
+      "component": "cloudflare-worker/src/index.js:717,793,524,580",
+      "evidence": [
+        {
+          "type": "test",
+          "ref": "tmp/audit-2026-10-18/repro/routes-sweep.json",
+          "observed": "VAL-events-no-json THREW; VAL-public-sync-bad-colors-json THREW"
+        }
+      ],
+      "reproduction": "routes-sweep.mjs",
+      "fix_estimate": "small"
+    },
+    {
+      "id": "F-020",
+      "title": "User preferences injected into AI prompt unsanitized (prompt injection; effect limited to image)",
+      "area": "security",
+      "severity": "Low",
+      "confidence": "probable",
+      "component": "cloudflare-worker/src/index.js:419",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "index.js:419",
+          "observed": "string concat into prompt"
+        }
+      ],
+      "reproduction": "read code",
+      "fix_estimate": "small"
+    },
+    {
+      "id": "F-022",
+      "title": "Supervisor: child output not redacted; infinite restart loop without cap",
+      "area": "operations",
+      "severity": "Low",
+      "confidence": "confirmed",
+      "component": "tools/start_four_bots.py:63-72,106-114",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "tools/start_four_bots.py",
+          "observed": "Popen inherits stdout; restart every 5s unbounded"
+        }
+      ],
+      "reproduction": "read code",
+      "fix_estimate": "small"
+    },
+    {
+      "id": "F-025",
+      "title": "generation_keyboard ignores trial_available param; button shown from local balance while launch checks remote",
+      "area": "bots",
+      "severity": "Low",
+      "confidence": "confirmed",
+      "component": "app/bot.py:464-472",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "app/bot.py:464",
+          "observed": "param unused; can_generate from billing().available()"
+        }
+      ],
+      "reproduction": "read function",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-N2-03",
+      "title": "Payment-success notice never shown (missing .intro selector; returnUrl domain differs from bot link)",
+      "area": "showcase",
+      "severity": "Low",
+      "confidence": "confirmed",
+      "component": "web-catalog/app.js, cloudflare-worker/src/index.js:798",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "tmp/audit-2026-10-18/n2-site.md",
+          "observed": "selector mismatch + workers.dev returnUrl vs pages.dev web_app"
+        }
+      ],
+      "reproduction": "n2-site.md",
+      "fix_estimate": "small"
+    },
+    {
+      "id": "F-N2-04",
+      "title": "Dead favorites heart button in topbar (#favoritesTop has no handler)",
+      "area": "showcase",
+      "severity": "Low",
+      "confidence": "confirmed",
+      "component": "web-catalog/app.js",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "tmp/audit-2026-10-18/n2-site.md",
+          "observed": "no listener"
+        }
+      ],
+      "reproduction": "grep favoritesTop",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-N2-05",
+      "title": "dist/ binary build in git with untracked sources (db, photos) — not reproducible from clone",
+      "area": "cleanup",
+      "severity": "Low",
+      "confidence": "confirmed",
+      "component": "web-catalog/dist",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "tmp/audit-2026-10-18/n2-site.md",
+          "observed": "744 files, sources ignored"
+        }
+      ],
+      "reproduction": "git ls-files vs .gitignore",
+      "fix_estimate": "medium"
+    },
+    {
+      "id": "F-N4-04",
+      "title": "Price catalog duplicated PRODUCTS <-> PACKAGES/SUBSCRIPTIONS (values match today, no sync mechanism)",
+      "area": "cleanup",
+      "severity": "Low",
+      "confidence": "confirmed",
+      "component": "cloudflare-worker/src/index.js:27, app/billing.py:11",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "tmp/audit-2026-10-18/n4-cleanup.md",
+          "observed": "6 tariffs compared pairwise"
+        }
+      ],
+      "reproduction": "read both",
+      "fix_estimate": "small"
+    },
+    {
+      "id": "F-N4-05",
+      "title": "channel.html 158KB t.me dump tracked since initial commit; unused",
+      "area": "cleanup",
+      "severity": "Low",
+      "confidence": "confirmed",
+      "component": "channel.html",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "tmp/audit-2026-10-18/n4-cleanup.md",
+          "observed": "telesco.pe CDN links, not secrets"
+        }
+      ],
+      "reproduction": "read head",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-N4-06",
+      "title": "Migration 0004 name misleading (robokassa_orders rebuilds orders; Robokassa unused); Serena memory false",
+      "area": "documentation",
+      "severity": "Low",
+      "confidence": "confirmed",
+      "component": "cloudflare-worker/migrations/0004_robokassa_orders.sql",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "tmp/audit-2026-10-18/n4-cleanup.md",
+          "observed": "grep robokassa worker: 0 hits"
+        }
+      ],
+      "reproduction": "grep -ri robokassa cloudflare-worker/src",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-N4-11",
+      "title": "web-catalog/live-catalog.json 110KB tracked, read by nobody",
+      "area": "cleanup",
+      "severity": "Low",
+      "confidence": "confirmed",
+      "component": "web-catalog/live-catalog.json",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "tmp/audit-2026-10-18/n4-cleanup.md",
+          "observed": "build_catalog.py reads DB directly"
+        }
+      ],
+      "reproduction": "grep live-catalog",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-N3-07",
+      "title": "wrangler [vars] YOOKASSA_SUCCESS/FAIL_URL unused; returnUrl hardcoded",
+      "area": "config",
+      "severity": "Low",
+      "confidence": "confirmed",
+      "component": "cloudflare-worker/wrangler.toml:12-13, index.js:798",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "tmp/audit-2026-10-18/n3-tests.md",
+          "observed": "env reads absent"
+        }
+      ],
+      "reproduction": "grep YOOKASSA_ src/",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-N5-02",
+      "title": "No security headers on admin static (CSP/XFO/nosniff absent)",
+      "area": "admin",
+      "severity": "Low",
+      "confidence": "confirmed",
+      "component": "admin-webapp/",
+      "evidence": [
+        {
+          "type": "http",
+          "ref": "tmp/audit-2026-10-18/n5/prod-fetch-report.json",
+          "observed": "headers dump"
+        }
+      ],
+      "reproduction": "curl -I admin",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-N2-06",
+      "title": "_headers does not cache /images/*: 15MB webp revalidated every visit",
+      "area": "performance",
+      "severity": "Info",
+      "confidence": "confirmed",
+      "component": "web-catalog/_headers",
+      "evidence": [
+        {
+          "type": "http",
+          "ref": "tmp/audit-2026-10-18/n2-site.md",
+          "observed": "cache-control must-revalidate"
+        }
+      ],
+      "reproduction": "curl -I image",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-N1-01",
+      "title": "ANY user can run /requests in moderator bots: applicant videos, names, IDs and support texts leak",
+      "area": "bots",
+      "severity": "Critical",
+      "confidence": "confirmed",
+      "component": "app/review_bots.py:132-147,189-199,287-289,304-306",
+      "evidence": [
+        {
+          "type": "test",
+          "ref": "tmp/audit-2026-10-18/n1/probe3-out.txt",
+          "observed": "non-moderator id=999 received send_video_note + send_message with (@victim_user, ID 42424242) and support text"
+        },
+        {
+          "type": "code",
+          "ref": "app/review_bots.py:288",
+          "observed": "CommandHandler(\"requests\", list_master_requests) registered without permission guard; guard only in master_start/support_start"
+        }
+      ],
+      "reproduction": "node-less: read review_bots.py registration vs list_* bodies; probe3 rerun: python tmp/audit-2026-10-18/n1/probe3_requests_no_permission.py",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-N1-02",
+      "title": "Generation button gated by local ledger while access lives in worker D1: site buyers cannot start generation in bot",
+      "area": "bots",
+      "severity": "High",
+      "confidence": "confirmed",
+      "component": "app/bot.py:1227,1255,1304 vs 1136-1144",
+      "evidence": [
+        {
+          "type": "test",
+          "ref": "tmp/audit-2026-10-18/n1/probe8-out.txt",
+          "observed": "billing().available()==0 for site buyer -> keyboard without run button"
+        }
+      ],
+      "reproduction": "probe8_local_ledger_gate.py",
+      "fix_estimate": "small",
+      "related": [
+        "F-024",
+        "F-025"
+      ]
+    },
+    {
+      "id": "F-N1-03",
+      "title": "Role changes from admin webapp never reach site: token signed for target user -> 401 -> silently marked applied",
+      "area": "bots",
+      "severity": "High",
+      "confidence": "confirmed",
+      "component": "app/bot.py:208-228,123-131; app/remote_favorites.py:56-59",
+      "evidence": [
+        {
+          "type": "test",
+          "ref": "tmp/audit-2026-10-18/n1/probe4-out.txt",
+          "observed": "set_role without actor_id signs token as target user; worker owner gate rejects"
+        },
+        {
+          "type": "db",
+          "ref": "tmp/audit-2026-10-18/admin-roles.txt",
+          "observed": "prod: admin_users has 1 master, users.role has 0 masters (all 21 user)"
+        }
+      ],
+      "reproduction": "probe4_set_role_actor.py + prod SELECT role,COUNT(*) FROM admin_users/users",
+      "fix_estimate": "trivial",
+      "related": [
+        "F-007",
+        "F-008"
+      ]
+    },
+    {
+      "id": "F-N1-04",
+      "title": "/grant_package writes only local ledger (unlike /grant_subscription): granted package does not unlock generation",
+      "area": "bots",
+      "severity": "Medium",
+      "confidence": "confirmed",
+      "component": "app/bot.py (grant handlers)",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "tmp/audit-2026-10-18/n1-bots.md",
+          "observed": "grant_subscription calls remote.grant_manual; grant_package does not"
+        }
+      ],
+      "reproduction": "read grant handlers in bot.py",
+      "fix_estimate": "small"
+    },
+    {
+      "id": "F-N1-05",
+      "title": "Support text near 4096 chars: moderator notification fails, user gets success — request lost silently",
+      "area": "bots",
+      "severity": "Medium",
+      "confidence": "confirmed",
+      "component": "app/access.py / bot.py support notify path",
+      "evidence": [
+        {
+          "type": "test",
+          "ref": "tmp/audit-2026-10-18/n1-bots.md",
+          "observed": "PTB message limit constant vs text length"
+        }
+      ],
+      "reproduction": "n1-bots.md finding section",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-N1-06",
+      "title": "AI-rejected photo (rejected=1) unhandled: TypeError, silence to user, file left on disk",
+      "area": "bots",
+      "severity": "Medium",
+      "confidence": "confirmed",
+      "component": "app/bot.py receive_upload",
+      "evidence": [
+        {
+          "type": "test",
+          "ref": "tmp/audit-2026-10-18/n1/probe6-7-out.txt",
+          "observed": "probe7: rejected branch raises"
+        }
+      ],
+      "reproduction": "probe6_7_caption_rejected.py",
+      "fix_estimate": "small"
+    },
+    {
+      "id": "F-N1-07",
+      "title": "Card caption not truncated: description >1024 -> BadRequest -> card invisible to everyone",
+      "area": "bots",
+      "severity": "Medium",
+      "confidence": "confirmed",
+      "component": "app/bot.py card rendering",
+      "evidence": [
+        {
+          "type": "test",
+          "ref": "tmp/audit-2026-10-18/n1/probe6-7-out.txt",
+          "observed": "probe6: 1627-char description raises BadRequest"
+        }
+      ],
+      "reproduction": "probe6_7_caption_rejected.py",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-N1-08",
+      "title": "Bot catalog/favorites have no fallback: worker down -> RuntimeError -> catalog fully unavailable in bot",
+      "area": "bots",
+      "severity": "Medium",
+      "confidence": "confirmed",
+      "component": "app/bot.py:134-150",
+      "evidence": [
+        {
+          "type": "test",
+          "ref": "tmp/audit-2026-10-18/n1/probe10-out.txt",
+          "observed": "RuntimeError propagates instead of local fallback"
+        }
+      ],
+      "reproduction": "probe10_favorites_no_fallback.py",
+      "fix_estimate": "small"
+    },
+    {
+      "id": "F-N1-09",
+      "title": "style/shape fields not markdown-escaped in card captions (other fields are)",
+      "area": "bots",
+      "severity": "Low",
+      "confidence": "confirmed",
+      "component": "app/bot.py format_design",
+      "evidence": [
+        {
+          "type": "test",
+          "ref": "tmp/audit-2026-10-18/n1/probe1-out.txt",
+          "observed": "probe1/probe2: unescaped values break MARKDOWN parse"
+        }
+      ],
+      "reproduction": "probe1_format_design.py",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-N1-11",
+      "title": "Local SQLite: FK cascades off (orphan favorites), no UNIQUE on image_path, public sync will hit worker 500-card cap at current 245",
+      "area": "bots",
+      "severity": "Low",
+      "confidence": "confirmed",
+      "component": "app/access.py, app/catalog.py",
+      "evidence": [
+        {
+          "type": "test",
+          "ref": "tmp/audit-2026-10-18/n1/probe5-out.txt",
+          "observed": "sqlite locks probe; PRAGMA foreign_keys default off"
+        },
+        {
+          "type": "test",
+          "ref": "tmp/audit-2026-10-18/n1/probe9-out.txt",
+          "observed": "sync cap probe: 245 designs x2 kinds -> 490 near cap 500"
+        }
+      ],
+      "reproduction": "probe5_sqlite_locks.py, probe9_public_sync_cap.py",
+      "fix_estimate": "small",
+      "related": [
+        "F-028"
+      ]
+    },
+    {
+      "id": "F-N1-12",
+      "title": "Double query.answer() in review bots swallows error text",
+      "area": "bots",
+      "severity": "Info",
+      "confidence": "confirmed",
+      "component": "app/review_bots.py:150-157",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "app/review_bots.py:152",
+          "observed": "answer() before try, second answer(str(error)) ignored by Telegram"
+        }
+      ],
+      "reproduction": "read code",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-N1-13",
+      "title": "receipt_bot mark_sent AFTER delivery: duplicate receipt window on retry",
+      "area": "bots",
+      "severity": "Info",
+      "confidence": "confirmed",
+      "component": "app/receipt_bot.py",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "tmp/audit-2026-10-18/n1-bots.md",
+          "observed": "delivery then mark_sent; crash between -> resend"
+        }
+      ],
+      "reproduction": "read receipt flow",
+      "fix_estimate": "small"
+    },
+    {
+      "id": "F-N1-15",
+      "title": "_download_image: provider URL fetched without size/scheme limits",
+      "area": "bots",
+      "severity": "Info",
+      "confidence": "confirmed",
+      "component": "app/generator.py",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "tmp/audit-2026-10-18/n1-bots.md",
+          "observed": "no max bytes / scheme whitelist; URL source is AI provider, not user"
+        }
+      ],
+      "reproduction": "read _download_image",
+      "fix_estimate": "small"
+    },
+    {
+      "id": "F-N1-16",
+      "title": "busy_timeout 5s (access/catalog) vs 30s (billing) under concurrent writes",
+      "area": "bots",
+      "severity": "Info",
+      "confidence": "confirmed",
+      "component": "app/access.py, app/catalog.py vs app/billing.py:46",
+      "evidence": [
+        {
+          "type": "test",
+          "ref": "tmp/audit-2026-10-18/n1/probe5-out.txt",
+          "observed": "lock contention probe"
+        }
+      ],
+      "reproduction": "probe5_sqlite_locks.py",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-027",
+      "title": "Bot stores user reference photos and AI outputs indefinitely; privacy text promises otherwise",
+      "area": "data",
+      "severity": "Medium",
+      "confidence": "confirmed",
+      "component": "app/bot.py:49-50,1229-1238,1298,1306-1308",
+      "evidence": [
+        {
+          "type": "log",
+          "ref": "tmp/audit-2026-10-18/journal.md",
+          "observed": "data/moodboards=40 files, data/generations=41, master_requests=7; no cleanup after successful generation"
+        },
+        {
+          "type": "code",
+          "ref": "tmp/audit-2026-10-18/privacy-extract.txt",
+          "observed": "privacy.html: images not stored after result — true for site, false for bot channel"
+        }
+      ],
+      "reproduction": "count files in data/moodboards, data/generations; grep unlink app/bot.py",
+      "fix_estimate": "small"
+    },
+    {
+      "id": "F-N5-03",
+      "title": "initData 900s lifetime: admin panel stalls after 15 min open",
+      "area": "admin",
+      "severity": "Info",
+      "confidence": "confirmed",
+      "component": "admin-webapp/app.js, index.js:21",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "tmp/audit-2026-10-18/n5-admin.md",
+          "observed": "no refresh path"
+        }
+      ],
+      "reproduction": "open panel >15min",
+      "fix_estimate": "small"
+    },
+    {
+      "id": "F-028",
+      "title": "Empty public-catalog/sync wipes storefront catalog; no empty-snapshot guard",
+      "area": "worker",
+      "severity": "Medium",
+      "confidence": "confirmed",
+      "component": "cloudflare-worker/src/index.js:521-538, app/bot.py:282-293",
+      "evidence": [
+        {
+          "type": "test",
+          "ref": "tmp/audit-2026-10-18/repro/sync-wipe.json",
+          "observed": "before=3 -> sync([]) -> 200 ok count=0 -> after=0; admin-catalog sync rejects empty (400)"
+        }
+      ],
+      "reproduction": "node tmp/audit-2026-10-18/repro/sync-wipe.mjs",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-014",
+      "title": "Public /catalog?kind=masters exposes masters catalog without auth (by design?)",
+      "area": "worker",
+      "severity": "Info",
+      "confidence": "confirmed",
+      "component": "cloudflare-worker/src/index.js:508-512",
+      "evidence": [
+        {
+          "type": "http",
+          "ref": "tmp/audit-2026-10-18/02-live-probes.json",
+          "observed": "catalog-masters-public: 200"
+        }
+      ],
+      "reproduction": "GET /catalog?kind=masters",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-023",
+      "title": "No protection against double bot launch (local + Render would split updates)",
+      "area": "operations",
+      "severity": "Info",
+      "confidence": "confirmed",
+      "component": "tools/start_four_bots.py",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "tools/start_four_bots.py",
+          "observed": "no getWebhookInfo/409 handling at startup"
+        }
+      ],
+      "reproduction": "read code",
+      "fix_estimate": "small"
+    },
+    {
+      "id": "F-026",
+      "title": "Bot-worker HMAC token: 60s replay window, signature covers payload only (server-to-server, TLS)",
+      "area": "security",
+      "severity": "Info",
+      "confidence": "confirmed",
+      "component": "app/remote_billing.py:16-19",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "app/remote_billing.py",
+          "observed": "exp=now+60, HMAC over payload"
+        }
+      ],
+      "reproduction": "read code",
+      "fix_estimate": "small"
+    },
+    {
+      "id": "F-N4-07",
+      "title": "0014_remove_collections: no orphan references remain",
+      "area": "cleanup",
+      "severity": "Info",
+      "confidence": "confirmed",
+      "component": "migrations/0014",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "tmp/audit-2026-10-18/n4-cleanup.md",
+          "observed": "grep collections: stdlib+test only"
+        }
+      ],
+      "reproduction": "grep -r collections app/ cloudflare-worker/src",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-N4-08",
+      "title": "No secret leaks in git history (1199 blobs scanned, .env never committed)",
+      "area": "security",
+      "severity": "Info",
+      "confidence": "confirmed",
+      "component": "git history",
+      "evidence": [
+        {
+          "type": "log",
+          "ref": "tmp/audit-2026-10-18/n4/hist-secrets.txt",
+          "observed": "0 hits across 5 masks"
+        }
+      ],
+      "reproduction": "n4/hist_secrets.py",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-N4-09",
+      "title": "Personal data confined to gitignored data/*.db; logs contain no tokens/ids",
+      "area": "data",
+      "severity": "Info",
+      "confidence": "probable",
+      "component": "data/, logs_four_bots.log",
+      "evidence": [
+        {
+          "type": "log",
+          "ref": "tmp/audit-2026-10-18/n4/pii-grep.txt",
+          "observed": "table names only; values not read"
+        }
+      ],
+      "reproduction": "n4/pii_grep.py",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-N5-04",
+      "title": "Admin XSS checked clean: innerHTML only with escapeHtml/Number",
+      "area": "admin",
+      "severity": "Info",
+      "confidence": "confirmed",
+      "component": "admin-webapp/app.js:53,79",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "tmp/audit-2026-10-18/n5-admin.md",
+          "observed": "line-by-line"
+        }
+      ],
+      "reproduction": "read app.js",
+      "fix_estimate": "trivial"
+    },
+    {
+      "id": "F-N2-xss-clean",
+      "title": "Storefront XSS checked clean: no innerHTML, CSP without unsafe-inline for scripts",
+      "area": "showcase",
+      "severity": "Info",
+      "confidence": "confirmed",
+      "component": "web-catalog/app.js",
+      "evidence": [
+        {
+          "type": "code",
+          "ref": "tmp/audit-2026-10-18/n2-site.md",
+          "observed": "textContent/createElement only; live CSP header verified"
+        }
+      ],
+      "reproduction": "grep innerHTML web-catalog/",
+      "fix_estimate": "trivial"
+    }
+  ],
+  "route_matrix": [
+    {
+      "method": "OPTIONS",
+      "path": "*",
+      "auth": "none",
+      "ownership_check": "none",
+      "idor_tested": false,
+      "result": "pass"
+    },
+    {
+      "method": "GET",
+      "path": "/catalog",
+      "auth": "none",
+      "ownership_check": "n/a (public by design; kind=masters public -> F-014)",
+      "idor_tested": true,
+      "result": "pass"
+    },
+    {
+      "method": "POST",
+      "path": "/webhooks/yookassa",
+      "auth": "provider re-fetch",
+      "ownership_check": "metadata.order_id match",
+      "idor_tested": true,
+      "result": "fail (F-017 broken SQL; F-011 refunded ignored)"
+    },
+    {
+      "method": "POST",
+      "path": "/internal/public-catalog/sync",
+      "auth": "bot HMAC + owner",
+      "ownership_check": "owner-only",
+      "idor_tested": true,
+      "result": "pass (401 non-owner; F-019 on bad colors JSON)"
+    },
+    {
+      "method": "POST",
+      "path": "/internal/admin-users/sync",
+      "auth": "bot HMAC + owner",
+      "ownership_check": "owner-only",
+      "idor_tested": true,
+      "result": "pass"
+    },
+    {
+      "method": "GET",
+      "path": "/internal/support-requests",
+      "auth": "bot HMAC + owner",
+      "ownership_check": "owner-only",
+      "idor_tested": true,
+      "result": "pass"
+    },
+    {
+      "method": "POST",
+      "path": "/internal/support-requests/:id/complete",
+      "auth": "bot HMAC + owner",
+      "ownership_check": "owner-only",
+      "idor_tested": false,
+      "result": "pass (code review)"
+    },
+    {
+      "method": "GET",
+      "path": "/internal/admin-users/operations",
+      "auth": "bot HMAC + owner",
+      "ownership_check": "owner-only",
+      "idor_tested": false,
+      "result": "pass (code review)"
+    },
+    {
+      "method": "POST",
+      "path": "/internal/admin-users/operations/:id/complete",
+      "auth": "bot HMAC + owner",
+      "ownership_check": "owner-only",
+      "idor_tested": false,
+      "result": "pass (code review)"
+    },
+    {
+      "method": "PATCH",
+      "path": "/admin/users/:telegram_id",
+      "auth": "owner|admin-role (F-007 dead branch)",
+      "ownership_check": "prefix gate",
+      "idor_tested": true,
+      "result": "pass"
+    },
+    {
+      "method": "GET",
+      "path": "/admin/users",
+      "auth": "owner|admin-role",
+      "ownership_check": "prefix gate",
+      "idor_tested": true,
+      "result": "pass"
+    },
+    {
+      "method": "GET",
+      "path": "/admin/overview",
+      "auth": "owner|admin-role",
+      "ownership_check": "prefix gate",
+      "idor_tested": true,
+      "result": "pass"
+    },
+    {
+      "method": "POST",
+      "path": "/internal/admin-catalog/sync",
+      "auth": "bot HMAC + owner",
+      "ownership_check": "owner-only",
+      "idor_tested": true,
+      "result": "pass"
+    },
+    {
+      "method": "GET",
+      "path": "/admin/catalog/:id",
+      "auth": "owner|admin-role",
+      "ownership_check": "prefix gate",
+      "idor_tested": true,
+      "result": "pass"
+    },
+    {
+      "method": "DELETE",
+      "path": "/internal/admin-catalog/:id",
+      "auth": "bot HMAC + owner",
+      "ownership_check": "owner-only",
+      "idor_tested": true,
+      "result": "pass"
+    },
+    {
+      "method": "PATCH|DELETE",
+      "path": "/admin/catalog/:id",
+      "auth": "owner|admin-role",
+      "ownership_check": "prefix gate",
+      "idor_tested": true,
+      "result": "pass (CORS lacks DELETE -> F-009)"
+    },
+    {
+      "method": "GET",
+      "path": "/internal/admin-catalog/operations",
+      "auth": "bot HMAC + owner",
+      "ownership_check": "owner-only",
+      "idor_tested": false,
+      "result": "pass"
+    },
+    {
+      "method": "POST",
+      "path": "/internal/admin-catalog/operations/:id/complete",
+      "auth": "bot HMAC + owner",
+      "ownership_check": "owner-only",
+      "idor_tested": false,
+      "result": "pass (code review)"
+    },
+    {
+      "method": "GET",
+      "path": "/admin/payments",
+      "auth": "owner|admin-role",
+      "ownership_check": "prefix gate",
+      "idor_tested": true,
+      "result": "pass"
+    },
+    {
+      "method": "GET",
+      "path": "/me/account",
+      "auth": "user",
+      "ownership_check": "sql-where user_id",
+      "idor_tested": true,
+      "result": "pass"
+    },
+    {
+      "method": "GET",
+      "path": "/internal/me/generation-access",
+      "auth": "user",
+      "ownership_check": "sql-where",
+      "idor_tested": true,
+      "result": "pass"
+    },
+    {
+      "method": "POST",
+      "path": "/internal/me/generation-access",
+      "auth": "user",
+      "ownership_check": "sql-where + rate limits",
+      "idor_tested": true,
+      "result": "pass"
+    },
+    {
+      "method": "POST",
+      "path": "/internal/me/generation-access/:id/complete",
+      "auth": "user",
+      "ownership_check": "sql-where id+user_id",
+      "idor_tested": true,
+      "result": "pass (own 200, foreign 409)"
+    },
+    {
+      "method": "POST",
+      "path": "/internal/me/generation-access/:id/refund",
+      "auth": "bot HMAC only",
+      "ownership_check": "sql-where user_id",
+      "idor_tested": true,
+      "result": "fail (F-005 double-credit race)"
+    },
+    {
+      "method": "POST",
+      "path": "/me/events",
+      "auth": "user",
+      "ownership_check": "own id",
+      "idor_tested": true,
+      "result": "pass (F-019 garbage body)"
+    },
+    {
+      "method": "GET",
+      "path": "/me/favorites",
+      "auth": "user",
+      "ownership_check": "sql-where",
+      "idor_tested": true,
+      "result": "pass"
+    },
+    {
+      "method": "POST",
+      "path": "/me/favorites/:designId",
+      "auth": "user",
+      "ownership_check": "sql-where",
+      "idor_tested": true,
+      "result": "pass"
+    },
+    {
+      "method": "POST",
+      "path": "/me/support",
+      "auth": "user",
+      "ownership_check": "own telegram_id",
+      "idor_tested": true,
+      "result": "pass"
+    },
+    {
+      "method": "POST",
+      "path": "/me/trial",
+      "auth": "user",
+      "ownership_check": "NOT EXISTS own",
+      "idor_tested": true,
+      "result": "pass"
+    },
+    {
+      "method": "POST",
+      "path": "/me/generations",
+      "auth": "user",
+      "ownership_check": "sql-where + limits",
+      "idor_tested": false,
+      "result": "pass (code review; AI keys required for live)"
+    },
+    {
+      "method": "POST",
+      "path": "/payments",
+      "auth": "user",
+      "ownership_check": "own telegram_id",
+      "idor_tested": true,
+      "result": "pass (F-016/F-018/F-019 noted)"
+    },
+    {
+      "method": "POST",
+      "path": "/internal/user-role",
+      "auth": "bot HMAC + owner",
+      "ownership_check": "owner-only",
+      "idor_tested": true,
+      "result": "pass"
+    },
+    {
+      "method": "POST",
+      "path": "/internal/generation-entitlement",
+      "auth": "bot HMAC + owner",
+      "ownership_check": "owner-only",
+      "idor_tested": true,
+      "result": "pass"
+    },
+    {
+      "method": "GET",
+      "path": "/internal/receipts/:orderId",
+      "auth": "bot HMAC + owner",
+      "ownership_check": "owner-only",
+      "idor_tested": true,
+      "result": "pass"
+    },
+    {
+      "method": "POST",
+      "path": "/internal/receipts/:orderId",
+      "auth": "bot HMAC + owner",
+      "ownership_check": "owner-only",
+      "idor_tested": false,
+      "result": "pass (code review)"
+    }
+  ],
+  "money_paths": [
+    {
+      "path": "site: checkout -> YooKassa webhook -> entitlement",
+      "idempotent": true,
+      "duplicate_safe": true,
+      "amount_checked": true,
+      "result": "fail (F-017 broken SQL in prod since 19.09; logic correct after 2-char fix — P1..P2b)"
+    },
+    {
+      "path": "site: generation consume -> refund on failure",
+      "idempotent": false,
+      "duplicate_safe": false,
+      "amount_checked": true,
+      "result": "fail (F-005 race double credit; P4)"
+    },
+    {
+      "path": "cron: stuck generation expiry -> credit return",
+      "idempotent": true,
+      "duplicate_safe": true,
+      "amount_checked": true,
+      "result": "pass (P5)"
+    },
+    {
+      "path": "bot: Telegram Stars -> local ledger -> access",
+      "idempotent": true,
+      "duplicate_safe": true,
+      "amount_checked": true,
+      "result": "fail (F-024 dead UI path; grants not honored by access check)"
+    },
+    {
+      "path": "subscription daily allowance refill",
+      "idempotent": true,
+      "duplicate_safe": true,
+      "amount_checked": true,
+      "result": "pass (P7)"
+    },
+    {
+      "path": "trial one-shot",
+      "idempotent": true,
+      "duplicate_safe": true,
+      "amount_checked": true,
+      "result": "pass (P8)"
+    }
+  ],
+  "screen_matrix": [
+    {
+      "screen": "catalog",
+      "state": "many",
+      "viewport": 1281,
+      "result": "pass",
+      "artifact": "tmp/audit-2026-10-18/06-ui.md"
+    },
+    {
+      "screen": "catalog (loading, telegram.org unreachable)",
+      "state": "loading",
+      "viewport": 1281,
+      "result": "fail",
+      "artifact": "tmp/audit-2026-10-18/06-ui.md (F-021: 10s blank with Найдено: 0)"
+    },
+    {
+      "screen": "design dialog",
+      "state": "one",
+      "viewport": 1281,
+      "result": "pass",
+      "artifact": "tmp/audit-2026-10-18/06-ui.md"
+    },
+    {
+      "screen": "favorites (unauthenticated)",
+      "state": "one",
+      "viewport": 1281,
+      "result": "pass",
+      "artifact": "tmp/audit-2026-10-18/06-ui.md"
+    },
+    {
+      "screen": "admin (anonymous)",
+      "state": "error",
+      "viewport": 1296,
+      "result": "pass",
+      "artifact": "tmp/audit-2026-10-18/06-ui.md (Доступ запрещён)"
+    },
+    {
+      "screen": "catalog @390",
+      "state": "many",
+      "viewport": 390,
+      "result": "not-run",
+      "artifact": "M-05: browser MCP lacks device emulation; iframe blocked by frame-ancestors; static CSS check by N2"
+    }
+  ],
+  "bot_states": [
+    {
+      "bot": "client",
+      "getMe": "not-run (VPN off)",
+      "webhook": "unknown",
+      "pending_updates": null
+    },
+    {
+      "bot": "master",
+      "getMe": "not-run (VPN off)",
+      "webhook": "unknown",
+      "pending_updates": null
+    },
+    {
+      "bot": "support",
+      "getMe": "not-run (VPN off)",
+      "webhook": "unknown",
+      "pending_updates": null
+    },
+    {
+      "bot": "receipt",
+      "getMe": "not-run (VPN off)",
+      "webhook": "unknown",
+      "pending_updates": null
+    }
+  ],
+  "manual_checks": [
+    {
+      "id": "M-01",
+      "question": "Включить VPN (incy) и дать аудиту снять getMe/getWebhookInfo четырёх ботов, ИЛИ снять самому: curl https://api.telegram.org/bot<токен>/getWebhookInfo по каждому из 4 ботов и прислать url/pending_update_count/last_error_message",
+      "expected": "url пустой (polling), pending 0, ошибок нет",
+      "asked_at": "2026-10-18",
+      "answer": null,
+      "related_findings": [
+        "F-023"
+      ]
+    },
+    {
+      "id": "M-02",
+      "question": "Роль «администратор» на сайте: нужна или админка только для тебя? Сейчас назначение администратора через панель даёт права только в боте",
+      "expected": "решение",
+      "asked_at": "2026-10-18",
+      "answer": "РЕШЕНИЕ ОТЛОЖЕНО. Сейчас чинить только F-N1-03 (доставка роли мастер на сайт). Мёртвую ветку isAdmin не трогать.",
+      "related_findings": [
+        "F-007",
+        "F-008"
+      ]
+    },
+    {
+      "id": "M-03",
+      "question": "Возвраты через ЮKassa: делать автоматический отзыв доступа по событию payment.refunded или оставляем ручным?",
+      "expected": "решение",
+      "asked_at": "2026-10-18",
+      "answer": "ДА, автоматизировать. Илье нужно объяснить механику (как делается возврат в кабинете ЮKassa и что происходит в системе) перед/вместе с реализацией.",
+      "related_findings": [
+        "F-011"
+      ]
+    },
+    {
+      "id": "M-04",
+      "question": "Каталог «для мастеров» на сайте виден всем без авторизации — так задумано?",
+      "expected": "решение",
+      "asked_at": "2026-10-18",
+      "answer": "ДА, остаётся публичным (витрина).",
+      "related_findings": [
+        "F-014"
+      ]
+    },
+    {
+      "id": "M-05",
+      "question": "Прикликать витрину на телефоне (390px): каталог, карточка, избранное, профиль — аудит не смог эмулировать мобильную ширину",
+      "expected": "без горизонтального скролла, кнопки достижимы",
+      "asked_at": "2026-10-18",
+      "answer": null,
+      "related_findings": []
+    },
+    {
+      "id": "M-06",
+      "question": "Открыть админку из бота (кнопка «Управление») и проверить: вкладки Сегодня/Каталог/Пользователи/Платежи; удалить карточку (ожидание: сейчас НЕ удалится — F-009)",
+      "expected": "удаление падает молча (CORS) — подтверждение F-009",
+      "asked_at": "2026-10-18",
+      "answer": null,
+      "related_findings": [
+        "F-009",
+        "F-N5-03"
+      ]
+    },
+    {
+      "id": "M-07",
+      "question": "Telegram Stars-оплата в боте: снять мёртвые обработчики или доделать путь? И что делать с 4 пакетами + 1 подпиской в локальной базе (кто покупал, выдавать ли доступ)?",
+      "expected": "решение",
+      "asked_at": "2026-10-18",
+      "answer": "СНЯТЬ Stars-путь целиком: удалить обработчики invoice/Stars, гейты кнопок генерации перевести на remote-доступ (D1). Локальные гранты — сверить с владельцем, выдавать доступ через /internal/generation-entitlement.",
+      "related_findings": [
+        "F-024",
+        "F-025"
+      ]
+    },
+    {
+      "id": "M-10",
+      "question": "F-002/F-N2-02: витрина — доделывать фильтр «Материал» (поле materials в sync-пейлоаде воркера) и деплоить, или убрать фильтр и задеплоить как есть?",
+      "expected": "решение",
+      "asked_at": "2026-10-18",
+      "answer": "ДОДЕЛАТЬ materials и задеплоить (worker sync + public_catalog payload + пересборка витрины + Pages deploy).",
+      "related_findings": [
+        "F-002",
+        "F-N2-02"
+      ]
+    },
+    {
+      "id": "M-11",
+      "question": "F-017 и F-N1-01 (два Critical): чинить немедленно?",
+      "expected": "решение",
+      "asked_at": "2026-10-18",
+      "answer": "НЕ ЧИНИТЬ СЕЙЧАС. Илья сам скажет когда — фиксы будут в отдельной сессии. До его команды не править и не деплоить.",
+      "related_findings": [
+        "F-017",
+        "F-N1-01"
+      ]
+    },
+    {
+      "id": "M-08",
+      "question": "Живой прогон бота (по §5.2 промпта): /start, каталог, карточка, избранное, «Сгенерировать идеи» (ожидание: откажет без доступа — доступ только через сайт), поддержка. ВАЖНО: сейчас F-017 — покупка на сайте не подтвердится, генерацию с НОВЫМ пакетом не проверять до фикса",
+      "expected": "бот отвечает, каталог листается",
+      "asked_at": "2026-10-18",
+      "answer": null,
+      "related_findings": [
+        "F-017",
+        "F-024"
+      ]
+    },
+    {
+      "id": "M-09",
+      "question": "Фотографии каталога (photos/, 355 файлов): источник — свой контент или чужой канал? Есть ли права на публикацию на витрине?",
+      "expected": "решение/подтверждение прав",
+      "asked_at": "2026-10-18",
+      "answer": null,
+      "related_findings": [
+        "F-N2-07"
+      ]
+    }
+  ],
+  "coverage": {
+    "python_unittest": "156 tests OK (parent rerun 179.5s, N3 run 209.5s)",
+    "python_pytest_only": "6 tests invisible to gate (F-N3-02)",
+    "worker_vitest": "8 files / 77 tests passed (parent rerun 6.32s)",
+    "note": "coverage structural: money path tests exist but on non-executing fake (F-N3-04, proved by F-017 passing all gates), 11 routes untested (F-N3-05), remote_billing untested (F-N3-06); N1 added 10 offline probes of app/ logic"
+  },
+  "cleanup": {
+    "prod_baseline": {
+      "users": 21,
+      "orders": 13,
+      "entitlements": 5,
+      "generations": 22,
+      "payment_receipts": 0,
+      "webhook_events": 1,
+      "public_catalog": 245,
+      "website_support_requests": 2,
+      "analytics_events": 506,
+      "favorites": 16,
+      "admin_catalog": 246,
+      "admin_users": 29,
+      "admin_catalog_operations": 0,
+      "admin_user_operations": 1,
+      "request_rate_limits": 0,
+      "critical_event_alerts": 1,
+      "critical_alert_cooldowns": 0
+    },
+    "prod_final": {
+      "users": 21,
+      "orders": 13,
+      "entitlements": 5,
+      "generations": 22,
+      "payment_receipts": 0,
+      "webhook_events": 1,
+      "public_catalog": 245,
+      "website_support_requests": 2,
+      "analytics_events": 506,
+      "favorites": 16,
+      "admin_catalog": 246,
+      "admin_users": 29,
+      "admin_catalog_operations": 0,
+      "admin_user_operations": 1,
+      "request_rate_limits": 2,
+      "critical_event_alerts": 1,
+      "critical_alert_cooldowns": 0
+    },
+    "changed": true,
+    "changed_detail": "only request_rate_limits 0 -> 2: rows created by the worker rate-limiter itself during live webhook probes (scope=webhook, subject=env IP); self-expire via nightly cron (DELETE created_at < now-25h). All business tables identical."
+  },
+  "limitations": [
+    "Telegram Bot API недоступен из среды (VPN off): getMe/getWebhookInfo не выполнены",
+    "Живой прогон ботов запрещён правилами аудита (прод-боты на Render) — только чтение кода и локальные прогоны функций",
+    "Скриншоты браузера недоступны (окно не видимо) — замеры DOM вместо снимков",
+    "Мобильная ширина 390 не эмулируется браузер-MCP — M-05",
+    "Авторизованный прогон админки невозможен без initData владельца — M-06",
+    "Генерация изображений не прогонялась вживую (требует AI-ключи и деньги провайдера) — только валидация ссылок/лимитов по коду",
+    "wrangler dev --local не поднимался: внешние зависимости (Telegram/D1 remote) из среды не отвечают; вместо этого — harness на node:sqlite с миграциями в прод-порядке"
+  ],
+  "artifacts": [
+    "tmp/audit-2026-10-18/00-recon.json",
+    "tmp/audit-2026-10-18/baseline.json",
+    "tmp/audit-2026-10-18/01-schema.txt",
+    "tmp/audit-2026-10-18/01-db-probes.json",
+    "tmp/audit-2026-10-18/02-live-probes.json",
+    "tmp/audit-2026-10-18/02-routes.md",
+    "tmp/audit-2026-10-18/04-security.md",
+    "tmp/audit-2026-10-18/06-ui.md",
+    "tmp/audit-2026-10-18/07-tests.log",
+    "tmp/audit-2026-10-18/prod-worker-bundle.js",
+    "tmp/audit-2026-10-18/prod-bundle-check.json",
+    "tmp/audit-2026-10-18/repro/billing-harness.mjs",
+    "tmp/audit-2026-10-18/repro/billing-results.json",
+    "tmp/audit-2026-10-18/repro/routes-sweep.mjs",
+    "tmp/audit-2026-10-18/repro/routes-sweep.json",
+    "tmp/audit-2026-10-18/repro/p0-entitlement-insert.mjs",
+    "tmp/audit-2026-10-18/repro/local-db-counts.json",
+    "tmp/audit-2026-10-18/n2-site.md",
+    "tmp/audit-2026-10-18/n3-tests.md",
+    "tmp/audit-2026-10-18/n4-cleanup.md",
+    "tmp/audit-2026-10-18/n5-admin.md",
+    "tmp/audit-2026-10-18/journal.md"
+  ]
+}
