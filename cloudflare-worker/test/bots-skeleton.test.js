@@ -1,0 +1,188 @@
+// Фаза 2 миграции: grammY-скелет вебхуков четырёх ботов.
+// Bot API мокается локальным http-сервером через TG_API_ROOT — тесты не ходят
+// в интернет (api.telegram.org из среды недостижим, VPN выключен).
+import { createServer } from "node:http";
+import { describe, expect, it, beforeAll, afterAll, beforeEach } from "vitest";
+import worker from "../src/index.js";
+import { resetBotInfoCache, BOT_KINDS } from "../src/bots.js";
+import { createDb } from "./real-sql-harness.mjs";
+
+const TEST_BOT_INFO = { id: 1, is_bot: true, first_name: "test", username: "nailmood_test_bot", can_join_groups: true, can_read_all_group_messages: false, supports_inline_queries: false };
+
+let apiRoot;
+let server;
+let sent; // перехваченные вызовы Bot API
+
+const SECRETS = { main: "s-main", master: "s-master", support: "s-support", receipt: "s-receipt" };
+
+function envFor(db, extra = {}) {
+  return {
+    DB: db,
+    TG_TEST_MODE: "true",
+    TG_ADMIN_KEY: "admin-key",
+    TG_WEBHOOK_SECRETS: JSON.stringify(SECRETS),
+    TG_API_ROOT: apiRoot,
+    TEST_MAIN_BOT_TOKEN: "1000:TESTMAIN",
+    TEST_MASTER_BOT_TOKEN: "2000:TESTMASTER",
+    TEST_SUPPORT_BOT_TOKEN: "3000:TESTSUPPORT",
+    TEST_RECEIPT_BOT_TOKEN: "4000:TESTRECEIPT",
+    ...extra,
+  };
+}
+
+beforeAll(async () => {
+  server = createServer((req, res) => {
+    let body = "";
+    req.on("data", c => { body += c; });
+    req.on("end", () => {
+      const method = req.url.split("/").pop();
+      let payload; try { payload = JSON.parse(body || "{}"); } catch { payload = {}; }
+      sent.push({ method, url: req.url, payload });
+      const reply = (result) => { res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ ok: true, result })); };
+      if (method === "getMe") return reply(TEST_BOT_INFO);
+      if (method === "sendMessage") return reply({ message_id: sent.length, chat: payload.chat_id, text: payload.text });
+      if (method === "setWebhook") return reply(true);
+      if (method === "getWebhookInfo") return reply({ url: "", has_custom_certificate: false, pending_update_count: 3 });
+      return reply(true);
+    });
+  });
+  await new Promise(r => server.listen(0, "127.0.0.1", r));
+  apiRoot = `http://127.0.0.1:${server.address().port}`;
+});
+
+afterAll(() => server?.close());
+beforeEach(() => { sent = []; resetBotInfoCache(); });
+
+function textUpdate(updateId, tgId, text) {
+  return {
+    update_id: updateId,
+    message: {
+      message_id: updateId, date: 1760000000,
+      chat: { id: tgId, type: "private" },
+      from: { id: tgId, is_bot: false, first_name: "Тест" },
+      text,
+      entities: text.startsWith("/") ? [{ type: "bot_command", offset: 0, length: text.split(" ")[0].length }] : undefined,
+    },
+  };
+}
+
+function post(path, body, headers = {}) {
+  return new Request(`https://api.example${path}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...headers },
+    body: typeof body === "string" ? body : JSON.stringify(body),
+  });
+}
+
+describe("скелет вебхуков ботов (фаза 2)", () => {
+  it("отклоняет апдейт без секрета (fail-closed)", async () => {
+    const db = createDb();
+    const res = await worker.fetch(post("/tg/main", textUpdate(1, 5, "привет")), envFor(db));
+    expect(res.status).toBe(401);
+    expect(sent.length).toBe(0);
+  });
+
+  it("отклоняет апдейт с неверным секретом", async () => {
+    const db = createDb();
+    const res = await worker.fetch(post("/tg/main", textUpdate(1, 5, "привет"), { "X-Telegram-Bot-Api-Secret-Token": "wrong-secret" }), envFor(db));
+    expect(res.status).toBe(401);
+  });
+
+  it("обрабатывает текстовый апдейт и отвечает эхом", async () => {
+    const db = createDb();
+    const res = await worker.fetch(post("/tg/main", textUpdate(10, 5, "привет мир"), { "X-Telegram-Bot-Api-Secret-Token": SECRETS.main }), envFor(db));
+    const resText = await res.text();
+    expect(res.status, resText).toBe(200);
+    const send = sent.find(c => c.method === "sendMessage");
+    expect(send).toBeTruthy();
+    expect(send.payload.text).toContain("эхо: привет мир");
+    expect(send.payload.chat_id).toBe(5);
+  });
+
+  it("/ping отвечает pong", async () => {
+    const db = createDb();
+    const res = await worker.fetch(post("/tg/master", textUpdate(11, 7, "/ping"), { "X-Telegram-Bot-Api-Secret-Token": SECRETS.master }), envFor(db));
+    const resText = await res.text();
+    expect(res.status, resText).toBe(200);
+    const send = sent.find(c => c.method === "sendMessage");
+    expect(send.payload.text).toBe("pong");
+  });
+
+  it("/start отвечает подтверждением жизни с меткой бота", async () => {
+    const db = createDb();
+    const res = await worker.fetch(post("/tg/support", textUpdate(12, 7, "/start"), { "X-Telegram-Bot-Api-Secret-Token": SECRETS.support }), envFor(db));
+    const resText = await res.text();
+    expect(res.status, resText).toBe(200);
+    const send = sent.find(c => c.method === "sendMessage");
+    expect(send.payload.text).toContain("NailMood");
+    expect(send.payload.text).toContain("сапорт-ревью");
+  });
+
+  it("идемпотентность: повторный update_id не обрабатывается дважды", async () => {
+    const db = createDb();
+    const env = envFor(db);
+    const h = { "X-Telegram-Bot-Api-Secret-Token": SECRETS.main };
+    const first = await worker.fetch(post("/tg/main", textUpdate(20, 5, "дубль"), h), env);
+    expect(first.status).toBe(200);
+    const sendsAfterFirst = sent.filter(c => c.method === "sendMessage").length;
+    const second = await worker.fetch(post("/tg/main", textUpdate(20, 5, "дубль"), h), env);
+    expect(second.status).toBe(200);
+    const body = await second.json();
+    expect(body.skipped).toBe(true);
+    const sendsAfterSecond = sent.filter(c => c.method === "sendMessage").length;
+    expect(sendsAfterSecond).toBe(sendsAfterFirst);
+  });
+
+  it("неизвестный бот → 404", async () => {
+    const db = createDb();
+    const res = await worker.fetch(post("/tg/unknown", textUpdate(1, 5, "x"), { "X-Telegram-Bot-Api-Secret-Token": "any" }), envFor(db));
+    expect(res.status).toBe(404);
+  });
+
+  it("GET на вебхук → 405", async () => {
+    const db = createDb();
+    const res = await worker.fetch(new Request("https://api.example/tg/main"), envFor(db));
+    expect(res.status).toBe(405);
+  });
+
+  it("битый JSON апдейта → 400, не 500", async () => {
+    const db = createDb();
+    const res = await worker.fetch(post("/tg/main", "{не json", { "X-Telegram-Bot-Api-Secret-Token": SECRETS.main }), envFor(db));
+    expect(res.status).toBe(400);
+  });
+
+  it("bootstrap без админ-ключа → 403 (fail-closed)", async () => {
+    const db = createDb();
+    const res = await worker.fetch(post("/tg/bootstrap", {}, { "X-Admin-Key": "wrong-key" }), envFor(db));
+    expect(res.status).toBe(403);
+  });
+
+  it("bootstrap с админ-ключом ставит вебхуки всем настроенным ботам", async () => {
+    const db = createDb();
+    const res = await worker.fetch(post("/tg/bootstrap", {}, { "X-Admin-Key": "admin-key" }), envFor(db));
+    const resText = await res.text();
+    expect(res.status, resText).toBe(200);
+    const body = JSON.parse(resText);
+    expect(body.ok).toBe(true);
+    expect(body.mode).toBe("test");
+    const setWebhook = sent.filter(c => c.method === "setWebhook");
+    expect(setWebhook.length).toBe(BOT_KINDS.length);
+    for (const call of setWebhook) {
+      expect(call.payload.url).toMatch(/^https:\/\/api\.example\/tg\/(main|master|support|receipt)$/);
+      expect(call.payload.secret_token).toBeTruthy();
+      expect(call.payload.drop_pending_updates).toBe(false);
+    }
+    expect(body.bots.main.username).toBe("nailmood_test_bot");
+    expect(body.bots.main.pending_update_count).toBe(3);
+  });
+
+  it("bootstrap пропускает ботов без токена", async () => {
+    const db = createDb();
+    // Убираем токен receipt: бот должен быть пропущен, остальные поставлены.
+    const res = await worker.fetch(post("/tg/bootstrap", {}, { "X-Admin-Key": "admin-key" }), envFor(db, { TEST_RECEIPT_BOT_TOKEN: "" }));
+    const body = await res.json();
+    expect(body.bots.receipt.skipped).toBe("нет токена");
+    const setWebhook = sent.filter(c => c.method === "setWebhook");
+    expect(setWebhook.length).toBe(3);
+  });
+});

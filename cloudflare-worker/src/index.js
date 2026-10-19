@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { handleBotRoute } from "./bots.js";
 
 // Authentication is carried in a request header, never a browser cookie.
 // CORS is restricted to the deployed frontends instead of a wildcard origin.
@@ -595,6 +596,8 @@ export default {
     const rows = await env.DB.prepare("SELECT payload_json FROM public_catalog WHERE catalog_kind=? ORDER BY id DESC").bind(kind).all();
     return json({ designs: (rows.results || []).map(row => JSON.parse(row.payload_json)) }, 200, request);
   }
+  // Фаза 2 миграции: вебхуки четырёх ботов (секрет в X-Telegram-Bot-Api-Secret-Token).
+  if (url.pathname.startsWith("/tg/")) return handleBotRoute(request, env, url);
   const user = await authenticatedUser(env.DB, request, env.BOT_AUTH_SECRET, env.TELEGRAM_BOT_TOKEN);
     const ownerTelegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
     const configuredOwnerId = String(env.ADMIN_TELEGRAM_USER_ID || "");

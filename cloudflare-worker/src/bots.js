@@ -1,0 +1,163 @@
+// Фаза 2 миграции ботов на CF (docs/MIGRATION-PLAN-CF.md): grammY-скелет
+// вебхуков четырёх ботов. Маршруты /tg/<kind> принимают апдейты Telegram,
+// /tg/bootstrap (под админ-ключом) ставит вебхуки и diagnostирует их.
+// Прод-боты не трогаются: при TG_TEST_MODE="true" используются тестовые токены,
+// а webhook ставится только тем ботам, чей токен задан.
+//
+// Уроки, зашитые в код:
+// - ViTuCoin §37: bot.botInfo недоступен до init() — кэшируем botInfo после
+//   первого init и передаём в конструктор (паттерн docs grammY для CF Workers).
+// - ViTuCoin F-014: fail-closed — пустой/незаданный секрет не принимается.
+// - Аудит NailMood: идемпотентность вебхуков через webhook_events
+//   (UNIQUE(provider,id)), повторный апдейт не обрабатывается дважды.
+// - §41: ошибка обработчика не должна ронять ответ в 500 — Telegram бесконечно
+//   ретраил бы битый апдейт; пишем console.error и отвечаем 200.
+import { Bot, webhookCallback } from "grammy";
+
+export const BOT_KINDS = ["main", "master", "support", "receipt"];
+
+const TOKEN_ENV = {
+  main: { test: "TEST_MAIN_BOT_TOKEN", prod: "TELEGRAM_BOT_TOKEN" },
+  master: { test: "TEST_MASTER_BOT_TOKEN", prod: "MASTER_REVIEW_BOT_TOKEN" },
+  support: { test: "TEST_SUPPORT_BOT_TOKEN", prod: "SUPPORT_REVIEW_BOT_TOKEN" },
+  receipt: { test: "TEST_RECEIPT_BOT_TOKEN", prod: "RECEIPT_BOT_TOKEN" },
+};
+
+const BOT_LABELS = {
+  main: "клиентский",
+  master: "мастер-ревью",
+  support: "сапорт-ревью",
+  receipt: "чеки",
+};
+
+// Кэш botInfo уровня isolate: getMe зовётся один раз на инстанс, а не на апдейт.
+const botInfoCache = new Map();
+
+export function resetBotInfoCache() {
+  botInfoCache.clear();
+}
+
+const isTestMode = env => String(env?.TG_TEST_MODE || "") === "true";
+
+function tokenFor(kind, env) {
+  const names = TOKEN_ENV[kind];
+  if (!names) return "";
+  const name = isTestMode(env) ? names.test : names.prod;
+  return String(env?.[name] || "").trim();
+}
+
+function webhookSecrets(env) {
+  try {
+    const parsed = JSON.parse(String(env?.TG_WEBHOOK_SECRETS || "null"));
+    return parsed && typeof parsed === "object" ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+const textResponse = (body, status) => new Response(body, { status });
+const jsonResponse = (data, status = 200) => new Response(JSON.stringify(data), {
+  status, headers: { "content-type": "application/json" },
+});
+
+// Скелетное поведение (фаза 2): подтверждение жизни и эхо. Полноценные
+// команды — фазы 3–4; они будут регистрироваться здесь же через registerHandlers.
+function registerSkeletonHandlers(bot, kind) {
+  bot.command("start", ctx => ctx.reply(
+    `NailMood (${BOT_LABELS[kind]}): бот работает на Cloudflare — скелет фазы 2 миграции. Полноценные команды появятся позже.`
+  ));
+  bot.command("ping", ctx => ctx.reply("pong"));
+  bot.on("message:text", ctx => ctx.reply(`эхо: ${String(ctx.message.text).slice(0, 3500)}`));
+}
+
+export function makeBot(kind, env) {
+  const botInfo = botInfoCache.get(kind);
+  const options = {};
+  if (botInfo) options.botInfo = botInfo;
+  // TG_API_ROOT: точка перенаправления Bot API (тесты / нестандартный прокси).
+  if (env?.TG_API_ROOT) options.client = { apiRoot: String(env.TG_API_ROOT) };
+  const bot = new Bot(tokenFor(kind, env), Object.keys(options).length ? options : undefined);
+  bot.catch(err => {
+    const message = err?.error instanceof Error ? err.error.message : String(err);
+    console.error(`tg ${kind} handler error:`, message.slice(0, 300));
+  });
+  registerSkeletonHandlers(bot, kind);
+  return bot;
+}
+
+async function claimUpdate(db, kind, updateId) {
+  // webhook_events UNIQUE(provider,id): INSERT OR IGNORE + changes==0 = дубль.
+  // id включает kind: update_id у разных ботов независимы и могут совпадать.
+  const result = await db.prepare(
+    "INSERT OR IGNORE INTO webhook_events (id,provider,event_type,payload_json) VALUES (?,?,?,'{}')"
+  ).bind(`tg:${kind}:${updateId}`, `tg:${kind}`, "update").run();
+  return Number(result?.meta?.changes || 0) > 0;
+}
+
+async function bootstrap(request, env, url) {
+  const adminKey = request.headers.get("X-Admin-Key");
+  // F-014 fail-closed: пустой ключ или незаданная переменная — 403.
+  if (!env?.TG_ADMIN_KEY || adminKey !== String(env.TG_ADMIN_KEY)) return textResponse("forbidden", 403);
+  const secrets = webhookSecrets(env);
+  if (!secrets) return jsonResponse({ error: "TG_WEBHOOK_SECRETS не задан или не JSON" }, 503);
+  const results = {};
+  for (const kind of BOT_KINDS) {
+    const token = tokenFor(kind, env);
+    if (!token) { results[kind] = { skipped: "нет токена" }; continue; }
+    const secret = String(secrets[kind] || "");
+    if (!secret) { results[kind] = { error: "нет секрета вебхука" }; continue; }
+    try {
+      const bot = makeBot(kind, env);
+      await bot.init();
+      botInfoCache.set(kind, bot.botInfo);
+      const webhookUrl = `https://${url.hostname}/tg/${kind}`;
+      await bot.api.setWebhook(webhookUrl, { secret_token: secret, drop_pending_updates: false });
+      const info = await bot.api.getWebhookInfo();
+      results[kind] = {
+        username: bot.botInfo.username,
+        webhook_url: webhookUrl,
+        pending_update_count: info.pending_update_count,
+        last_error_message: info.last_error_message || "",
+      };
+    } catch (error) {
+      results[kind] = { error: (error instanceof Error ? error.message : String(error)).slice(0, 200) };
+    }
+  }
+  return jsonResponse({ ok: true, mode: isTestMode(env) ? "test" : "prod", bots: results });
+}
+
+export async function handleBotRoute(request, env, url) {
+  if (request.method !== "POST") return textResponse("method not allowed", 405);
+  if (url.pathname === "/tg/bootstrap") return bootstrap(request, env, url);
+
+  const kind = url.pathname.slice("/tg/".length);
+  if (!BOT_KINDS.includes(kind)) return jsonResponse({ error: "not found" }, 404);
+
+  const secrets = webhookSecrets(env);
+  const expected = secrets ? String(secrets[kind] || "") : "";
+  const presented = request.headers.get("X-Telegram-Bot-Api-Secret-Token");
+  if (!expected || presented !== expected) return textResponse("unauthorized", 401);
+
+  if (!tokenFor(kind, env)) return textResponse("bot not configured", 503);
+
+  let updateId = 0;
+  try {
+    updateId = Number((await request.clone().json())?.update_id || 0);
+  } catch {
+    return textResponse("bad update", 400);
+  }
+  if (updateId && !(await claimUpdate(env.DB, kind, updateId))) {
+    return jsonResponse({ ok: true, skipped: true });
+  }
+
+  const bot = makeBot(kind, env);
+  try {
+    return await webhookCallback(bot, "cloudflare-mod")(request);
+  } catch (error) {
+    // 200, а не 500: иначе Telegram ретраит апдейт, который стабильно падает.
+    console.error(`tg ${kind} webhook error:`, (error instanceof Error ? error.message : String(error)).slice(0, 300));
+    return jsonResponse({ ok: true, handled: false });
+  }
+}
+
+export const _internals = { tokenFor, webhookSecrets, BOT_LABELS };

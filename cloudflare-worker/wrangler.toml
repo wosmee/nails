@@ -5,6 +5,13 @@ compatibility_date = "2026-08-16"
 [vars]
 YOOKASSA_SUCCESS_URL = "https://nailmood.pages.dev/?payment=success"
 YOOKASSA_FAIL_URL = "https://nailmood.pages.dev/?payment=fail"
+# Фаза 2 миграции: вебхуки ботов работают на тестовых токенах (секреты
+# TEST_*_BOT_TOKEN); прод-токены на CF не кладутся до cutover (фаза 6).
+TG_TEST_MODE = "true"
+
+# console.* воркера сохраняются в логах CF — диагностика вебхуков (урок ViTuCoin F-013).
+[observability]
+enabled = true
 
 [[d1_databases]]
 binding = "DB"
