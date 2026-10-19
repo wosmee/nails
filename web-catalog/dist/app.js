@@ -1,9 +1,9 @@
 const API = "https://nailmood-api.vinogradrossii.workers.dev";
-const telegram = window.Telegram?.WebApp;
+function getTelegram() { return window.Telegram?.WebApp; }
 function loadFavorites() { try { const raw = localStorage.getItem("nailmood-favorites"); const parsed = raw ? JSON.parse(raw) : []; return new Set(Array.isArray(parsed) ? parsed.filter(Number.isSafeInteger) : []); } catch { localStorage.removeItem("nailmood-favorites"); return new Set(); } }
 const state = {
   designs: [], catalogs: { ideas: [], masters: [] }, activeCatalog: "ideas", filters: {}, catalogSearch: "", favorites: loadFavorites(),
-  generationToggle: null, favoritesOnly: false, openDesign: null, authenticated: Boolean(telegram?.initData), generationAccess: false, trialUsed: false,
+  generationToggle: null, favoritesOnly: false, openDesign: null, get authenticated() { return Boolean(getTelegram()?.initData); }, generationAccess: false, trialUsed: false,
 };
 const groups = [
   ['shape', 'Форма', design => design.shape ? [design.shape] : []], ['length', 'Длина', design => design.length ? [design.length] : []],
@@ -25,7 +25,7 @@ function closeDialog(dialog) {
 }
 function api(path, options = {}) {
   if (!state.authenticated) return Promise.reject(new Error("Открой каталог через Telegram"));
-  return fetch(API + path, { ...options, headers: { "content-type": "application/json", "X-Telegram-Init-Data": telegram.initData, ...(options.headers || {}) } })
+  return fetch(API + path, { ...options, headers: { "content-type": "application/json", "X-Telegram-Init-Data": getTelegram().initData, ...(options.headers || {}) } })
     .then(async response => { if (!response.ok) throw new Error((await response.json()).error || "Ошибка сохранения"); return response.json(); });
 }
 function track(eventType) {
@@ -196,7 +196,7 @@ async function loadAccount() {
     setLoadNotice("account", "Профиль недоступен: открой сайт через Telegram для синхронизации аккаунта.", true);
     return;
   }
-  telegram.ready(); telegram.expand(); document.querySelector("#accountStatus").textContent = "Синхронизация подключена…";
+  const tg = getTelegram(); tg?.ready(); tg?.expand(); document.querySelector("#accountStatus").textContent = "Синхронизация подключена…";
   try {
     const [favorites, account] = await Promise.all([api("/me/favorites"), api("/me/account")]);
     state.favorites = await syncLocalFavorites(favorites.designIds);
@@ -288,7 +288,7 @@ function showGenerationAccessError() {
   window.alert("На вашем аккаунте нет активного пакета или подписки для генерации идей. Оформите пакет или подписку в разделе «Пакеты и подписки».");
 }
 document.querySelector("#generationToggle").addEventListener("click", () => { const dialog = document.querySelector("#generationDialog"); if (state.generationAccess) { dialog.showModal(); dialog.classList.remove("generation-dialog-enter"); requestAnimationFrame(() => dialog.classList.add("generation-dialog-enter")); } else document.querySelector("#plansDialog").showModal(); }); document.querySelector("#closeGeneration").addEventListener("click", () => document.querySelector("#generationDialog").close()); document.querySelector("#closeGenerationImage").addEventListener("click", () => document.querySelector("#generationImageDialog").close()); document.querySelector("#generationFiles").addEventListener("change", event => { const files = [...event.target.files]; document.querySelector("#generationFileStatus").textContent = files.length ? `Выбрано: ${files.length}/6` : ""; }); document.querySelector("#generationForm").addEventListener("submit", runGeneration);
-document.querySelector("#closePlans").addEventListener("click", () => document.querySelector("#plansDialog").close()); document.querySelectorAll(".plan-select").forEach(button => button.addEventListener("click", async () => { const status = document.querySelector("#planStatus"); if (button.dataset.plan === "trial") { try { const trial = await api("/me/trial", { method: "POST" }); status.textContent = `Пробный пакет активирован: осталось ${trial.generations_remaining} из 2 генераций.`; await loadAccount(); } catch (error) { status.textContent = state.authenticated ? "Пробный пакет уже был использован." : "Открой сайт через Telegram, чтобы получить пробный пакет."; } return; } try { button.disabled = true; status.textContent = "Переходим к безопасной оплате..."; const payment = await api("/payments", { method: "POST", body: JSON.stringify({ productId: button.dataset.plan }) }); if (telegram?.openLink) telegram.openLink(payment.paymentUrl, { try_instant_view: false }); else window.location.assign(payment.paymentUrl); } catch (error) { status.textContent = error.message; button.disabled = false; } }));
+document.querySelector("#closePlans").addEventListener("click", () => document.querySelector("#plansDialog").close()); document.querySelectorAll(".plan-select").forEach(button => button.addEventListener("click", async () => { const status = document.querySelector("#planStatus"); if (button.dataset.plan === "trial") { try { const trial = await api("/me/trial", { method: "POST" }); status.textContent = `Пробный пакет активирован: осталось ${trial.generations_remaining} из 2 генераций.`; await loadAccount(); } catch (error) { status.textContent = state.authenticated ? "Пробный пакет уже был использован." : "Открой сайт через Telegram, чтобы получить пробный пакет."; } return; } try { button.disabled = true; status.textContent = "Переходим к безопасной оплате..."; const payment = await api("/payments", { method: "POST", body: JSON.stringify({ productId: button.dataset.plan }) }); const tg = getTelegram(); if (tg?.openLink) tg.openLink(payment.paymentUrl, { try_instant_view: false }); else window.location.assign(payment.paymentUrl); } catch (error) { status.textContent = error.message; button.disabled = false; } }));
 
 const dialogFavButton = document.querySelector("#dialogFavorite");
 dialogFavButton.addEventListener("click", () => {
@@ -359,6 +359,7 @@ document.querySelector("#homeDock").addEventListener("click", () => goToSection(
 document.querySelector("#mastersDock").addEventListener("click", () => goToSection("masters"));
 document.querySelector("#favoritesDock").addEventListener("click", () => goToSection("favorites"));
 document.querySelector("#profileDock").addEventListener("click", () => goToSection("profile"));
+document.querySelector("#favoritesTop")?.addEventListener("click", () => goToSection("favorites"));
 var sideMenuEl = document.querySelector("#sideMenu");
 const sideMenuToggle = document.querySelector("#menuToggle");
 sideMenuToggle.addEventListener("click", () => { sideMenuEl.hidden = false; });
@@ -429,10 +430,15 @@ scrollTopBtn.addEventListener("click", () => {
   else topbarEl.classList.toggle("hidden");
 });
 
-/* оплата успешна: показать заметку в профиле */
+/* оплата успешна: показать заметку на главной */
 if (new URLSearchParams(location.search).get("payment") === "success") {
   const notice = document.createElement("p");
-  notice.className = "account-status";
+  notice.className = "account-status payment-success";
   notice.textContent = "Оплата принята. Доступ зачислен.";
-  document.querySelector(".intro")?.prepend(notice);
+  document.querySelector("#main")?.prepend(notice);
 }
+
+/* telegram-web-app.js грузится async: если авторизация появилась позже первого прогона, синхронизируем аккаунт один раз */
+document.querySelector('script[src*="telegram-web-app.js"]')?.addEventListener("load", () => {
+  if (getTelegram()?.initData && document.querySelector("#accountStatus").dataset.auth === "missing") loadAccount().catch(() => {});
+}, { once: true });

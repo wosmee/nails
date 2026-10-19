@@ -1,5 +1,5 @@
 const API = "https://nailmood-api.vinogradrossii.workers.dev";
-const telegram = window.Telegram?.WebApp;
+function getTelegram() { return window.Telegram?.WebApp; }
 const app = document.querySelector("#app");
 const denied = document.querySelector("#denied");
 const status = document.querySelector("#status");
@@ -11,6 +11,7 @@ function showDenied() {
 }
 
 async function api(path, options = {}) {
+  const telegram = getTelegram();
   if (!telegram?.initData) throw new Error("Доступ запрещён");
   const response = await fetch(API + path, { ...options, headers: { "content-type": "application/json", "X-Telegram-Init-Data": telegram.initData, ...(options.headers || {}) } });
   if (response.status === 401) throw new Error("Доступ запрещён");
@@ -145,11 +146,21 @@ document.querySelector("#cardForm").addEventListener("submit", saveCard);
 document.querySelector("#deleteCard").addEventListener("click", deleteCard);
 document.querySelector("#userSearch").addEventListener("input", updateUserSearch);
 document.querySelector("#refresh").addEventListener("click", refresh);
-if (!telegram?.initData) showDenied();
-else {
+let bootstrapped = false;
+function bootstrap() {
+  if (bootstrapped) return;
+  bootstrapped = true;
+  const telegram = getTelegram();
+  if (!telegram?.initData) { showDenied(); return; }
   telegram.ready();
   telegram.expand();
   telegram.disableVerticalSwipes?.();
   app.hidden = false;
   refresh();
 }
+const tgScript = document.querySelector('script[src*="telegram-web-app.js"]');
+if (tgScript && !getTelegram()) {
+  tgScript.addEventListener("load", bootstrap, { once: true });
+  tgScript.addEventListener("error", bootstrap, { once: true });
+  setTimeout(bootstrap, 10000);
+} else bootstrap();
