@@ -2,15 +2,15 @@ name = "nailmood-api"
 main = "src/index.js"
 compatibility_date = "2026-08-16"
 
+[vars]
+YOOKASSA_SUCCESS_URL = "https://nailmood.pages.dev/?payment=success"
+YOOKASSA_FAIL_URL = "https://nailmood.pages.dev/?payment=fail"
+
 [[d1_databases]]
 binding = "DB"
 database_name = "nailmood"
 database_id = "b34333ec-e673-4c56-8757-32d49995fbf7"
 migrations_dir = "migrations"
-
-[vars]
-YOOKASSA_SUCCESS_URL = "https://nailmood-site.vinogradrossii.workers.dev/?payment=success"
-YOOKASSA_FAIL_URL = "https://nailmood-site.vinogradrossii.workers.dev/?payment=fail"
 
 [triggers]
 crons = ["17 3 * * *"]

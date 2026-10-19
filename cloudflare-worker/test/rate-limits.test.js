@@ -212,4 +212,12 @@ describe("scheduled maintenance", () => {
     expect(sqls.some(sql => sql.includes("UPDATE entitlements SET generations_remaining=generations_remaining+1") && sql.includes("refunded=0"))).toBe(true);
     expect(sqls.filter(sql => sql.includes("UPDATE generations SET refunded=1")).length).toBe(1);
   });
+
+  it("prunes analytics events and critical alerts older than 90 days (F-015)", async () => {
+    const db = dbMock();
+    await worker.scheduled({}, env(db), { waitUntil() {} });
+    const sqls = db.calls.flatMap(call => call.batch || []).map(s => String(s.sql));
+    expect(sqls.some(sql => sql.includes("DELETE FROM analytics_events") && sql.includes("-90 days"))).toBe(true);
+    expect(sqls.some(sql => sql.includes("DELETE FROM critical_event_alerts") && sql.includes("-90 days"))).toBe(true);
+  });
 });

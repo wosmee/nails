@@ -24,6 +24,32 @@ const json = (data, status = 200, request) => new Response(JSON.stringify(data),
   status, headers: { "content-type": "application/json", ...corsHeaders(request) },
 });
 
+// F-019: a garbage or empty request body must produce a controlled 400, never
+// an unhandled SyntaxError (which surfaces to the client as a 500). Non-object
+// JSON (null, numbers, strings) is normalized to {} so destructuring is safe
+// and per-route validation rejects it with its own 400.
+async function safeJson(request) {
+  try {
+    const data = await request.json();
+    return { ok: true, data: data && typeof data === "object" ? data : {} };
+  } catch {
+    return { ok: false, data: {} };
+  }
+}
+
+// F-016: only these business-facing texts may leave the worker. Anything else
+// (D1 errors, provider internals) is replaced by a neutral message so table
+// and index names never leak into response bodies.
+const PUBLIC_ERROR_MESSAGES = new Set([
+  "Unknown product",
+  "Unknown user",
+  "Trial package unavailable",
+  "YooKassa is not configured",
+  "YooKassa payment creation failed",
+]);
+
+const publicErrorMessage = (error, fallback) => (PUBLIC_ERROR_MESSAGES.has(error?.message || "") ? error.message : fallback);
+
 const PRODUCTS = {
   "package-starter": { type: "package", name: "Старт", amountMinor: 3500, masterAmountMinor: 2500, generations: 5, durationDays: 3 },
   "package-fan": { type: "package", name: "Любитель", amountMinor: 5000, masterAmountMinor: 3500, generations: 10, durationDays: 3 },
@@ -49,7 +75,8 @@ async function productForUser(db, telegramId, productId) {
 export async function createYooKassaPayment(db, input, config) {
   const product = await productForUser(db, input.telegramId, input.productId);
   if (!config.shopId || !config.secretKey) throw new Error("YooKassa is not configured");
-  const existing = await db.prepare("SELECT id,checkout_url,amount_minor,created_at FROM orders WHERE user_id=? AND product_type=? AND product_name=? AND provider='yookassa' AND status='pending' ORDER BY created_at DESC LIMIT 1")
+  const fetcher = config.fetcher || fetch;
+  const existing = await db.prepare("SELECT id,checkout_url,amount_minor,created_at,provider_payment_id FROM orders WHERE user_id=? AND product_type=? AND product_name=? AND provider='yookassa' AND status='pending' ORDER BY created_at DESC LIMIT 1")
     .bind(product.userId, product.type, product.name).first();
   // YooKassa contract links effectively die once used/opened, so a stored
   // checkout_url must NEVER be served twice. Any prior pending order for the
@@ -58,6 +85,24 @@ export async function createYooKassaPayment(db, input, config) {
   if (existing) {
     await db.prepare("UPDATE orders SET status='cancelled',checkout_url=NULL WHERE id=?")
       .bind(existing.id).run();
+    // F-018: the local order is cancelled, but the provider-side payment from
+    // the previous tap would stay alive and payable — money could arrive on a
+    // cancelled order and hang until a manual refund. Best-effort cancel it;
+    // a provider failure must never block the fresh payment.
+    if (existing.provider_payment_id) {
+      try {
+        await fetcher(`https://api.yookassa.ru/v3/payments/${encodeURIComponent(existing.provider_payment_id)}/cancel`, {
+          method: "POST",
+          headers: {
+            Authorization: `Basic ${btoa(`${config.shopId}:${config.secretKey}`)}`,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({}),
+        });
+      } catch (error) {
+        console.error("provider payment cancel failed", error?.message || error);
+      }
+    }
   }
   const amount = (product.amountMinor / 100).toFixed(2);
   const idempotenceKey = randomUUID();
@@ -70,7 +115,6 @@ export async function createYooKassaPayment(db, input, config) {
     description: `NailMood ${product.name}`,
     metadata: { order_id: orderId, product_id: input.productId },
   };
-  const fetcher = config.fetcher || fetch;
   const response = await fetcher("https://api.yookassa.ru/v3/payments", {
     method: "POST",
     headers: {
@@ -88,7 +132,11 @@ export async function createYooKassaPayment(db, input, config) {
 }
 
 export async function handleYooKassaWebhook(db, request, config) {
-  if (!await enforceRateLimit(db, "webhook", clientIp(request), 30, 3600)) return json({ error: "temporarily unavailable" }, 503, request);
+  // F-012: all YooKassa notifications arrive from a small fixed pool of
+  // provider IPs, and the counter runs BEFORE the event-type filter (any event
+  // counts). 30/hour could throttle legitimate payment confirmations on any
+  // provider-side noise; 60/hour keeps abuse bounded while leaving headroom.
+  if (!await enforceRateLimit(db, "webhook", clientIp(request), 60, 3600)) return json({ error: "temporarily unavailable" }, 503, request);
   let notification;
   try { notification = await request.json(); } catch { return json({ error: "bad request" }, 400, request); }
   const paymentId = notification?.object?.id;
@@ -460,9 +508,13 @@ async function generateImages(env, references, preferences) {
 }
 
 async function refundGeneration(db, generation) {
+  // F-005 (same pattern as the refund route): the credit return is gated by
+  // changes() from the status flip, and the flip itself only matches an
+  // in-flight generation — a repeated call (or one racing the cron that
+  // expires stuck generations) changes 0 rows and cannot refund twice.
   await db.batch([
-    db.prepare("UPDATE generations SET status='failed',completed_at=datetime('now') WHERE id=?").bind(generation.id),
-    db.prepare("UPDATE entitlements SET generations_remaining=generations_remaining+1 WHERE id=?").bind(generation.entitlementId),
+    db.prepare("UPDATE generations SET status='failed',completed_at=datetime('now') WHERE id=? AND status IN ('queued','running')").bind(generation.id),
+    db.prepare("UPDATE entitlements SET generations_remaining=generations_remaining+1 WHERE id=? AND changes()=1").bind(generation.entitlementId),
   ]);
 }
 
@@ -508,10 +560,18 @@ export async function verifiedTelegramId(request, secret) {
   if (!token || !secret) return null;
   const [encoded, signature] = token.split(".");
   if (!encoded || !signature) return null;
+  // F-010: atob throws on malformed base64 ("Bearer aaa.!!!!" used to surface
+  // as an unhandled 500). Decode both halves defensively: broken encoding is
+  // simply an unauthenticated request (null → 401), never a server error.
+  let decodedSignature;
+  try {
+    decodedSignature = Uint8Array.from(atob(signature.replace(/-/g, "+").replace(/_/g, "/")), (char) => char.charCodeAt(0));
+  } catch {
+    return null;
+  }
   const data = new TextEncoder().encode(encoded);
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(secret), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
-  const signatureBytes = Uint8Array.from(atob(signature.replace(/-/g, "+").replace(/_/g, "/")), (char) => char.charCodeAt(0));
-  if (!await crypto.subtle.verify("HMAC", key, signatureBytes, data)) return null;
+  if (!await crypto.subtle.verify("HMAC", key, decodedSignature, data)) return null;
   try {
     const payload = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(encoded.replace(/-/g, "+").replace(/_/g, "/")), (char) => char.charCodeAt(0))));
     return Number.isSafeInteger(payload.telegram_id) && payload.exp > Math.floor(Date.now() / 1000) ? String(payload.telegram_id) : null;
@@ -546,19 +606,32 @@ export default {
     if (request.method === "POST" && url.pathname === "/internal/public-catalog/sync") {
       const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
       if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
-      const payload = await request.json();
+      const { ok: bodyOk, data: payload } = await safeJson(request);
+      if (!bodyOk) return json({ error: "bad request" }, 400, request);
       const cards = Array.isArray(payload?.cards) ? payload.cards : [];
-      if (cards.length > 500 || cards.some(card => !Number.isSafeInteger(card?.id) || card.id < 1 || typeof card.title !== "string" || !["опубликован", "черновик"].includes(card.status) || !["общий", "мастера"].includes(card.catalog_kind))) return json({ error: "invalid catalog" }, 400, request);
+      // 2000: the catalog holds 245 cards today and keeps growing; the old 500
+      // cap covered both catalog kinds combined and was already tight.
+      if (cards.length > 2000 || cards.some(card => !Number.isSafeInteger(card?.id) || card.id < 1 || typeof card.title !== "string" || !["опубликован", "черновик"].includes(card.status) || !["общий", "мастера"].includes(card.catalog_kind))) return json({ error: "invalid catalog" }, 400, request);
       const published = cards.filter(card => card.status === "опубликован");
       // An empty snapshot (no cards, or drafts only) must never wipe the live
       // showcase: the batch below starts with DELETE FROM public_catalog.
       if (!published.length) return json({ error: "empty catalog" }, 400, request);
+      // F-019: malformed JSON in a list field of any card is a client error
+      // (400), not an unhandled SyntaxError crashing the whole sync (500).
+      const parsedCards = [];
+      for (const card of published) {
+        const fields = {};
+        for (const [key, source] of [["colors", card.colors], ["decor", card.decor], ["materials", card.materials], ["technique", card.technique], ["designTypes", card.design_types]]) {
+          try { fields[key] = JSON.parse(source || "[]"); } catch { return json({ error: "invalid catalog" }, 400, request); }
+        }
+        parsedCards.push({ card, fields });
+      }
       await env.DB.batch([
         env.DB.prepare("DELETE FROM public_catalog"),
-        ...published.map(card => env.DB.prepare("INSERT INTO public_catalog (id,catalog_kind,payload_json,updated_at) VALUES (?,?,?,datetime('now'))").bind(card.id, card.catalog_kind, JSON.stringify({
+        ...parsedCards.map(({ card, fields }) => env.DB.prepare("INSERT INTO public_catalog (id,catalog_kind,payload_json,updated_at) VALUES (?,?,?,datetime('now'))").bind(card.id, card.catalog_kind, JSON.stringify({
           id: card.id, title: card.title, description: card.description || "", shape: card.shape || "", length: card.length || "",
-          colors: JSON.parse(card.colors || "[]"), style: card.style || "", decor: JSON.parse(card.decor || "[]"), materials: JSON.parse(card.materials || "[]"), technique: JSON.parse(card.technique || "[]"),
-          designTypes: JSON.parse(card.design_types || "[]"), image: `images/${card.id}.webp`, thumbnail: `images/${card.id}-480.webp`, thumbnailSrcset: `images/${card.id}-320.webp 320w, images/${card.id}-480.webp 480w`,
+          colors: fields.colors, style: card.style || "", decor: fields.decor, materials: fields.materials, technique: fields.technique,
+          designTypes: fields.designTypes, image: `images/${card.id}.webp`, thumbnail: `images/${card.id}-480.webp`, thumbnailSrcset: `images/${card.id}-320.webp 320w, images/${card.id}-480.webp 480w`,
           sourceType: card.source_type || "", createdAt: card.created_at || "", catalogKind: card.catalog_kind,
         })))
       ]);
@@ -567,7 +640,8 @@ export default {
     if (request.method === "POST" && url.pathname === "/internal/admin-users/sync") {
       const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
       if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
-      const { users: syncedUsers } = await request.json();
+      const { ok: bodyOk, data: { users: syncedUsers } = {} } = await safeJson(request);
+      if (!bodyOk) return json({ error: "bad request" }, 400, request);
       if (!Array.isArray(syncedUsers) || syncedUsers.length > 1000 || syncedUsers.some(item => !Number.isSafeInteger(item?.user_id) || item.user_id < 1 || typeof item.role !== "string" || typeof item.username !== "string" || typeof item.display_name !== "string")) return json({ error: "invalid users" }, 400, request);
       await env.DB.batch(syncedUsers.map(item => env.DB.prepare("INSERT INTO admin_users (telegram_id,username,display_name,role,created_at,updated_at) VALUES (?,?,?,?,COALESCE(?,datetime('now')),datetime('now')) ON CONFLICT(telegram_id) DO UPDATE SET username=excluded.username,display_name=excluded.display_name,role=excluded.role,updated_at=datetime('now')").bind(String(item.user_id), item.username, item.display_name, item.role, item.started_at || null)));
       return json({ ok: true, count: syncedUsers.length }, 200, request);
@@ -582,7 +656,8 @@ export default {
       const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
       if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
       const requestId = url.pathname.split("/")[3];
-      const { status: opStatus, error = "" } = await request.json();
+      const { ok: bodyOk, data: { status: opStatus, error = "" } = {} } = await safeJson(request);
+      if (!bodyOk) return json({ error: "bad request" }, 400, request);
       if (!["applied", "failed"].includes(opStatus)) return json({ error: "invalid status" }, 400, request);
       await env.DB.prepare("UPDATE website_support_requests SET status=?,error=?,applied_at=datetime('now') WHERE id=? AND status='pending'")
         .bind(opStatus, String(error).slice(0, 200), requestId).run();
@@ -598,14 +673,16 @@ export default {
       const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
       if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
       const operationId = url.pathname.split("/")[4];
-      const { status: operationStatus, error = "" } = await request.json();
+      const { ok: bodyOk, data: { status: operationStatus, error = "" } = {} } = await safeJson(request);
+      if (!bodyOk) return json({ error: "bad request" }, 400, request);
       if (!["applied", "failed"].includes(operationStatus)) return json({ error: "invalid status" }, 400, request);
       await env.DB.prepare("UPDATE admin_user_operations SET status=?,error=?,applied_at=datetime('now') WHERE id=? AND status='pending'").bind(operationStatus, String(error).slice(0, 200), operationId).run();
       return json({ ok: true }, 200, request);
     }
     if (request.method === "PATCH" && /^\/admin\/users\/\d+$/.test(url.pathname)) {
       const telegramId = url.pathname.split("/").pop();
-      const { role } = await request.json();
+      const { ok: bodyOk, data: { role } = {} } = await safeJson(request);
+      if (!bodyOk) return json({ error: "bad request" }, 400, request);
       if (!["администратор", "мастер", "пользователь с подпиской", "пользователь без подписки"].includes(role)) return json({ error: "invalid role" }, 400, request);
       const operationId = randomUUID();
       await env.DB.prepare("INSERT INTO admin_user_operations (id,telegram_id,role) VALUES (?,?,?)").bind(operationId, telegramId, role).run();
@@ -630,7 +707,8 @@ export default {
     if (request.method === "POST" && url.pathname === "/internal/admin-catalog/sync") {
       const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
       if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
-      const payload = await request.json();
+      const { ok: bodyOk, data: payload } = await safeJson(request);
+      if (!bodyOk) return json({ error: "bad request" }, 400, request);
       const cards = Array.isArray(payload?.cards) ? payload.cards : [payload];
       if (!cards.length || cards.length > 200 || cards.some(card => !Number.isSafeInteger(card?.id) || card.id < 1 || typeof card.title !== "string")) return json({ error: "invalid card" }, 400, request);
       await env.DB.batch(cards.map(card => env.DB.prepare("INSERT INTO admin_catalog (id,payload_json,updated_at) VALUES (?,?,datetime('now')) ON CONFLICT(id) DO UPDATE SET payload_json=excluded.payload_json,updated_at=datetime('now')").bind(card.id, JSON.stringify(card))));
@@ -652,7 +730,9 @@ export default {
       const designId = Number(url.pathname.split("/").pop());
       let payload = {};
       if (request.method === "PATCH") {
-        const received = await request.json();
+        const parsed = await safeJson(request);
+        if (!parsed.ok) return json({ error: "bad request" }, 400, request);
+        const received = parsed.data;
         const allowed = ["title", "description", "shape", "length", "colors", "style", "decor", "technique", "design_types", "status", "catalog_kind"];
         payload = Object.fromEntries(Object.entries(received || {}).filter(([key, value]) => allowed.includes(key) && (typeof value === "string" || Array.isArray(value))));
         if (!Object.keys(payload).length) return json({ error: "no editable fields" }, 400, request);
@@ -671,7 +751,8 @@ export default {
       const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
       if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
       const operationId = url.pathname.split("/")[4];
-      const { status: operationStatus, error = "" } = await request.json();
+      const { ok: bodyOk, data: { status: operationStatus, error = "" } = {} } = await safeJson(request);
+      if (!bodyOk) return json({ error: "bad request" }, 400, request);
       if (!["applied", "failed"].includes(operationStatus)) return json({ error: "invalid status" }, 400, request);
       await env.DB.prepare("UPDATE admin_catalog_operations SET status=?,error=?,applied_at=datetime('now') WHERE id=? AND status='pending'").bind(operationStatus, String(error).slice(0, 200), operationId).run();
       return json({ ok: true }, 200, request);
@@ -732,9 +813,12 @@ export default {
         ? await env.DB.prepare("SELECT id,entitlement_id,status FROM generations WHERE id=? AND user_id=?").bind(generationId, owner.id).first()
         : null;
       if (!generation || generation.status !== "running") return json({ error: "generation unavailable" }, 409, request);
+      // F-005: the pre-check above is not atomic with the batch — two concurrent
+      // (or bot-retried) refunds both pass it. The credit return is gated by
+      // changes() from the status flip, so exactly one request can refund.
       await env.DB.batch([
         env.DB.prepare("UPDATE generations SET status='failed',completed_at=datetime('now') WHERE id=? AND status='running'").bind(generationId),
-        env.DB.prepare("UPDATE entitlements SET generations_remaining=generations_remaining+1 WHERE id=?").bind(generation.entitlement_id),
+        env.DB.prepare("UPDATE entitlements SET generations_remaining=generations_remaining+1 WHERE id=? AND changes()=1").bind(generation.entitlement_id),
       ]);
       return json({ ok: true }, 200, request);
     }
@@ -742,7 +826,8 @@ export default {
       const eventSubjects = rateLimitSubjects(request, user);
       const eventsAllowed = await Promise.all(eventSubjects.map(subject => enforceRateLimit(env.DB, "events", subject, 30, 600)));
       if (eventsAllowed.includes(false)) return json({ error: "Слишком много попыток. Попробуйте позже." }, 429, request);
-      const { eventType } = await request.json();
+      const { ok: bodyOk, data: { eventType } = {} } = await safeJson(request);
+      if (!bodyOk) return json({ error: "bad request" }, 400, request);
       await trackAnalyticsEvent(env.DB, user.id, eventType);
       return json({ ok: true }, 202, request);
     }
@@ -770,7 +855,8 @@ export default {
       const telegramId = String(user.telegram_id);
       const pendingSupport = await env.DB.prepare("SELECT COUNT(*) AS count FROM website_support_requests WHERE telegram_id=? AND status='pending' AND created_at>=datetime('now','-24 hours')").bind(telegramId).first();
       if ((pendingSupport?.count || 0) > 3) return json({ error: "Слишком много попыток. Попробуйте позже." }, 429, request);
-      const { category, text } = await request.json();
+      const { ok: bodyOk, data: { category, text } = {} } = await safeJson(request);
+      if (!bodyOk) return json({ error: "bad request" }, 400, request);
       const allowed = ["generation", "catalog", "payment", "other"];
       const cleanText = String(text || "").trim();
       if (!allowed.includes(category)) return json({ error: "Выбери вид обращения" }, 400, request);
@@ -790,7 +876,8 @@ export default {
         await trackAnalyticsEvent(env.DB, user.id, "trial_claimed");
         return json(trial, 200, request);
       } catch (error) {
-        return json({ error: error.message }, 409, request);
+        // F-016: same whitelist as /payments — internal failures stay internal.
+        return json({ error: publicErrorMessage(error, "Trial request failed") }, 409, request);
       }
     }
     if (request.method === "POST" && url.pathname === "/me/generations") {
@@ -798,7 +885,8 @@ export default {
       if (!await enforceRateLimit(env.DB, "generation", `ip:${clientIp(request)}`, 10, 3600)) return json({ error: "Слишком много попыток. Попробуйте позже." }, 429, request);
       let generation;
       try {
-        const { references, preferences } = await request.json();
+        const { ok: bodyOk, data: { references, preferences } = {} } = await safeJson(request);
+        if (!bodyOk) return json({ error: "bad request" }, 400, request);
         const running = await env.DB.prepare("SELECT COUNT(*) AS count FROM generations WHERE user_id=? AND status='running'").bind(user.id).first();
         if ((running?.count || 0) >= 1) return json({ error: "Предыдущая генерация ещё выполняется." }, 429, request);
         await trackAnalyticsEvent(env.DB, user.id, "generation_started");
@@ -818,23 +906,29 @@ export default {
       if (!user) return json({ error: "unauthorized" }, 401, request);
       if (!await enforceRateLimit(env.DB, "payment", `user:${user.telegram_id}`, 3, 600)) return json({ error: "Слишком много попыток. Попробуйте позже." }, 429, request);
       if (!await enforceRateLimit(env.DB, "payment", `ip:${clientIp(request)}`, 30, 3600)) return json({ error: "Слишком много попыток. Попробуйте позже." }, 429, request);
-      const { productId } = await request.json();
+      const { ok: bodyOk, data: { productId } = {} } = await safeJson(request);
+      if (!bodyOk) return json({ error: "bad request" }, 400, request);
       try {
         const payment = await createYooKassaPayment(env.DB, { telegramId: user.telegram_id, productId }, {
           shopId: env.YOOKASSA_SHOP_ID,
           secretKey: env.YOOKASSA_SECRET_KEY,
-          returnUrl: "https://nailmood-site.vinogradrossii.workers.dev/?payment=success",
+          // F-N3-07: [vars] YOOKASSA_SUCCESS_URL overrides the legacy default.
+          returnUrl: env.YOOKASSA_SUCCESS_URL || "https://nailmood-site.vinogradrossii.workers.dev/?payment=success",
         });
         await trackAnalyticsEvent(env.DB, user.id, "checkout_opened");
         return json(payment, 200, request);
       } catch (error) {
-        return json({ error: error.message }, error.message === "Unknown product" || error.message === "Unknown user" ? 400 : 502, request);
+        // F-016: only whitelisted business messages leave the worker; D1 and
+        // provider internals (table/index names) are replaced with a neutral text.
+        const known = PUBLIC_ERROR_MESSAGES.has(error?.message);
+        return json({ error: known ? error.message : "Payment request failed" }, known && (error.message === "Unknown product" || error.message === "Unknown user") ? 400 : 502, request);
       }
     }
     if (request.method === "POST" && url.pathname === "/internal/user-role") {
       const actorTelegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
       if (!actorTelegramId || actorTelegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
-      const { telegram_id: targetTelegramId, role } = await request.json();
+      const { ok: bodyOk, data: { telegram_id: targetTelegramId, role } = {} } = await safeJson(request);
+      if (!bodyOk) return json({ error: "bad request" }, 400, request);
       if (!/^\d+$/.test(String(targetTelegramId || "")) || !["master", "user"].includes(role)) return json({ error: "invalid role" }, 400, request);
       await env.DB.prepare(
         "INSERT INTO users (id,telegram_id,role) VALUES (?,?,?) ON CONFLICT(telegram_id) DO UPDATE SET role=excluded.role"
@@ -844,7 +938,8 @@ export default {
     if (request.method === "POST" && url.pathname === "/internal/generation-entitlement") {
       const actorTelegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
       if (!actorTelegramId || actorTelegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
-      const { telegram_id: targetTelegramId, product_id: productId } = await request.json();
+      const { ok: bodyOk, data: { telegram_id: targetTelegramId, product_id: productId } = {} } = await safeJson(request);
+      if (!bodyOk) return json({ error: "bad request" }, 400, request);
       const product = PRODUCTS[productId];
       if (!/^\d+$/.test(String(targetTelegramId || "")) || !product) return json({ error: "invalid product" }, 400, request);
       const target = await env.DB.prepare("SELECT id FROM users WHERE telegram_id=?").bind(String(targetTelegramId)).first();
@@ -898,6 +993,11 @@ export default {
           AND (expires_at IS NULL OR expires_at > datetime('now'))
       `),
       env.DB.prepare("DELETE FROM request_rate_limits WHERE created_at < datetime('now','-25 hours')"),
+      // F-015: analytics and critical alerts grew without bound. Both keep a
+      // 90-day window (created_at exists on analytics_events since 0009 and on
+      // critical_event_alerts since 0011); dashboards only look back 7 days.
+      env.DB.prepare("DELETE FROM analytics_events WHERE created_at < datetime('now','-90 days')"),
+      env.DB.prepare("DELETE FROM critical_event_alerts WHERE created_at < datetime('now','-90 days')"),
       env.DB.prepare("UPDATE generations SET status='expired',completed_at=datetime('now') WHERE status IN ('running','queued') AND created_at < datetime('now','-30 minutes') AND refunded=0"),
       env.DB.prepare("UPDATE entitlements SET generations_remaining=generations_remaining+1 WHERE id IN (SELECT entitlement_id FROM generations WHERE status='expired' AND refunded=0 AND entitlement_id IS NOT NULL)"),
       env.DB.prepare("UPDATE generations SET refunded=1 WHERE status='expired' AND refunded=0"),
