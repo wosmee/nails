@@ -1,5 +1,10 @@
 # Деплой NailMood: Render + Supabase
 
+> СТАТУС: частично реализовано (проверено аудитом 18.10.2026, F-N4-03). Render-воркер ботов
+> существует (`nailmood-telegram-bots-prod`, `render.yaml`, autoDeploy: false — деплой ручной).
+> Supabase-очередь НЕ реализована: `tools/run_job_worker.py` не существует, `SUPABASE_*`
+> кодом не читаются. Разделы про Supabase — план на будущее.
+
 ## Назначение первого этапа
 
 - Render запускает четыре Telegram-бота как один постоянно работающий **Background Worker**.

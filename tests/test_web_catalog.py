@@ -9,8 +9,10 @@ from pathlib import Path
 
 
 WEB = Path(__file__).resolve().parents[1] / "web-catalog"
+DB = Path(__file__).resolve().parents[1] / "data" / "nails.db"
 
 
+@unittest.skipUnless(DB.is_file(), "нужна рабочая data/nails.db (F-N3-11): на свежем клоне/CI каталог пуст")
 class PublicCatalogBuildTests(unittest.TestCase):
     def test_build_creates_a_deployable_catalog_with_security_headers(self):
         with tempfile.TemporaryDirectory() as temporary:
