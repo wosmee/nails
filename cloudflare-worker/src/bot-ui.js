@@ -1,0 +1,280 @@
+// Чистые UI-функции бота, портированные с app/bot.py (фаза 3 миграции на CF).
+// Без I/O: только строки и plain-объекты клавиатур grammY.
+
+export const WEB_CATALOG_URL = "https://nailmood.pages.dev/?v=20261019-audit-wave2";
+export const ADMIN_WEBAPP_URL = "https://nailmood-admin.vinogradrossii.workers.dev/?v=20261019-audit-wave2";
+export const CAPTION_LIMIT = 1024;
+
+export const FILTERS = [
+  ["shape", "Форма"],
+  ["length", "Длина"],
+  ["color", "Цвет"],
+  ["style", "Стиль"],
+  ["decor", "Декор"],
+  ["material", "Материал / основа"],
+  ["technique", "Техника"],
+  ["design_type", "Вид дизайна"],
+];
+
+export const OPTION_KEYS = { color: "colors", material: "materials", design_type: "design_types" };
+
+export const ROLES = ["владелец", "администратор", "мастер", "пользователь"];
+
+export function normalizeRole(role) {
+  return ROLES.includes(role) ? role : "пользователь";
+}
+
+export function mdEscape(value) {
+  if (value === null || value === undefined) return "";
+  return String(value).replace(/[_*[\]`]/g, "\\$&");
+}
+
+// Аналог Python str.title(): регистр по границе «предыдущий символ cased или нет».
+function pyTitle(value) {
+  const text = value === null || value === undefined ? "" : String(value);
+  let result = "";
+  let prevCased = false;
+  for (const ch of text) {
+    const cased = /[\p{Lu}\p{Ll}\p{Lt}]/u.test(ch);
+    if (cased) {
+      result += prevCased ? ch.toLowerCase() : ch.toUpperCase();
+      prevCased = true;
+    } else {
+      result += ch;
+      prevCased = false;
+    }
+  }
+  return result;
+}
+
+export function truncateCaption(text, limit = CAPTION_LIMIT) {
+  const chars = [...String(text ?? "")]; // считаем кодпоинты, как len() в Python
+  if (chars.length <= limit) return chars.join("");
+  let cut = chars.slice(0, limit - 1 - 3).join(""); // 1 — маркер «…»
+  for (const char of ["*", "_", "`"]) {
+    const unescaped = cut.match(new RegExp(`(?<!\\\\)\\${char}`, "g"));
+    if (unescaped && unescaped.length % 2) cut += char;
+  }
+  return cut + "…";
+}
+
+export function formatDesign(item) {
+  const values = (field) => {
+    const value = item[field];
+    const text = typeof value === "string" && value.startsWith("[") ? JSON.parse(value).join(", ") : value;
+    return mdEscape(text);
+  };
+  const title = mdEscape(item.title);
+  const shapeLength = `${mdEscape(pyTitle(item.shape))} · ${mdEscape(pyTitle(item.length))}`;
+  const cardNumber = item.id ?? null;
+  const numberLine = cardNumber !== null ? `🆔 *Карточка №${cardNumber}*\n` : "";
+  const primary = `${numberLine}💅 *${title}*\n✦ *${shapeLength}* ✦\n\n${mdEscape(item.description)}`;
+  const secondary = [
+    `🎨 _Цвета: ${values("colors") || "—"}_`,
+    `🌷 _Стиль: ${mdEscape(item.style) || "—"}_`,
+    `✨ _Техника: ${values("technique") || "—"}_`,
+  ];
+  if (values("decor")) secondary.push(`🎀 _Декор: ${values("decor")}_`);
+  if (values("design_types")) secondary.push(`🪄 _Вид: ${values("design_types")}_`);
+  if (item.ai_review_status === "нужна проверка") secondary.push("⚠️ _AI-разметке нужна ручная проверка_");
+  if (item.catalog_kind === "мастера") {
+    secondary.push(`_Работа мастера: ${mdEscape(item.creator_username || "мастер без username")}_`);
+  }
+  return primary + "\n\n" + secondary.join("\n");
+}
+
+export function welcomeText() {
+  return (
+    "✨ *Добро пожаловать в NailMood* ✨\n\n" +
+    "💅 Идеи, которые хочется сохранить\n" +
+    "🎨 Палитры, формы и настроение — всё в одном месте\n\n" +
+    "🕒 Telegram-бот гарантированно работает ежедневно с 14:30 до 00:00 по Москве.\n" +
+    "Сайт доступен круглосуточно.\n\n" +
+    "Выбирай раздел ниже и собирай свой идеальный мудборд 🌸"
+  );
+}
+
+export function menuText() {
+  return (
+    "🌸 *Твоё пространство идей* 🌸\n\n" +
+    "🕒 Telegram-бот гарантированно работает ежедневно с 14:30 до 00:00 по Москве.\n" +
+    "Сайт доступен круглосуточно.\n\n" +
+    "Выбери, чем займёмся сегодня 💫"
+  );
+}
+
+export function newsText() {
+  return "📰 Новости NailMood\n\nПодписывайся, чтобы узнавать о новых идеях, обновлениях и возможностях NailMood.";
+}
+
+// Кнопки загрузки фото и управления карточками появятся в фазе 5.
+export function menuKeyboard(role) {
+  const normalized = normalizeRole(role);
+  const rows = [
+    [{ text: "🌐 Открыть сайт", web_app: { url: WEB_CATALOG_URL } }],
+    [{ text: "📚 Открыть каталог", callback_data: "catalog:0" }],
+    [{ text: "🧑‍🎨 Каталог мастеров", callback_data: "masters:0" }],
+  ];
+  if (normalized === "пользователь") {
+    rows.push([{ text: "🧑‍🎨 Стать мастером", callback_data: "master:apply" }]);
+  }
+  if (normalized === "владелец" || normalized === "администратор") {
+    rows.push([{ text: "🛡 Управление", web_app: { url: ADMIN_WEBAPP_URL } }]);
+  }
+  if (normalized === "владелец") {
+    rows.push([{ text: "👥 Управление ролями", callback_data: "roles" }]);
+  }
+  rows.push(
+    [{ text: "✨ Сгенерировать идеи", callback_data: "generate:start" }],
+    [{ text: "⭐ Избранное", callback_data: "favorites" }],
+    [{ text: "🆘 Поддержка / сообщить об ошибке", callback_data: "support:start" }],
+  );
+  return { inline_keyboard: rows };
+}
+
+export function catalogKeyboard({ page, total, hasFilters, designId, favorite, catalogKind = "общий", role = "пользователь" }) {
+  const rows = [];
+  const navigation = [];
+  const prefix = catalogKind === "мастера" ? "masters" : "catalog";
+  if (page > 0) navigation.push({ text: "◀️ Назад", callback_data: `${prefix}:${page - 1}` });
+  if (page + 1 < total) navigation.push({ text: "Вперёд ▶️", callback_data: `${prefix}:${page + 1}` });
+  if (navigation.length) rows.push(navigation);
+  rows.push([{
+    text: favorite ? "💔 Убрать из избранного" : "⭐ В избранное",
+    callback_data: `favorite:${designId}:${page}`,
+  }]);
+  if (role === "владелец") {
+    rows.push([{ text: "🔄 Переанализировать", callback_data: `reanalyze:${designId}:${page}` }]);
+  }
+  rows.push([{ text: "🔎 Фильтры" + (hasFilters ? " •" : ""), callback_data: "filters" }]);
+  rows.push([{ text: "🏠 Меню", callback_data: "menu" }]);
+  return { inline_keyboard: rows };
+}
+
+export function favoritesKeyboard({ page, total, designId }) {
+  const rows = [];
+  const navigation = [];
+  if (page > 0) navigation.push({ text: "◀️ Назад", callback_data: `favorites:${page - 1}` });
+  if (page + 1 < total) navigation.push({ text: "Вперёд ▶️", callback_data: `favorites:${page + 1}` });
+  if (navigation.length) rows.push(navigation);
+  rows.push([{ text: "💔 Убрать из избранного", callback_data: `favorite:${designId}:${page}` }]);
+  rows.push([{ text: "🏠 Выйти из избранного", callback_data: "menu" }]);
+  return { inline_keyboard: rows };
+}
+
+export function filtersKeyboard(filters) {
+  const rows = [];
+  for (const [key, label] of FILTERS) {
+    let selected = filters?.[key] ?? [];
+    if (!Array.isArray(selected)) selected = [selected];
+    const suffix = selected.length ? `: ${selected.join(", ")}` : "";
+    rows.push([{ text: label + suffix, callback_data: `filtermenu:${key}` }]);
+  }
+  if (filters && Object.keys(filters).length) {
+    rows.push([{ text: "Сбросить фильтры", callback_data: "filterclear" }]);
+  }
+  rows.push([{ text: "← К каталогу", callback_data: "catalog:0" }]);
+  return { inline_keyboard: rows };
+}
+
+export function optionsKeyboard({ field, values, selected = [], page = 0 }) {
+  const pageSize = 8;
+  const selectedSet = new Set(selected || []);
+  const shown = values.slice(page * pageSize, (page + 1) * pageSize);
+  const rows = shown.map((value, index) => [{
+    text: `${selectedSet.has(value) ? "✅ " : ""}${value}`,
+    callback_data: `filterset:${field}:${page * pageSize + index}`,
+  }]);
+  const nav = [];
+  if (page) nav.push({ text: "◀️", callback_data: `filtermenu:${field}:${page - 1}` });
+  if ((page + 1) * pageSize < values.length) nav.push({ text: "▶️", callback_data: `filtermenu:${field}:${page + 1}` });
+  if (nav.length) rows.push(nav);
+  rows.push([{ text: "← К фильтрам", callback_data: "filters" }]);
+  return { inline_keyboard: rows };
+}
+
+export function designKeyboard(designId, favorite, page) {
+  return {
+    inline_keyboard: [
+      [{
+        text: favorite ? "💔 Убрать из избранного" : "⭐ В избранное",
+        callback_data: `favorite:${designId}:${page}`,
+      }],
+      [{ text: "← К каталогу", callback_data: `catalog:${page}` }],
+    ],
+  };
+}
+
+export function generationKeyboard(canGenerate = false) {
+  const rows = [];
+  if (canGenerate) rows.push([{ text: "✨ Создать 3 AI-идеи", callback_data: "generate:run" }]);
+  rows.push(
+    [{ text: "🧹 Очистить мудборд", callback_data: "generate:clear" }],
+    [{ text: "🏠 Меню", callback_data: "menu" }],
+  );
+  return { inline_keyboard: rows };
+}
+
+export function supportCategoriesKeyboard() {
+  return {
+    inline_keyboard: [
+      [{ text: "✨ Генерация", callback_data: "support:category:generation" }],
+      [{ text: "📚 Каталог", callback_data: "support:category:catalog" }],
+      [{ text: "💳 Оплата", callback_data: "support:category:payment" }],
+      [{ text: "💬 Другое", callback_data: "support:category:other" }],
+      [{ text: "🏠 Меню", callback_data: "menu" }],
+    ],
+  };
+}
+
+export function newsKeyboard() {
+  return {
+    inline_keyboard: [[{ text: "📰 Подписаться на новости", url: "https://t.me/nailbotnews" }]],
+  };
+}
+
+export function formatRoleList(entries) {
+  if (!entries || !entries.length) {
+    return "👥 Текущие роли\n\nПользователи пока не зарегистрированы.";
+  }
+  const grouped = {};
+  for (const role of ROLES) grouped[role] = [];
+  for (const entry of entries) {
+    const username = entry.username ? `@${entry.username}` : "";
+    let label;
+    if (entry.display_name && username) {
+      label = `${entry.display_name} (${username}, ID ${entry.user_id})`;
+    } else if (entry.display_name || username) {
+      label = `${entry.display_name || username}, ID ${entry.user_id}`;
+    } else {
+      label = `ID ${entry.user_id}`;
+    }
+    grouped[normalizeRole(entry.role)].push(`• ${label}`);
+  }
+  const sections = ROLES
+    .filter((role) => grouped[role].length)
+    .map((role) => `${role}:\n${grouped[role].join("\n")}`);
+  return "👥 Текущие роли\n\n" + sections.join("\n\n");
+}
+
+// Москва без DST: UTC+3 фиксированным сдвигом.
+function toMoscow(startedAt) {
+  const date = new Date(String(startedAt).replace(" ", "T") + "Z");
+  const msk = new Date(date.getTime() + 3 * 3600 * 1000);
+  const pad = (n) => String(n).padStart(2, "0");
+  return (
+    `${msk.getUTCFullYear()}-${pad(msk.getUTCMonth() + 1)}-${pad(msk.getUTCDate())} ` +
+    `${pad(msk.getUTCHours())}:${pad(msk.getUTCMinutes())}:${pad(msk.getUTCSeconds())}`
+  );
+}
+
+export function formatFirstStartLog(entries) {
+  if (!entries || !entries.length) return "Журнал первых запусков пока пуст.";
+  const lines = ["👤 Первые запуски бота"];
+  for (const entry of entries) {
+    const username = entry.username ? `@${entry.username}` : "без username";
+    const displayName = entry.display_name || "без имени";
+    lines.push(`${toMoscow(entry.started_at)} · ${displayName} (${username}, ID ${entry.user_id})`);
+  }
+  return lines.join("\n");
+}

@@ -1,5 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { handleBotRoute } from "./bots.js";
+import { handleBotRoute } from "./bots.js";
+import { generationRequest, generateImages, refundGeneration, refillDailyAllowances, todayUTC } from "./ai.js";
+import { PRODUCTS } from "./products.js";
+import { toggleFavorite } from "./favorites.js";
+import { enforceRateLimit, INTERNAL_GENERATION_LIMITS, internalGenerationGlobalLimit } from "./ratelimit.js";
+import { reportCriticalEvent } from "./alerts.js";
 
 // Authentication is carried in a request header, never a browser cookie.
 // CORS is restricted to the deployed frontends instead of a wildcard origin.
@@ -51,13 +56,8 @@ const PUBLIC_ERROR_MESSAGES = new Set([
 
 const publicErrorMessage = (error, fallback) => (PUBLIC_ERROR_MESSAGES.has(error?.message || "") ? error.message : fallback);
 
-const PRODUCTS = {
-  "package-starter": { type: "package", name: "Старт", amountMinor: 3500, masterAmountMinor: 2500, generations: 5, durationDays: 3 },
-  "package-fan": { type: "package", name: "Любитель", amountMinor: 5000, masterAmountMinor: 3500, generations: 10, durationDays: 3 },
-  "subscription-start": { type: "subscription", name: "Start", amountMinor: 14900, masterAmountMinor: 9900, generations: 5, durationDays: 30 },
-  "subscription-pro": { type: "subscription", name: "Pro", amountMinor: 19900, masterAmountMinor: 13900, generations: 8, durationDays: 30 },
-  "subscription-premium": { type: "subscription", name: "Premium", amountMinor: 25900, masterAmountMinor: 17900, generations: 11, durationDays: 30 },
-};
+export { PRODUCTS } from "./products.js";
+export { toggleFavorite } from "./favorites.js";
 
 async function sha256(value) {
   const bytes = new TextEncoder().encode(value);
@@ -245,16 +245,6 @@ export async function accountSummary(db, userId) {
   const trial = await db.prepare("SELECT 1 AS used FROM entitlements WHERE user_id=? AND product_type='trial' LIMIT 1").bind(userId).first();
   return { role: user?.role || "user", entitlements: entitlements.results, orders: orders.results, trial_used: Boolean(trial), trial_available: !trial };
 }
-export async function toggleFavorite(db, userId, designId) {
-  const existing = await db.prepare("SELECT 1 FROM favorites WHERE user_id=? AND design_id=?").bind(userId, designId).first();
-  if (existing) {
-    await db.prepare("DELETE FROM favorites WHERE user_id=? AND design_id=?").bind(userId, designId).run();
-    return { designId, favorite: false };
-  }
-  await db.prepare("INSERT INTO favorites (user_id,design_id) VALUES (?,?)").bind(userId, designId).run();
-  return { designId, favorite: true };
-}
-
 export async function claimTrial(db, userId) {
   const granted = await db.prepare("INSERT INTO entitlements (id,user_id,product_type,product_name,generations_total,generations_remaining,expires_at,source) SELECT ?,?,'trial','Пробный',2,2,datetime('now','+72 hours'),'trial' WHERE NOT EXISTS (SELECT 1 FROM entitlements WHERE user_id=? AND product_type='trial')")
     .bind(randomUUID(), userId, userId).run();
@@ -266,258 +256,10 @@ function clientIp(request) {
   return request.headers.get("CF-Connecting-IP") || "unknown";
 }
 
-async function enforceRateLimit(db, scope, subject, limit, windowSeconds) {
-  // Atomic: the conditional INSERT is rejected once the window already holds
-  // `limit` rows, so concurrent requests cannot race past the cap.
-  const result = await db.batch([
-    db.prepare(`INSERT INTO request_rate_limits (id,scope,subject)
-      SELECT ?,?,?
-      WHERE (SELECT COUNT(*) FROM request_rate_limits WHERE scope=? AND subject=? AND created_at>=datetime('now',?)) < ?`)
-      .bind(randomUUID(), scope, subject, scope, subject, `-${windowSeconds} seconds`, limit),
-  ]);
-  return Boolean(result?.[0]?.meta?.changes);
-}
-
 const rateLimitSubjects = (request, user) => [`user:${user.telegram_id}`, `ip:${clientIp(request)}`];
 
-const CRITICAL_ALERTS = Object.freeze({
-  generation_failure: { threshold: 3, windowSeconds: 5 * 60, cooldownSeconds: 15 * 60, label: "сбоя генерации" },
-  webhook_failure: { threshold: 5, windowSeconds: 30 * 60, cooldownSeconds: 120 * 60, label: "сбое webhook" },
-  generation_abuse: { threshold: 3, windowSeconds: 5 * 60, cooldownSeconds: 60 * 60, label: "блокировок генераций по лимиту" },
-});
-
-const INTERNAL_GENERATION_LIMITS = Object.freeze({
-  perUser: { limit: 1, windowSeconds: 60 },
-  global: { limit: 60, windowSeconds: 3600 },
-});
-
-function internalGenerationGlobalLimit(env) {
-  const configured = Number(env.INTERNAL_GENERATION_GLOBAL_LIMIT);
-  return Number.isSafeInteger(configured) && configured > 0 ? configured : INTERNAL_GENERATION_LIMITS.global.limit;
-}
-
-export async function reportCriticalEvent(db, env, kind, details = {}) {
-  const policy = CRITICAL_ALERTS[kind];
-  if (!policy) throw new Error("Unknown critical event");
-  const now = new Date();
-  const cutoff = new Date(now.getTime() - policy.windowSeconds * 1000).toISOString().replace("T", " ").replace("Z", "");
-  await db.prepare("INSERT INTO critical_event_alerts (id,event_type,details_json) VALUES (?,?,?)")
-    .bind(randomUUID(), kind, JSON.stringify(details)).run();
-  const recent = await db.prepare("SELECT COUNT(*) AS count FROM critical_event_alerts WHERE event_type=? AND created_at>=?")
-    .bind(kind, cutoff).first();
-  if ((recent?.count || 0) < policy.threshold) return false;
-
-  const cooldown = await db.prepare("SELECT id FROM critical_alert_cooldowns WHERE event_type=? AND alerted_at>=?")
-    .bind(kind, new Date(now.getTime() - policy.cooldownSeconds * 1000).toISOString().replace("T", " ").replace("Z", "")).first();
-  if (cooldown) return false;
-
-  const ownerId = String(env.ADMIN_TELEGRAM_USER_ID || "");
-  const botToken = String(env.OWNER_ALERT_BOT_TOKEN || env.RECEIPT_BOT_TOKEN || "").trim();
-  if (!/^\d+$/.test(ownerId) || !botToken) {
-    console.error("critical owner alert is not configured", kind);
-    return false;
-  }
-  const provider = details.provider ? ` ${details.provider}` : "";
-  const text = `⚠️ NailMood: ${policy.threshold} ${policy.label}${provider} за ${Math.round(policy.windowSeconds / 60)} мин. Проверьте Worker и платежи.`;
-  const response = await (env.FETCH || fetch)(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ chat_id: ownerId, text }),
-  });
-  if (!response.ok) throw new Error(`Owner alert delivery failed: ${response.status}`);
-  await db.prepare("INSERT INTO critical_alert_cooldowns (id,event_type,alerted_at) VALUES (?,?,?) ON CONFLICT(event_type) DO UPDATE SET id=excluded.id,alerted_at=excluded.alerted_at")
-    .bind(randomUUID(), kind, now.toISOString().replace("T", " ").replace("Z", "")).run();
-  return true;
-}
-
-const REFERENCE_LIMITS = Object.freeze({ maxReferences: 6, maxBytes: 2 * 1024 * 1024, maxWidth: 8192, maxHeight: 8192, maxPixels: 25_000_000 });
-
-function decodeBase64(data) {
-  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(data) || data.length % 4 !== 0) throw new Error("Reference image has invalid base64 data");
-  const binary = atob(data);
-  return Uint8Array.from(binary, char => char.charCodeAt(0));
-}
-
-function readU32(bytes, offset, littleEndian = false) {
-  if (offset + 4 > bytes.length) throw new Error("Reference image metadata is truncated");
-  return littleEndian
-    ? bytes[offset] | (bytes[offset + 1] << 8) | (bytes[offset + 2] << 16) | (bytes[offset + 3] << 24)
-    : bytes[offset] * 0x1000000 + (bytes[offset + 1] << 16) + (bytes[offset + 2] << 8) + bytes[offset + 3];
-}
-
-function pngMetadata(bytes) {
-  const signature = [137, 80, 78, 71, 13, 10, 26, 10];
-  if (bytes.length < 24 || !signature.every((value, index) => bytes[index] === value)) throw new Error("Reference image has invalid PNG signature");
-  if (readU32(bytes, 8) !== 13 || String.fromCharCode(...bytes.slice(12, 16)) !== "IHDR") throw new Error("Reference image has invalid PNG header");
-  return { format: "png", width: readU32(bytes, 16), height: readU32(bytes, 20) };
-}
-
-function jpegMetadata(bytes) {
-  if (bytes.length < 4 || bytes[0] !== 0xff || bytes[1] !== 0xd8) throw new Error("Reference image has invalid JPEG signature");
-  for (let offset = 2; offset + 9 < bytes.length;) {
-    if (bytes[offset] !== 0xff) throw new Error("Reference image has invalid JPEG structure");
-    while (bytes[offset] === 0xff) offset += 1;
-    const marker = bytes[offset++];
-    if (marker === 0xd9 || marker === 0xda) break;
-    if (marker >= 0xd0 && marker <= 0xd7) continue;
-    if (offset + 2 > bytes.length) break;
-    const length = (bytes[offset] << 8) | bytes[offset + 1];
-    if (length < 2 || offset + length > bytes.length) throw new Error("Reference image has invalid JPEG structure");
-    if ([0xc0, 0xc1, 0xc2, 0xc3, 0xc5, 0xc6, 0xc7, 0xc9, 0xca, 0xcb, 0xcd, 0xce, 0xcf].includes(marker)) {
-      return { format: "jpeg", width: (bytes[offset + 5] << 8) | bytes[offset + 6], height: (bytes[offset + 3] << 8) | bytes[offset + 4] };
-    }
-    offset += length;
-  }
-  throw new Error("Reference image has no JPEG dimensions");
-}
-
-function webpMetadata(bytes) {
-  if (bytes.length < 30 || String.fromCharCode(...bytes.slice(0, 4)) !== "RIFF" || String.fromCharCode(...bytes.slice(8, 12)) !== "WEBP") throw new Error("Reference image has invalid WebP signature");
-  const kind = String.fromCharCode(...bytes.slice(12, 16));
-  if (kind === "VP8X") return { format: "webp", width: 1 + bytes[24] + (bytes[25] << 8) + (bytes[26] << 16), height: 1 + bytes[27] + (bytes[28] << 8) + (bytes[29] << 16) };
-  if (kind === "VP8 " && bytes.length >= 30 && bytes[23] === 0x9d && bytes[24] === 0x01 && bytes[25] === 0x2a) return { format: "webp", width: ((bytes[26] | (bytes[27] << 8)) & 0x3fff), height: ((bytes[28] | (bytes[29] << 8)) & 0x3fff) };
-  if (kind === "VP8L" && bytes.length >= 25 && bytes[20] === 0x2f) { const bits = bytes[21] | (bytes[22] << 8) | (bytes[23] << 16) | (bytes[24] << 24); return { format: "webp", width: (bits & 0x3fff) + 1, height: ((bits >> 14) & 0x3fff) + 1 }; }
-  throw new Error("Reference image has unsupported WebP header");
-}
-
-export function validateReferenceImages(references) {
-  if (!Array.isArray(references) || !references.length) throw new Error("At least one reference image is required");
-  if (references.length > REFERENCE_LIMITS.maxReferences) throw new Error("At most six reference images are allowed");
-  return references.map((file) => {
-    const match = /^data:image\/(jpeg|png|webp);base64,([A-Za-z0-9+/]*={0,2})$/.exec(String(file?.dataUrl || ""));
-    if (!match) throw new Error("References must be JPEG, PNG, or WebP data URLs");
-    const bytes = decodeBase64(match[2]);
-    if (!bytes.length || bytes.length > REFERENCE_LIMITS.maxBytes) throw new Error("Reference image exceeds 2 MB");
-    const metadata = match[1] === "png" ? pngMetadata(bytes) : match[1] === "jpeg" ? jpegMetadata(bytes) : webpMetadata(bytes);
-    if (String(file?.type || "").toLowerCase() !== `image/${metadata.format}`) throw new Error("Reference image MIME type does not match its actual format");
-    const pixels = metadata.width * metadata.height;
-    if (!Number.isSafeInteger(pixels) || metadata.width < 1 || metadata.height < 1 || metadata.width > REFERENCE_LIMITS.maxWidth || metadata.height > REFERENCE_LIMITS.maxHeight || pixels > REFERENCE_LIMITS.maxPixels) throw new Error("Reference image is too large or has too many pixels");
-    return { ...metadata, bytes: bytes.length, pixels };
-  });
-}
-
-function todayUTC() {
-  // YYYY-MM-DD in UTC, matching SQLite date('now'). Used for the daily
-  // subscription allowance so resets land on the same calendar day everywhere.
-  return new Date().toISOString().slice(0, 10);
-}
-
-// Top a user's active subscriptions up to their per-day generation allowance.
-// Subscriptions grant `daily_generations` each UTC day; any balance left unused
-// at the next refill is forfeited (the offer states the daily portion does not
-// roll over). Packages, trial and manual one-shot grants have a NULL
-// daily_generations and are left untouched.
-async function refillDailyAllowances(db, userId) {
-  await db.prepare(`
-    UPDATE entitlements
-    SET generations_remaining = daily_generations,
-        allowance_date = date('now')
-    WHERE user_id = ?
-      AND product_type = 'subscription'
-      AND daily_generations IS NOT NULL
-      AND (allowance_date IS NULL OR allowance_date < date('now'))
-      AND (expires_at IS NULL OR expires_at > datetime('now'))
-  `).bind(userId).run();
-}
-
-export async function generationRequest(db, user, references) {
-  validateReferenceImages(references);
-  // Top up any subscription that has a fresh daily allowance before reserving a
-  // generation, so "N per day" is enforced at request time and does not depend
-  // on the nightly cron having already run.
-  await refillDailyAllowances(db, user.id);
-
-  const entitlement = await db.prepare("SELECT id,product_type FROM entitlements WHERE user_id=? AND generations_remaining>0 AND (expires_at IS NULL OR expires_at>datetime('now')) ORDER BY CASE product_type WHEN 'package' THEN 0 WHEN 'trial' THEN 0 ELSE 1 END, created_at LIMIT 1").bind(user.id).first();
-  if (!entitlement) throw new Error("No active generation access");
-  const reserved = await db.prepare("UPDATE entitlements SET generations_remaining=generations_remaining-1 WHERE id=? AND generations_remaining>0").bind(entitlement.id).run();
-  if (!reserved.meta?.changes) throw new Error("No active generation access");
-  const id = randomUUID();
-  await db.prepare("INSERT INTO generations (id,user_id,entitlement_id,status) VALUES (?,?,?,'queued')").bind(id, user.id, entitlement.id).run();
-  return { id, entitlementId: entitlement.id };
-}
-
-async function fetchWithTransientRetries(fetcher, url, options, attempts = 3) {
-  let response;
-  for (let attempt = 0; attempt < attempts; attempt += 1) {
-    try {
-      response = await fetcher(url, options);
-    } catch (error) {
-      if (attempt === attempts - 1) throw error;
-      await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)));
-      continue;
-    }
-    if (response.ok || (response.status !== 429 && response.status < 500) || attempt === attempts - 1) return response;
-    await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)));
-  }
-  return response;
-}
-
-async function imageToDataUrl(fetcher, item) {
-  const encoded = typeof item?.b64_json === "string" ? item.b64_json : "";
-  if (encoded && /^[A-Za-z0-9+/=]+$/.test(encoded)) return `data:image/png;base64,${encoded}`;
-  // Some gateways (ofox) ignore response_format and only return a temporary URL.
-  const url = typeof item?.url === "string" ? item.url.trim() : "";
-  if (!url) throw new Error("Image API returned no image");
-  const response = await fetchWithTransientRetries(fetcher, url, { headers: { "User-Agent": "nailmood-generator" } });
-  if (!response.ok) throw new Error(`Image download failed: ${response.status}`);
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  let binary = "";
-  for (let offset = 0; offset < bytes.length; offset += 0x8000) binary += String.fromCharCode.apply(null, bytes.subarray(offset, offset + 0x8000));
-  return `data:image/png;base64,${btoa(binary)}`;
-}
-
-async function generateImages(env, references, preferences) {
-  const fetcher = env.FETCH || fetch;
-  const secret = (value) => typeof value === "string" ? value.trim() : "";
-  const visionKey = secret(env.AI_API_KEY);
-  const visionBaseUrl = secret(env.AI_BASE_URL);
-  const visionModel = secret(env.AI_MODEL);
-  const imageKey = secret(env.IMAGE_AI_API_KEY);
-  const imageKey2 = secret(env.IMAGE_AI_API_KEY_2);
-  const imageBaseUrl = secret(env.IMAGE_AI_BASE_URL);
-  const imageModel = secret(env.IMAGE_AI_MODEL);
-  // The second key may live on another gateway: *_2 overrides keep it untouched.
-  const imageBaseUrl2 = secret(env.IMAGE_AI_BASE_URL_2) || imageBaseUrl;
-  const imageModel2 = secret(env.IMAGE_AI_MODEL_2) || imageModel;
-  if (![visionKey, visionBaseUrl, visionModel, imageKey, imageBaseUrl, imageModel].every(Boolean)) throw new Error("AI generation is not configured");
-  const vision = await fetchWithTransientRetries(fetcher, `${visionBaseUrl.replace(/\/$/, "")}/chat/completions`, {
-    method: "POST",
-    headers: { Authorization: `Bearer ${visionKey}`, "content-type": "application/json" },
-    body: JSON.stringify({
-      model: visionModel,
-      max_tokens: 300,
-      messages: [{ role: "user", content: [{ type: "text", text: "Проанализируй мудборд для оригинального маникюра. Кратко опиши только палитру, настроение, текстуры, яркость и подходящие техники. Не копируй конкретный дизайн или текст." }, ...references.map(reference => ({ type: "image_url", image_url: { url: reference.dataUrl } }))] }],
-    }),
-  });
-  if (!vision.ok) throw new Error(`Vision API request failed: ${vision.status} ${await vision.text()}`);
-  const mood = (await vision.json()).choices?.[0]?.message?.content?.trim();
-  if (!mood) throw new Error("Vision API returned no moodboard analysis");
-  const prompt = `Create an original, realistic manicure concept image. Use this moodboard interpretation only as high-level inspiration: ${mood}. User preferences: ${typeof preferences === "string" && preferences.trim() ? preferences.trim() : "balanced original interpretation"}. Do not copy exact designs, logos, text, or identifiable artwork. Show a clean close-up of one hand with well-formed nails, natural anatomy and coherent lighting. No text, watermark, collage, or multiple hands.`;
-  const requests = [1, 2, 3].map(async index => {
-    const second = index % 2 === 0 && imageKey2;
-    const apiKey = second ? imageKey2 : imageKey;
-    const baseUrl = second ? imageBaseUrl2 : imageBaseUrl;
-    const model = second ? imageModel2 : imageModel;
-    const response = await fetchWithTransientRetries(fetcher, `${baseUrl.replace(/\/$/, "")}/images/generations`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
-      body: JSON.stringify({ model, prompt: `${prompt} Variation ${index}: make it clearly distinct from the other two.`, n: 1, size: "1024x1024" }),
-    });
-    if (!response.ok) throw new Error(`Image API request failed: ${response.status} ${(await response.text()).slice(0, 500)}`);
-    const payload = await response.json();
-    return imageToDataUrl(fetcher, payload?.data?.[0]);
-  });
-  return Promise.all(requests);
-}
-
-async function refundGeneration(db, generation) {
-  // F-005 (same pattern as the refund route): the credit return is gated by
-  // changes() from the status flip, and the flip itself only matches an
-  // in-flight generation — a repeated call (or one racing the cron that
-  // expires stuck generations) changes 0 rows and cannot refund twice.
-  await db.batch([
-    db.prepare("UPDATE generations SET status='failed',completed_at=datetime('now') WHERE id=? AND status IN ('queued','running')").bind(generation.id),
-    db.prepare("UPDATE entitlements SET generations_remaining=generations_remaining+1 WHERE id=? AND changes()=1").bind(generation.entitlementId),
-  ]);
-}
+export { reportCriticalEvent, CRITICAL_ALERTS } from "./alerts.js";
+export { validateReferenceImages, generationRequest, generateImages, refundGeneration, refillDailyAllowances, todayUTC } from "./ai.js";
 
 export async function verifyTelegramInitData(initData, botToken) {
   const params = new URLSearchParams(initData);
@@ -588,7 +330,7 @@ async function trackAnalyticsEvent(db, userId, eventType) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, executionCtx) {
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders(request) });
   const url = new URL(request.url);
   if (request.method === "GET" && url.pathname === "/catalog") {
@@ -597,7 +339,7 @@ export default {
     return json({ designs: (rows.results || []).map(row => JSON.parse(row.payload_json)) }, 200, request);
   }
   // Фаза 2 миграции: вебхуки четырёх ботов (секрет в X-Telegram-Bot-Api-Secret-Token).
-  if (url.pathname.startsWith("/tg/")) return handleBotRoute(request, env, url);
+  if (url.pathname.startsWith("/tg/")) return handleBotRoute(request, env, url, executionCtx);
   const user = await authenticatedUser(env.DB, request, env.BOT_AUTH_SECRET, env.TELEGRAM_BOT_TOKEN);
     const ownerTelegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
     const configuredOwnerId = String(env.ADMIN_TELEGRAM_USER_ID || "");
