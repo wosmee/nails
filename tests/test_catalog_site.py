@@ -156,7 +156,7 @@ class MasterWorkSiteSyncTests(unittest.TestCase):
         update = SimpleNamespace(effective_user=SimpleNamespace(id=42, username="owner"), message=message)
         context = SimpleNamespace(user_data={"upload_active": True, "upload_catalog_kind": "общий", "upload_count": 0})
         card = {"id": 9, "title": "Тест", "description": "Описание"}
-        result = SimpleNamespace(duplicates=0)
+        result = SimpleNamespace(duplicates=0, rejected=0)
 
         with (
             patch("app.bot.is_admin", return_value=True),
@@ -169,6 +169,42 @@ class MasterWorkSiteSyncTests(unittest.TestCase):
             asyncio.run(receive_upload(update, context))
 
         schedule.assert_called_once_with(context)
+
+    def test_ai_rejected_upload_explains_itself_removes_the_file_and_keeps_the_counter(self):
+        import tempfile
+
+        downloaded: list[Path] = []
+
+        class TelegramFile:
+            async def download_to_drive(self, custom_path):
+                Path(custom_path).write_bytes(b"not-a-manicure")
+                downloaded.append(Path(custom_path))
+
+        photo = SimpleNamespace(file_id="photo-id", get_file=AsyncMock(return_value=TelegramFile()))
+        message = SimpleNamespace(photo=[photo], reply_text=AsyncMock(), reply_photo=AsyncMock())
+        update = SimpleNamespace(effective_user=SimpleNamespace(id=42, username="owner"), message=message)
+        context = SimpleNamespace(user_data={"upload_active": True, "upload_catalog_kind": "общий", "upload_count": 3})
+        result = SimpleNamespace(duplicates=0, rejected=1)
+
+        with tempfile.TemporaryDirectory() as uploads:
+            with (
+                patch("app.bot.is_admin", return_value=True),
+                patch("app.bot.import_photo", return_value=result),
+                patch("app.bot.catalog") as catalog,
+                patch("app.bot.VisionAnalyzer"),
+                patch("app.bot.UPLOADS_ROOT", Path(uploads)),
+                patch("app.bot.schedule_catalog_publish") as schedule,
+            ):
+                asyncio.run(receive_upload(update, context))
+
+            schedule.assert_not_called()
+            catalog.return_value.get_design_by_image_path.assert_not_called()
+            self.assertEqual(context.user_data["upload_count"], 3)
+            # первый reply_text — «⏳ В процессе…», второй — объяснение отклонения
+            self.assertEqual(message.reply_text.await_count, 2)
+            self.assertIn("AI не распознал маникюр", message.reply_text.await_args.args[0])
+            self.assertEqual(len(downloaded), 1)
+            self.assertFalse(downloaded[0].exists())
 
 
 if __name__ == "__main__":

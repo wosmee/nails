@@ -7,6 +7,7 @@ import base64
 import hashlib
 import hmac
 import json
+import logging
 import os
 import time
 from pathlib import Path
@@ -74,7 +75,7 @@ async def receipt_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def receipt_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    # Безусловный answer() первым вызовом глушил бы alert-текст ошибок (F-N1-12).
     if not await require_owner(update):
         return
     try:
@@ -85,6 +86,7 @@ async def receipt_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if action != "send":
         await query.answer("Неизвестное действие.", show_alert=True)
         return
+    await query.answer()
     context.user_data["receipt_order_id"] = order_id
     await query.message.reply_text("Пришли чек одним сообщением: PDF, фото или ссылку. Отмена: /cancel")
 
@@ -121,9 +123,16 @@ async def receive_receipt(update: Update, context: ContextTypes.DEFAULT_TYPE):
             else:
                 await update.message.reply_text("Пришли PDF, фото или ссылку, начинающуюся с https://.")
                 return
-        await asyncio.to_thread(ReceiptApi().mark_sent, order_id)
     except Exception:
         await update.message.reply_text("Не удалось доставить чек. Заказ остался ожидающим, попробуй ещё раз.")
+        return
+    # Доставка успешна — mark_sent отдельно (F-N1-13): если статус не обновится,
+    # владелец увидит честный текст и не будет слать чек клиентке второй раз вслепую.
+    try:
+        await asyncio.to_thread(ReceiptApi().mark_sent, order_id)
+    except Exception:
+        logging.exception("Чек %s доставлен, но mark_sent не прошёл", order_id)
+        await update.message.reply_text("⚠️ Чек доставлен клиентке, но статус заказа не обновился. НЕ отправляй повторно — проверь заказ в панели и отметь вручную при необходимости.")
         return
     context.user_data.pop("receipt_order_id", None)
     await update.message.reply_text("Чек отправлен клиентке от имени основного NailMood-бота.")

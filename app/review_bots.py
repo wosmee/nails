@@ -97,6 +97,10 @@ def master_application_text(item):
     return f"🧑‍🎨 Заявка мастера #{item['id']}\nОт: {identity(item)}\nЖест: {item['gesture']}"
 
 
+SUPPORT_TEXT_LIMIT = 4096
+TRUNCATION_MARKER = "…(обрезано)"
+
+
 def support_request_text(item):
     categories = {
         "generation": "Генерация",
@@ -106,7 +110,12 @@ def support_request_text(item):
     }
     category = categories.get(item.get("category"), "Другое")
     status = item.get("status", "ожидает")
-    return f"🆘 Обращение #{item['id']}\nТема: {category}\nСтатус: {status}\nОт: {identity(item)}\n\n{item['text']}"
+    header = f"🆘 Обращение #{item['id']}\nТема: {category}\nСтатус: {status}\nОт: {identity(item)}\n\n"
+    text = item["text"]
+    budget = SUPPORT_TEXT_LIMIT - len(header) - len(TRUNCATION_MARKER)
+    if len(header) + len(text) > SUPPORT_TEXT_LIMIT:
+        text = text[:max(0, budget)] + TRUNCATION_MARKER
+    return header + text
 
 
 def master_keyboard(request_id):
@@ -149,7 +158,8 @@ async def list_master_requests(update: Update, context: ContextTypes.DEFAULT_TYP
 
 async def master_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    # Безусловный answer() здесь глушил бы alert-текст ошибок (F-N1-12):
+    # Telegram принимает только первый ответ на callback.
     try:
         _, decision, raw_id = query.data.split(":")
         item = access().review_master_request(int(raw_id), decision == "approve", update.effective_user.id)
@@ -176,6 +186,7 @@ async def master_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await send_user_notification(item["user_id"], notification)
     except (BadRequest, RuntimeError) as error:
         result += f"\n⚠️ Уведомление заявителю не отправлено: {error}"
+    await query.answer()
     await query.edit_message_text(result)
 
 
@@ -201,7 +212,7 @@ async def list_support_requests(update: Update, context: ContextTypes.DEFAULT_TY
 
 async def support_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
-    await query.answer()
+    # Безусловный answer() глушил бы alert-текст ошибок (F-N1-12).
     try:
         _, action, raw_id = query.data.split(":")
         request_id = int(raw_id)
@@ -217,6 +228,7 @@ async def support_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except (PermissionError, ValueError) as error:
             await query.answer(str(error), show_alert=True)
             return
+        await query.answer()
         await query.edit_message_text(
             support_request_text(item), reply_markup=support_keyboard(item["id"], item["status"])
         )
@@ -233,6 +245,7 @@ async def support_callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
     context.user_data["support_reply_id"] = request_id
+    await query.answer()
     await query.message.reply_text("Отправь одним сообщением ответ пользователю. После отправки обращение будет закрыто.")
 
 

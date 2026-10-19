@@ -235,5 +235,40 @@ class GenerationReferenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(Context.user_data["generation_references"]), 1)
 
 
+class DownloadImageGuardTests(unittest.TestCase):
+    """F-N1-15: URL от провайдера — только https, чтение с лимитом 20 МБ."""
+
+    def test_non_https_scheme_is_rejected(self):
+        from app.generator import _download_image
+
+        for url in ("http://evil.example/image.png", "file:///etc/passwd", "ftp://host/x"):
+            with self.assertRaises(RuntimeError):
+                _download_image(url)
+
+    def test_oversized_response_is_rejected(self):
+        from app import generator
+        from app.generator import _DOWNLOAD_MAX_BYTES, _download_image
+
+        class FakeResponse:
+            def __init__(self, data):
+                self.data = data
+
+            def read(self, size=-1):
+                return self.data[:size] if size and size > 0 else self.data
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with patch.object(generator, "urlopen", return_value=FakeResponse(b"x" * (_DOWNLOAD_MAX_BYTES + 1))):
+            with self.assertRaises(RuntimeError):
+                _download_image("https://provider.example/image.png")
+
+        with patch.object(generator, "urlopen", return_value=FakeResponse(b"png-bytes")):
+            self.assertEqual(_download_image("https://provider.example/image.png"), b"png-bytes")
+
+
 if __name__ == "__main__":
     unittest.main()

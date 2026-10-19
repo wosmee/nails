@@ -11,6 +11,7 @@ def sqlite_connection(database_path: Path | str):
     connection = sqlite3.connect(str(database_path))
     connection.row_factory = sqlite3.Row
     try:
+        connection.execute("PRAGMA busy_timeout = 30000")
         yield connection
     finally:
         connection.close()

@@ -65,8 +65,8 @@ def _end_operation(context: ContextTypes.DEFAULT_TYPE, key: str) -> None:
     context.application.bot_data.setdefault("active_operations", set()).discard(key)
 
 
-WEB_CATALOG_URL = "https://nailmood.pages.dev/?v=20261019-materials-filter"
-ADMIN_WEBAPP_URL = "https://nailmood-admin.vinogradrossii.workers.dev/?v=20260823-owner-access"
+WEB_CATALOG_URL = "https://nailmood.pages.dev/?v=20261019-audit-wave2"
+ADMIN_WEBAPP_URL = "https://nailmood-admin.vinogradrossii.workers.dev/?v=20261019-audit-wave2"
 WORKER_API_URL = "https://nailmood-api.vinogradrossii.workers.dev"
 PACKAGE_PRODUCTS = {"Старт": "package-starter", "Любитель": "package-fan"}
 
@@ -133,9 +133,14 @@ async def sync_website_role(user_id, role, actor_id=None):
 
 async def favorite_ids(user_id):
     remote = remote_favorites()
+    local_ids = [item["id"] for item in catalog().list_favorites(user_id)]
     if not remote:
-        return [item["id"] for item in catalog().list_favorites(user_id)]
-    return await asyncio.to_thread(remote.merge_local, user_id, [item["id"] for item in catalog().list_favorites(user_id)])
+        return local_ids
+    try:
+        return await asyncio.to_thread(remote.merge_local, user_id, local_ids)
+    except RuntimeError:
+        logging.warning("Воркер недоступен; избранное пользователя %s показано из локальной базы", user_id)
+        return local_ids
 
 
 async def toggle_favorite(user_id, design_id):
@@ -144,7 +149,11 @@ async def toggle_favorite(user_id, design_id):
         return catalog().toggle_favorite(user_id, design_id)
     local_favorite = catalog().is_favorite(user_id, design_id)
     favorite = not local_favorite
-    remote_favorite = await asyncio.to_thread(remote.set_favorite, user_id, design_id, favorite)
+    try:
+        remote_favorite = await asyncio.to_thread(remote.set_favorite, user_id, design_id, favorite)
+    except RuntimeError:
+        logging.warning("Воркер недоступен; избранное пользователя %s переключено локально", user_id)
+        return catalog().toggle_favorite(user_id, design_id)
     if remote_favorite != local_favorite:
         catalog().toggle_favorite(user_id, design_id)
     return remote_favorite
@@ -640,13 +649,13 @@ def format_design(item):
         return md_escape(", ".join(json.loads(value)) if value.startswith("[") else value)
 
     title = md_escape(item["title"])
-    shape_length = f"{item['shape'].title()} · {item['length'].title()}"
+    shape_length = f"{md_escape(item['shape'].title())} · {md_escape(item['length'].title())}"
     card_number = item.get("id")
     number_line = f"🆔 *Карточка №{card_number}*\n" if card_number is not None else ""
     primary = f"{number_line}💅 *{title}*\n✦ *{shape_length}* ✦\n\n{md_escape(item['description'])}"
     secondary = [
         f"🎨 _Цвета: {values('colors') or '—'}_",
-        f"🌷 _Стиль: {item['style'] or '—'}_",
+        f"🌷 _Стиль: {md_escape(item['style']) or '—'}_",
         f"✨ _Техника: {values('technique') or '—'}_",
     ]
     if values("decor"):
@@ -659,6 +668,26 @@ def format_design(item):
         creator = md_escape(item.get("creator_username") or "мастер без username")
         secondary.append(f"_Работа мастера: {creator}_")
     return primary + "\n\n" + "\n".join(secondary)
+
+
+CAPTION_LIMIT = 1024
+
+
+def truncate_caption(text: str, limit: int = CAPTION_LIMIT) -> str:
+    """Telegram photo captions are limited; balance MARKDOWN markers so the cut caption still parses."""
+    if len(text) <= limit:
+        return text
+    marker = "…"
+    cut = text[:limit - len(marker) - 3]
+    for char in ("*", "_", "`"):
+        if len(re.findall(rf"(?<!\\){re.escape(char)}", cut)) % 2:
+            cut += char
+    return cut + marker
+
+
+def caption_for(item) -> str:
+    """format_design truncated to Telegram's caption limit for send_photo usage."""
+    return truncate_caption(format_design(item))
 
 
 def format_first_start_log(entries: list[dict]) -> str:
@@ -1030,7 +1059,7 @@ async def receive_support_message(update: Update, context: ContextTypes.DEFAULT_
         image = ROOT / card["image_path"]
         if image.is_file():
             with image.open("rb") as photo:
-                await update.message.reply_photo(InputFile(photo, filename=image.name), caption=format_design(card), parse_mode=ParseMode.MARKDOWN, reply_markup=card_management_keyboard(design_id))
+                await update.message.reply_photo(InputFile(photo, filename=image.name), caption=caption_for(card), parse_mode=ParseMode.MARKDOWN, reply_markup=card_management_keyboard(design_id))
         else:
             await update.message.reply_text(format_design(card), parse_mode=ParseMode.MARKDOWN, reply_markup=card_management_keyboard(design_id))
         return
@@ -1081,7 +1110,7 @@ async def receive_support_message(update: Update, context: ContextTypes.DEFAULT_
         image = ROOT / card["image_path"]
         if image.is_file():
             with image.open("rb") as photo:
-                await update.message.reply_photo(InputFile(photo, filename=image.name), caption=format_design(card), parse_mode=ParseMode.MARKDOWN, reply_markup=master_draft_keyboard(master_draft_id))
+                await update.message.reply_photo(InputFile(photo, filename=image.name), caption=caption_for(card), parse_mode=ParseMode.MARKDOWN, reply_markup=master_draft_keyboard(master_draft_id))
         else:
             await update.message.reply_text(format_design(card), parse_mode=ParseMode.MARKDOWN, reply_markup=master_draft_keyboard(master_draft_id))
         return
@@ -1366,12 +1395,20 @@ async def receive_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=upload_keyboard(),
         )
         return
+    if result.rejected:
+        destination.unlink(missing_ok=True)
+        await update.message.reply_text(
+            "🤖 AI не распознал маникюр на фото — карточка не создана, файл удалён. "
+            "Отправь снимок, где ногти видны крупно и чётко, либо другое фото.",
+            reply_markup=upload_keyboard(),
+        )
+        return
     context.user_data["upload_count"] = count + 1
     card = catalog().get_design_by_image_path(destination.relative_to(ROOT).as_posix())
     if context.user_data.get("upload_catalog_kind") == "мастера":
         await update.message.reply_photo(
             photo=photo.file_id,
-            caption="📝 *Черновик для каталога мастеров*\n\n" + format_design(card) + "\n\nПроверь AI-описание. Можешь опубликовать его, либо нажать «Изменить описание» и отправить свой текст.",
+            caption=truncate_caption("📝 *Черновик для каталога мастеров*\n\n" + format_design(card) + "\n\nПроверь AI-описание. Можешь опубликовать его, либо нажать «Изменить описание» и отправить свой текст."),
             parse_mode=ParseMode.MARKDOWN,
             reply_markup=master_draft_keyboard(card["id"]),
         )
@@ -1507,7 +1544,9 @@ async def show_catalog(update, context, page, catalog_kind="общий"):
         return
     item = items[0]
     image = ROOT / item["image_path"]
-    caption = format_design(item) + f"\n\n_{page + 1} из {total}_"
+    suffix = f"\n\n_{page + 1} из {total}_"
+    text = format_design(item) + suffix
+    caption = truncate_caption(format_design(item), CAPTION_LIMIT - len(suffix)) + suffix
     favorite = item["id"] in await favorite_ids(update.effective_user.id)
     keyboard = catalog_keyboard(page, total, active_filters(context), item["id"], favorite, catalog_kind, user_role(update.effective_user.id))
     if query:
@@ -1519,13 +1558,13 @@ async def show_catalog(update, context, page, catalog_kind="общий"):
                 with image.open("rb") as photo:
                     await query.message.chat.send_photo(InputFile(photo, filename=image.name), caption=caption, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
             else:
-                await query.message.chat.send_message(caption, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
+                await query.message.chat.send_message(text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
     else:
         if image.is_file():
             with image.open("rb") as photo:
                 await update.message.reply_photo(InputFile(photo, filename=image.name), caption=caption, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
         else:
-            await update.message.reply_text(caption, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
+            await update.message.reply_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
 
 
 async def show_favorites(update, context, page):
@@ -1543,7 +1582,9 @@ async def show_favorites(update, context, page):
         return
     item = items[page]
     image = ROOT / item["image_path"]
-    caption = format_design(item) + f"\n\n_Избранное: {page + 1} из {len(items)}_"
+    suffix = f"\n\n_Избранное: {page + 1} из {len(items)}_"
+    text = format_design(item) + suffix
+    caption = truncate_caption(format_design(item), CAPTION_LIMIT - len(suffix)) + suffix
     keyboard = favorites_keyboard(page, len(items), item["id"])
     if query and query.message.photo and image.is_file():
         await _replace_card_message(query, image, caption, keyboard)
@@ -1553,12 +1594,12 @@ async def show_favorites(update, context, page):
             with image.open("rb") as photo:
                 await query.message.chat.send_photo(InputFile(photo, filename=image.name), caption=caption, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
         else:
-            await query.message.chat.send_message(caption, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
+            await query.message.chat.send_message(text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
     elif image.is_file():
         with image.open("rb") as photo:
             await update.message.reply_photo(InputFile(photo, filename=image.name), caption=caption, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
     else:
-        await update.message.reply_text(caption, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
+        await update.message.reply_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=keyboard)
 
 
 async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):

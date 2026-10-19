@@ -256,5 +256,74 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual(json.loads(design["design_types"]), ["френч"])
 
 
+class CatalogIntegrityTests(unittest.TestCase):
+    """F-N1-11: FK-каскады, чистка сирот и UNIQUE-индекс по image_path."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.database = Path(self.tmp.name) / "nails.db"
+        self.catalog = Catalog(self.database)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def create_design(self, title="Карточка", image_path="photos/card.jpg", **changes):
+        defaults = dict(description="Описание", shape="миндаль", length="средняя", colors=["розовый"], style="минимализм", decor=[], technique=[], status="опубликован", design_types=[])
+        defaults.update(changes)
+        return self.catalog.create_design(title=title, image_path=image_path, **defaults)
+
+    def test_foreign_keys_are_enabled_and_favorites_cascade_with_the_design(self):
+        with self.catalog._connection() as connection:
+            self.assertEqual(connection.execute("PRAGMA foreign_keys").fetchone()[0], 1)
+        design_id = self.create_design()
+        self.catalog.toggle_favorite(42, design_id)
+        self.assertTrue(self.catalog.delete_design(design_id))
+        with self.catalog._connection() as connection:
+            orphans = connection.execute("SELECT COUNT(*) FROM favorites WHERE design_id = ?", (design_id,)).fetchone()[0]
+        self.assertEqual(orphans, 0)
+
+    def test_orphan_favorites_are_cleaned_when_the_catalog_initializes(self):
+        design_id = self.create_design()
+        raw = sqlite3.connect(self.database)
+        try:
+            # Сирота создаётся в обход FK (как в старой схеме без PRAGMA foreign_keys).
+            raw.execute("PRAGMA foreign_keys = OFF")
+            raw.execute("INSERT INTO favorites (user_id, design_id) VALUES (42, ?)", (design_id + 1000,))
+            raw.commit()
+            self.assertEqual(raw.execute("SELECT COUNT(*) FROM favorites").fetchone()[0], 1)
+        finally:
+            raw.close()
+
+        Catalog(self.database)  # повторная инициализация чистит сирот
+
+        with self.catalog._connection() as connection:
+            self.assertEqual(connection.execute("SELECT COUNT(*) FROM favorites").fetchone()[0], 0)
+
+    def test_image_path_is_unique(self):
+        with self.catalog._connection() as connection:
+            row = connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_designs_image_path_unique'"
+            ).fetchone()
+        self.assertIsNotNone(row)
+        self.create_design("Первая", image_path="photos/dup.jpg")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.create_design("Вторая", image_path="photos/dup.jpg")
+
+    def test_busy_timeout_is_thirty_seconds(self):
+        with self.catalog._connection() as connection:
+            self.assertEqual(connection.execute("PRAGMA busy_timeout").fetchone()[0], 30000)
+
+
+class SharedConnectionTimeoutTests(unittest.TestCase):
+    """F-N1-16: единый busy_timeout=30000 в общем хелпере app/db.py."""
+
+    def test_sqlite_connection_sets_thirty_second_busy_timeout(self):
+        from app.db import sqlite_connection
+
+        with tempfile.TemporaryDirectory() as directory:
+            with sqlite_connection(Path(directory) / "nails.db") as connection:
+                self.assertEqual(connection.execute("PRAGMA busy_timeout").fetchone()[0], 30000)
+
+
 if __name__ == "__main__":
     unittest.main()

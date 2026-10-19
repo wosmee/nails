@@ -1,4 +1,5 @@
 import json
+import logging
 import random
 import sqlite3
 from contextlib import contextmanager
@@ -84,8 +85,9 @@ class Catalog:
         connection = sqlite3.connect(self.database_path)
         connection.row_factory = sqlite3.Row
         try:
-            connection.execute("PRAGMA busy_timeout = 5000")
+            connection.execute("PRAGMA busy_timeout = 30000")
             connection.execute("PRAGMA journal_mode = WAL")
+            connection.execute("PRAGMA foreign_keys = ON")
             yield connection
         finally:
             connection.close()
@@ -138,10 +140,19 @@ class Catalog:
                 WHEN 'claw' THEN 'когти'
                 WHEN 'claws' THEN 'когти'
                 ELSE lower(trim(shape)) END""")
+            # Одноразовая (идемпотентная) чистка сирот, оставшихся до включения PRAGMA foreign_keys.
+            connection.execute("DELETE FROM favorites WHERE design_id NOT IN (SELECT id FROM designs)")
+            connection.execute("DELETE FROM metadata_audit WHERE design_id NOT IN (SELECT id FROM designs)")
             connection.execute("CREATE INDEX IF NOT EXISTS idx_designs_catalog_status ON designs(catalog_kind, status, created_at DESC, id DESC)")
             connection.execute("CREATE INDEX IF NOT EXISTS idx_designs_image_path ON designs(image_path)")
             connection.execute("CREATE INDEX IF NOT EXISTS idx_designs_image_hash ON designs(ai_image_hash)")
             connection.execute("CREATE INDEX IF NOT EXISTS idx_favorites_user_created ON favorites(user_id, created_at DESC, design_id DESC)")
+            if not connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_designs_image_path_unique'").fetchone():
+                duplicates = connection.execute("SELECT image_path FROM designs GROUP BY image_path HAVING COUNT(*) > 1").fetchone()
+                if duplicates is None:
+                    connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_designs_image_path_unique ON designs(image_path)")
+                else:
+                    logging.warning("UNIQUE-индекс по designs.image_path не создан: найдены дубли (%s)", duplicates[0])
             connection.commit()
 
     def create_design(self, title, description, shape, length, colors, style, decor, technique, image_path, source_url="", source_type="собственное фото", status="черновик", design_types=None, materials=None, ai_image_hash="", ai_analyzed_at="", ai_confidence=None, ai_review_status="", creator_id=None, creator_username="", catalog_kind="общий"):

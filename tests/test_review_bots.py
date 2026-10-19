@@ -121,6 +121,31 @@ class ReviewBotFormattingTests(unittest.TestCase):
         self.assertIn("Статус: ожидает", text)
         self.assertIn("Не открывается каталог", text)
 
+    def test_long_support_text_is_truncated_to_the_telegram_limit_with_a_marker(self):
+        text = support_request_text({
+            "id": 11,
+            "user_id": 404,
+            "username": "talkative",
+            "display_name": "Мария",
+            "category": "payment",
+            "text": "а" * 4090,
+        })
+        self.assertLessEqual(len(text), 4096)
+        self.assertIn("…(обрезано)", text)
+        self.assertTrue(text.startswith("🆘 Обращение #11"))
+
+    def test_short_support_text_is_kept_intact_without_a_marker(self):
+        text = support_request_text({
+            "id": 12,
+            "user_id": 505,
+            "username": "brief",
+            "display_name": "Анна",
+            "category": "other",
+            "text": "Короткий вопрос",
+        })
+        self.assertIn("Короткий вопрос", text)
+        self.assertNotIn("обрезано", text)
+
     def test_support_request_buttons_allow_claiming_work(self):
         from app.review_bots import support_keyboard
 
