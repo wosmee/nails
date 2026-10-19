@@ -1,6 +1,12 @@
-"""Build and deploy all NailMood public layers in a fixed order."""
+"""Build and deploy all NailMood public layers in a fixed order.
+
+Before any deployment step the script runs test gates (python unittest and
+worker vitest). A failed gate aborts the whole deploy; pass ``--skip-tests``
+on the command line only for emergency deploys.
+"""
 from __future__ import annotations
 
+import argparse
 import os
 import subprocess
 from collections.abc import Callable
@@ -8,6 +14,8 @@ from pathlib import Path
 from subprocess import CalledProcessError
 
 CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
+
+GATE_OUTPUT_TAIL_LINES = 40
 
 
 def _run(
@@ -24,13 +32,58 @@ def _run(
     return result.stdout or ""
 
 
-def deploy_all(root: Path, *, runner: CommandRunner = subprocess.run) -> list[str]:
-    """Build the catalog and deploy API, Worker Assets, then Pages production."""
+def _tail(text: str, limit: int = GATE_OUTPUT_TAIL_LINES) -> str:
+    lines = [line for line in text.splitlines() if line.strip()]
+    if len(lines) > limit:
+        lines = lines[-limit:]
+    return "\n".join(lines)
+
+
+def _run_gate(
+    runner: CommandRunner,
+    command: list[str],
+    cwd: Path,
+    gate: str,
+) -> str:
+    try:
+        result = runner(command, cwd=cwd, capture_output=True, text=True, check=True)
+    except CalledProcessError as error:
+        output = "\n".join(part for part in (error.stdout or "", error.stderr or "") if part)
+        tail = _tail(output)
+        detail = f"\nХвост вывода:\n{tail}" if tail else ""
+        raise RuntimeError(f"Гейт {gate} не пройден, деплой остановлен.{detail}") from error
+    return result.stdout or ""
+
+
+def deploy_all(
+    root: Path,
+    *,
+    runner: CommandRunner = subprocess.run,
+    skip_tests: bool = False,
+) -> list[str]:
+    """Run test gates, build the catalog and deploy API, Worker Assets, then Pages production."""
     root = Path(root)
     npm = "npx.cmd" if os.name == "nt" else "npx"
     python = root / ".venv311" / "Scripts" / "python.exe"
     web_catalog = root / "web-catalog"
     outputs = []
+    if not skip_tests:
+        outputs.append(
+            _run_gate(
+                runner,
+                [str(python), "-m", "unittest", "discover", "-s", "tests"],
+                root,
+                "python-тесты (unittest discover)",
+            )
+        )
+        outputs.append(
+            _run_gate(
+                runner,
+                ["node", "node_modules/vitest/vitest.mjs", "run"],
+                root / "cloudflare-worker",
+                "worker-тесты (vitest run)",
+            )
+        )
     outputs.append(_run(runner, [str(python), "web-catalog/build_catalog.py"], root, "сборка каталога"))
     outputs.append(
         _run(
@@ -59,7 +112,18 @@ def deploy_all(root: Path, *, runner: CommandRunner = subprocess.run) -> list[st
     return outputs
 
 
+def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--skip-tests",
+        action="store_true",
+        help="аварийный обход тестовых гейтов (только при горящем проде)",
+    )
+    return parser.parse_args(argv)
+
+
 if __name__ == "__main__":
-    for output in deploy_all(Path(__file__).resolve().parents[1]):
+    args = _parse_args()
+    for output in deploy_all(Path(__file__).resolve().parents[1], skip_tests=args.skip_tests):
         if output.strip():
             print(output, end="" if output.endswith("\n") else "\n")
