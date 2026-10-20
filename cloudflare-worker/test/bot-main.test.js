@@ -3,6 +3,7 @@
 // мок AI-провайдеров через тот же сервер (AI_BASE_URL/IMAGE_AI_BASE_URL).
 // api.telegram.org из среды недостижим — всё только через mock.
 import { createServer } from "node:http";
+import { createHmac } from "node:crypto";
 import { describe, expect, it, beforeAll, afterAll, beforeEach } from "vitest";
 import worker from "../src/index.js";
 import { resetBotInfoCache } from "../src/bots.js";
@@ -117,6 +118,14 @@ function envFor(db, extra = {}) {
     IMAGE_AI_API_KEY: "image-key", IMAGE_AI_BASE_URL: `${apiRoot}/ai`, IMAGE_AI_MODEL: "image",
     ...extra,
   };
+}
+
+function signedInitData(telegramId, botToken) {
+  const params = new URLSearchParams({ user: JSON.stringify({ id: telegramId }), auth_date: String(Math.floor(Date.now() / 1000)) });
+  const secret = createHmac("sha256", "WebAppData").update(botToken).digest();
+  const checkString = [...params.entries()].sort(([left], [right]) => left.localeCompare(right)).map(([key, value]) => `${key}=${value}`).join("\n");
+  params.set("hash", createHmac("sha256", secret).update(checkString).digest("hex"));
+  return params.toString();
 }
 
 function messageUpdate(updateId, user, messagePart) {
@@ -280,6 +289,22 @@ describe("клиентский бот (фаза 3)", () => {
     expect(photo.payload.caption).toMatch(/1 из 1_$/);
   });
 
+  it("каталог: favorite-toggle на странице 0 НЕ перетасовывает выдачу (баг приёмки 20.10)", async () => {
+    const db = createDb();
+    await seedDesign(db, { id: 1 });
+    await seedDesign(db, { id: 2 });
+    await seedDesign(db, { id: 3 });
+    const env = envFor(db);
+    await post(db, callbackUpdate(1075, USER, "catalog:0"), env);
+    const before = lastSend("sendPhoto").payload.photo;
+    await post(db, callbackUpdate(1076, USER, "favorite:1:0"), env);
+    const after = lastSend("sendPhoto").payload.photo;
+    expect(after).toBe(before); // та же карточка, сид не менялся
+    // А явный вход в каталог сид обновляет — порядок может смениться, но это не падает.
+    await post(db, callbackUpdate(1077, USER, "catalog:0"), env);
+    expect(lastSend("sendPhoto").payload.caption).toMatch(/1 из 3_$/);
+  });
+
   it("фильтры: повторный клик по значению снимает его", async () => {
     const db = createDb();
     await seedDesign(db, { id: 1, colors: '["красный"]' });
@@ -351,6 +376,38 @@ describe("клиентский бот (фаза 3)", () => {
     const db = createDb();
     await post(db, textUpdate(1110, USER, "просто текст"));
     expect(sends("sendMessage").length).toBe(0);
+  });
+
+  it("поддержка: категория гаснет после отправки — следующий текст и фото НЕ в поддержку (баг приёмки 20.10)", async () => {
+    const db = createDb();
+    const env = envFor(db);
+    await post(db, callbackUpdate(1112, USER, "support:category:other"), env);
+    await post(db, textUpdate(1113, USER, "первое обращение"), env);
+    const firstRow = await db.prepare("SELECT id,text FROM bot_support_requests WHERE user_id=?").bind(USER_ID).first();
+    expect(firstRow.text).toBe("первое обращение");
+    const stateAfterText = await db.prepare("SELECT state_json FROM bot_states WHERE bot='main' AND user_id=?").bind(USER_ID).first();
+    expect(JSON.parse(stateAfterText.state_json).supportCategory).toBeUndefined();
+    // Следующий обычный текст уже не создаёт обращение.
+    await post(db, textUpdate(1114, USER, "просто болтаю"), env);
+    const countText = await db.prepare("SELECT COUNT(*) AS n FROM bot_support_requests WHERE user_id=?").bind(USER_ID).first();
+    expect(countText.n).toBe(1);
+    // И фото без активной поддержки не уходит ни в поддержку, ни в референсы (нет generation_active).
+    await post(db, photoUpdate(1115, USER, "ph-x", "какая-то фотка"), env);
+    const countAll = await db.prepare("SELECT COUNT(*) AS n FROM bot_support_requests WHERE user_id=?").bind(USER_ID).first();
+    expect(countAll.n).toBe(1);
+    expect(await db.prepare("SELECT COUNT(*) AS n FROM bot_media WHERE user_id=?").bind(USER_ID).first()).toEqual({ n: 0 });
+  });
+
+  it("поддержка: фото-обращение тоже гасит категорию", async () => {
+    const db = createDb();
+    const env = envFor(db);
+    await post(db, callbackUpdate(1116, USER, "support:category:catalog"), env);
+    await post(db, photoUpdate(1117, USER, "ph-sup", "сломалась карточка"), env);
+    const row = await db.prepare("SELECT text,attachment_path FROM bot_support_requests WHERE user_id=?").bind(USER_ID).first();
+    expect(row.text).toBe("сломалась карточка");
+    expect(row.attachment_path.startsWith("tg:")).toBe(true);
+    const state = await db.prepare("SELECT state_json FROM bot_states WHERE bot='main' AND user_id=?").bind(USER_ID).first();
+    expect(JSON.parse(state.state_json).supportCategory).toBeUndefined();
   });
 
   it("заявка мастера: кружок → master_requests + видео и кнопки мастер-боту", async () => {
@@ -614,6 +671,27 @@ describe("клиентский бот (фаза 3)", () => {
     await post(db, textUpdate(1311, USER, "карточка не открывается"), env);
     const row = await db.prepare("SELECT category,text FROM bot_support_requests WHERE user_id=?").bind(USER_ID).first();
     expect(row).toEqual({ category: "catalog", text: "карточка не открывается" });
+  });
+
+  it("сайт: initData тест-бота принимается в TG_TEST_MODE (баг приёмки 20.10)", async () => {
+    const db = createDb();
+    const env = envFor(db);
+    const initData = signedInitData(USER_ID, "1000:TESTMAIN");
+    const request = new Request("https://api.example/me/favorites", { headers: { "X-Telegram-Init-Data": initData } });
+    const res = await worker.fetch(request, env);
+    expect(res.status).toBe(200);
+    expect((await res.json()).designIds).toEqual([]);
+    // Прод-токен по-прежнему принимается.
+    const prodRequest = new Request("https://api.example/me/favorites", {
+      headers: { "X-Telegram-Init-Data": signedInitData(USER_ID, "9999:PROD") },
+    });
+    const prodRes = await worker.fetch(prodRequest, { ...env, TELEGRAM_BOT_TOKEN: "9999:PROD" });
+    expect(prodRes.status).toBe(200);
+    // Без тест-режима initData тест-бота отвергается (fail-closed после cutover).
+    const prodOnly = await worker.fetch(new Request("https://api.example/me/favorites", {
+      headers: { "X-Telegram-Init-Data": signedInitData(USER_ID + 1, "1000:TESTMAIN") },
+    }), { ...env, TG_TEST_MODE: "false", TELEGRAM_BOT_TOKEN: "9999:PROD" });
+    expect(prodOnly.status).toBe(401);
   });
 
   it("ошибка обработчика не роняет вебхук в 500", async () => {

@@ -280,22 +280,28 @@ export async function verifyTelegramInitData(initData, botToken) {
   return user;
 }
 
-async function authenticatedUser(db, request, botAuthSecret, telegramBotToken) {
+async function authenticatedUser(db, request, botAuthSecret, telegramBotToken, testMainBotToken = "") {
   const telegramId = await verifiedTelegramId(request, botAuthSecret);
   if (telegramId) {
     await db.prepare("INSERT OR IGNORE INTO users (id,telegram_id) VALUES (?,?)").bind(randomUUID(), telegramId).run();
     return db.prepare("SELECT id,telegram_id,role FROM users WHERE telegram_id=?").bind(telegramId).first();
   }
   const initData = request.headers.get("X-Telegram-Init-Data");
-  if (!initData || !telegramBotToken) return null;
-  try {
-    const telegramUser = await verifyTelegramInitData(initData, telegramBotToken);
-    const id = String(telegramUser.id);
-    await db.prepare("INSERT OR IGNORE INTO users (id,telegram_id) VALUES (?,?)").bind(randomUUID(), id).run();
-    return db.prepare("SELECT id,telegram_id,role FROM users WHERE telegram_id=?").bind(id).first();
-  } catch {
-    return null;
+  if (!initData) return null;
+  // Фаза 3: WebApp сайт открывается и из прод-бота, и (до cutover) из тест-бота,
+  // а initData подписывается токеном ТОГО бота, из которого открыли. Пробуем
+  // прод-токен, затем тест-токен основного бота — иначе сайт из тест-бота
+  // отдаёт unauthorized (баг живой приёмки 20.10).
+  const candidates = [telegramBotToken, testMainBotToken].filter(t => t);
+  for (const token of candidates) {
+    try {
+      const telegramUser = await verifyTelegramInitData(initData, token);
+      const id = String(telegramUser.id);
+      await db.prepare("INSERT OR IGNORE INTO users (id,telegram_id) VALUES (?,?)").bind(randomUUID(), id).run();
+      return db.prepare("SELECT id,telegram_id,role FROM users WHERE telegram_id=?").bind(id).first();
+    } catch { /* пробуем следующий токен */ }
   }
+  return null;
 }
 
 export async function verifiedTelegramId(request, secret) {
@@ -340,7 +346,10 @@ export default {
   }
   // Фаза 2 миграции: вебхуки четырёх ботов (секрет в X-Telegram-Bot-Api-Secret-Token).
   if (url.pathname.startsWith("/tg/")) return handleBotRoute(request, env, url, executionCtx);
-  const user = await authenticatedUser(env.DB, request, env.BOT_AUTH_SECRET, env.TELEGRAM_BOT_TOKEN);
+  // Тест-токен сайта принимается только в TG_TEST_MODE — после cutover (фаза 6)
+  // режим переключится, и initData тест-бота снова перестанет действовать.
+  const testWebToken = String(env.TG_TEST_MODE || "") === "true" ? String(env.TEST_MAIN_BOT_TOKEN || "").trim() : "";
+  const user = await authenticatedUser(env.DB, request, env.BOT_AUTH_SECRET, env.TELEGRAM_BOT_TOKEN, testWebToken);
     const ownerTelegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
     const configuredOwnerId = String(env.ADMIN_TELEGRAM_USER_ID || "");
     const isOwner = (user && user.telegram_id === configuredOwnerId) || ownerTelegramId === configuredOwnerId;

@@ -189,13 +189,15 @@ function displayName(user) {
 
 // ---------- каталог ----------
 
-async function showCatalog(ctx, deps, page, catalogKind) {
+async function showCatalog(ctx, deps, page, catalogKind, { freshSeed = false } = {}) {
   const { db, env } = deps;
   const userId = ctx.from.id;
   const state = await loadState(db, BOT, userId);
   state.catalogSeeds = state.catalogSeeds || {};
-  // catalog:0 и /catalog обновляют сид — новый случайный порядок (как в bot.py).
-  if (page === 0 || state.catalogSeeds[catalogKind] === undefined) state.catalogSeeds[catalogKind] = newSeed();
+  // Сид обновляется ТОЛЬКО по явному входу в каталог (/catalog, catalog:0) —
+  // как catalog_random_seed в bot.py. Иначе favorite-toggle на странице 0
+  // перетасовывал колоду, и пользователь «терял» карточку (баг приёмки 20.10).
+  if (freshSeed || state.catalogSeeds[catalogKind] === undefined) state.catalogSeeds[catalogKind] = newSeed();
   await saveState(db, BOT, userId, state);
 
   const { items, total } = await designPage(db, {
@@ -429,7 +431,7 @@ export function registerMainHandlers(bot, deps) {
     await recordMenuMessage(db, ctx.from.id, menu.chat.id, menu.message_id);
   });
 
-  bot.command("catalog", ctx => showCatalog(ctx, deps, 0, "общий"));
+  bot.command("catalog", ctx => showCatalog(ctx, deps, 0, "общий", { freshSeed: true }));
   bot.command("favorites", ctx => showFavorites(ctx, deps, 0));
 
   bot.command("support", async ctx => {
@@ -596,12 +598,14 @@ export function registerMainHandlers(bot, deps) {
 
   bot.callbackQuery(/^catalog:(\d+)$/, async ctx => {
     await ctx.answerCallbackQuery();
-    await showCatalog(ctx, deps, Number(ctx.match[1]), "общий");
+    const page = Number(ctx.match[1]);
+    await showCatalog(ctx, deps, page, "общий", { freshSeed: page === 0 });
   });
 
   bot.callbackQuery(/^masters:(\d+)$/, async ctx => {
     await ctx.answerCallbackQuery();
-    await showCatalog(ctx, deps, Number(ctx.match[1]), "мастера");
+    const page = Number(ctx.match[1]);
+    await showCatalog(ctx, deps, page, "мастера", { freshSeed: page === 0 });
   });
 
   bot.callbackQuery("favorites", async ctx => {
@@ -872,6 +876,10 @@ export function registerMainHandlers(bot, deps) {
       return;
     }
     const row = await insertSupportRequest(db, ctx.from, text, category);
+    // Обращение отправлено — гасим категорию ДО ответа (иначе любой следующий
+    // текст и фото продолжат уходить в поддержку; баг приёмки 20.10).
+    delete state.supportCategory;
+    await saveState(db, BOT, ctx.from.id, state);
     await ctx.reply(`✅ Обращение #${row.id} отправлено в поддержку. Ответ придёт сюда.`, {
       reply_markup: menuKeyboard(await userRole(db, env, ctx.from.id)),
     });
@@ -898,6 +906,9 @@ export function registerMainHandlers(bot, deps) {
       } catch (error) {
         console.error("Не удалось скачать фото обращения", error?.message || error);
       }
+      // Как и с текстом: обращение закрыто — категория гаснет.
+      delete state.supportCategory;
+      await saveState(db, BOT, userId, state);
       await ctx.reply(`✅ Обращение #${row.id} с фотографией отправлено в поддержку. Ответ придёт сюда.`, {
         reply_markup: menuKeyboard(await userRole(db, env, userId)),
       });
