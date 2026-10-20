@@ -13,6 +13,7 @@
 // - §41: ошибка обработчика не должна ронять ответ в 500 — Telegram бесконечно
 //   ретраил бы битый апдейт; пишем console.error и отвечаем 200.
 import { Bot, webhookCallback } from "grammy";
+import { registerMainHandlers } from "./bot-main.js";
 
 export const BOT_KINDS = ["main", "master", "support", "receipt"];
 
@@ -60,8 +61,9 @@ const jsonResponse = (data, status = 200) => new Response(JSON.stringify(data), 
   status, headers: { "content-type": "application/json" },
 });
 
-// Скелетное поведение (фаза 2): подтверждение жизни и эхо. Полноценные
-// команды — фазы 3–4; они будут регистрироваться здесь же через registerHandlers.
+// Скелетное поведение (фаза 2) для ботов, которые ещё не портированы:
+// подтверждение жизни и эхо. Клиентский бот (main) портирован в фазе 3 —
+// registerMainHandlers; мастер/сапорт/чеки — фаза 4.
 function registerSkeletonHandlers(bot, kind) {
   bot.command("start", ctx => ctx.reply(
     `NailMood (${BOT_LABELS[kind]}): бот работает на Cloudflare — скелет фазы 2 миграции. Полноценные команды появятся позже.`
@@ -70,7 +72,7 @@ function registerSkeletonHandlers(bot, kind) {
   bot.on("message:text", ctx => ctx.reply(`эхо: ${String(ctx.message.text).slice(0, 3500)}`));
 }
 
-export function makeBot(kind, env) {
+export function makeBot(kind, env, executionCtx = null) {
   const botInfo = botInfoCache.get(kind);
   const options = {};
   if (botInfo) options.botInfo = botInfo;
@@ -81,7 +83,15 @@ export function makeBot(kind, env) {
     const message = err?.error instanceof Error ? err.error.message : String(err);
     console.error(`tg ${kind} handler error:`, message.slice(0, 300));
   });
-  registerSkeletonHandlers(bot, kind);
+  // executionCtx даёт обработчикам waitUntil для длинных операций (AI-генерация):
+  // вебхук отвечает Telegram сразу, задача доживает после ответа.
+  bot.use((ctx, next) => {
+    ctx.executionCtx = executionCtx;
+    ctx.botEnv = env;
+    return next();
+  });
+  if (kind === "main") registerMainHandlers(bot, { db: env?.DB, env, tokenFor });
+  else registerSkeletonHandlers(bot, kind);
   return bot;
 }
 
@@ -126,7 +136,7 @@ async function bootstrap(request, env, url) {
   return jsonResponse({ ok: true, mode: isTestMode(env) ? "test" : "prod", bots: results });
 }
 
-export async function handleBotRoute(request, env, url) {
+export async function handleBotRoute(request, env, url, executionCtx = null) {
   if (request.method !== "POST") return textResponse("method not allowed", 405);
   if (url.pathname === "/tg/bootstrap") return bootstrap(request, env, url);
 
@@ -150,7 +160,7 @@ export async function handleBotRoute(request, env, url) {
     return jsonResponse({ ok: true, skipped: true });
   }
 
-  const bot = makeBot(kind, env);
+  const bot = makeBot(kind, env, executionCtx);
   try {
     return await webhookCallback(bot, "cloudflare-mod")(request);
   } catch (error) {

@@ -88,15 +88,23 @@ describe("скелет вебхуков ботов (фаза 2)", () => {
     expect(res.status).toBe(401);
   });
 
-  it("обрабатывает текстовый апдейт и отвечает эхом", async () => {
+  it("обрабатывает текстовый апдейт и отвечает эхом (боты без порта фазы 3)", async () => {
     const db = createDb();
-    const res = await worker.fetch(post("/tg/main", textUpdate(10, 5, "привет мир"), { "X-Telegram-Bot-Api-Secret-Token": SECRETS.main }), envFor(db));
+    const res = await worker.fetch(post("/tg/master", textUpdate(10, 5, "привет мир"), { "X-Telegram-Bot-Api-Secret-Token": SECRETS.master }), envFor(db));
     const resText = await res.text();
     expect(res.status, resText).toBe(200);
     const send = sent.find(c => c.method === "sendMessage");
     expect(send).toBeTruthy();
     expect(send.payload.text).toContain("эхо: привет мир");
     expect(send.payload.chat_id).toBe(5);
+  });
+
+  it("main: произвольный текст без активного диалога не получает эха (фаза 3)", async () => {
+    const db = createDb();
+    const res = await worker.fetch(post("/tg/main", textUpdate(10, 5, "привет мир"), { "X-Telegram-Bot-Api-Secret-Token": SECRETS.main }), envFor(db));
+    const resText = await res.text();
+    expect(res.status, resText).toBe(200);
+    expect(sent.find(c => c.method === "sendMessage")).toBeFalsy();
   });
 
   it("/ping отвечает pong", async () => {
