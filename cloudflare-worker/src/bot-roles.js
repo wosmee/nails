@@ -43,10 +43,18 @@ export async function userRole(db, env, telegramId) {
 }
 
 // assign_role из access.py: владелец не назначается и не снимается, роли
-// выдаёт только владелец (manage_roles). Нормализация подписочных ролей
-// старой локальной схемы — в «пользователь» (M-02).
+// выдаёт только владелец (manage_roles). Легас-имена подписочных ролей
+// старой локальной схемы принимаются и нормализуются в «пользователь» (M-02);
+// неизвестная роль — ошибка (normalizeRole здесь НЕ применяется: он бы
+// проглотил мусор).
+const LEGACY_ROLE_ALIASES = {
+  "пользователь с подпиской": ROLE_USER,
+  "пользователь без подписки": ROLE_USER,
+};
+
 export async function assignRole(db, targetTelegramId, role, assignedByTelegramId, env) {
-  const requested = normalizeRole(String(role || "").trim().toLowerCase());
+  const raw = String(role || "").trim().toLowerCase();
+  const requested = LEGACY_ROLE_ALIASES[raw] || raw;
   if (!ROLES.includes(requested)) throw new Error("Неизвестная роль");
   if (requested === ROLE_OWNER) throw new Error("Роль владельца задаётся только настройкой бота");
   const actorRole = await userRole(db, env, assignedByTelegramId);
