@@ -129,14 +129,17 @@ D1 nailmood: +designs +master_requests +bot_support_requests      │
 10. Pages-близнец `nailmood-site` **остаётся** как приёмочный канал для среды агента
     (pages.dev из неё недоступен, урок §47); прод — только Pages. Деплой-цепочка из
     4 шагов сохраняется.
-11. **ЧАСТИЧНО ЗАКРЫТО 20.10.2026 — прод-токены ботов получены.** Владелец записал в
-    `E:\secrets\ногти.txt`: OSNOVA_BOT (клиентский/main), ZAYAVKI_BOT (мастер-ревью),
-    PODDERZHKA_BOT (сапорт-ревью). Соответствие подтверждено владельцем. Все три залиты
-    секретами в воркер nailmood-api (TELEGRAM_BOT_TOKEN, MASTER_REVIEW_BOT_TOKEN,
-    SUPPORT_REVIEW_BOT_TOKEN) — `wrangler secret list` подтверждает. Прод-боты при этом
-    НЕ затронуты: TG_TEST_MODE=true в [vars] wrangler.toml, вебхуки прод-ботам не
-    ставились (cutover, фаза 6). **ОТКРЫТО:** токен receipt-бота — четвёртый тест-бот
-    не создаём, роут /tg/receipt отвечает 503 до его появления.
+11. **ЗАКРЫТО 20.10.2026 (вечер) — прод-токены всех четырёх ботов получены.** Владелец
+    записал в `E:\secrets\ногти.txt`: OSNOVA_BOT (клиентский/main), ZAYAVKI_BOT
+    (мастер-ревью), PODDERZHKA_BOT (сапорт-ревью), CHEKI_BOT (чеки). Соответствие
+    подтверждено владельцем. Все четыре залиты секретами в воркер nailmood-api
+    (TELEGRAM_BOT_TOKEN, MASTER_REVIEW_BOT_TOKEN, SUPPORT_REVIEW_BOT_TOKEN,
+    RECEIPT_BOT_TOKEN) — `wrangler secret list` подтверждает; значения передавались
+    через stdin скриптом tmp/put-prod-secrets.cjs, нигде не светились. Прод-боты при
+    этом НЕ затронуты: TG_TEST_MODE=true в [vars] wrangler.toml, вебхуки прод-ботам не
+    ставились (cutover, фаза 6). Отдельный тест-токен для receipt-бота больше не нужен:
+    порт receipt-бота можно делать и отлаживать на ПРОД-токене (бот приватный,
+    владелец один) либо завести тест-бот позже — решение за владельцем.
 
 ## 7. Бриф для новой сессии (копировать целиком)
 
