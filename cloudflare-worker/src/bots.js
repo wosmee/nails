@@ -14,6 +14,7 @@
 //   ретраил бы битый апдейт; пишем console.error и отвечаем 200.
 import { Bot, webhookCallback } from "grammy";
 import { registerMainHandlers } from "./bot-main.js";
+import { registerMasterHandlers, registerSupportHandlers } from "./bot-review.js";
 
 export const BOT_KINDS = ["main", "master", "support", "receipt"];
 
@@ -62,8 +63,9 @@ const jsonResponse = (data, status = 200) => new Response(JSON.stringify(data), 
 });
 
 // Скелетное поведение (фаза 2) для ботов, которые ещё не портированы:
-// подтверждение жизни и эхо. Клиентский бот (main) портирован в фазе 3 —
-// registerMainHandlers; мастер/сапорт/чеки — фаза 4.
+// подтверждение жизни и эхо. Клиентский бот (main) портирован в фазе 3,
+// мастер/сапорт-ревью — в фазе 4; чеки (receipt) — по решению §6.11 плана
+// остаются скелетом до появления токена четвёртого тест-бота.
 function registerSkeletonHandlers(bot, kind) {
   bot.command("start", ctx => ctx.reply(
     `NailMood (${BOT_LABELS[kind]}): бот работает на Cloudflare — скелет фазы 2 миграции. Полноценные команды появятся позже.`
@@ -90,7 +92,10 @@ export function makeBot(kind, env, executionCtx = null) {
     ctx.botEnv = env;
     return next();
   });
-  if (kind === "main") registerMainHandlers(bot, { db: env?.DB, env, tokenFor });
+  const deps = { db: env?.DB, env, tokenFor };
+  if (kind === "main") registerMainHandlers(bot, deps);
+  else if (kind === "master") registerMasterHandlers(bot, deps);
+  else if (kind === "support") registerSupportHandlers(bot, deps);
   else registerSkeletonHandlers(bot, kind);
   return bot;
 }

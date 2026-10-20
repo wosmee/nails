@@ -49,7 +49,7 @@ const newSeed = () => crypto.getRandomValues(new Uint32Array(1))[0];
 
 // ---------- общие хелперы ----------
 
-async function ensureWebsiteUser(db, telegramId) {
+export async function ensureWebsiteUser(db, telegramId) {
   await db.prepare("INSERT OR IGNORE INTO users (id,telegram_id) VALUES (?,?)")
     .bind(randomUUID(), String(telegramId)).run();
   return db.prepare("SELECT id,telegram_id,role FROM users WHERE telegram_id=?").bind(String(telegramId)).first();
@@ -105,7 +105,7 @@ async function recordMenuMessage(db, userId, chatId, messageId) {
 
 // refresh_user_menu из bot.py: гасим кнопки старого меню и присылаем новое
 // (используется после смены роли другим пользователем).
-async function refreshUserMenu(bot, db, env, userId) {
+export async function refreshUserMenu(bot, db, env, userId) {
   const saved = await db.prepare("SELECT chat_id,message_id FROM bot_menu_messages WHERE user_id=?").bind(userId).first();
   if (saved) {
     try { await bot.api.editMessageReplyMarkup(saved.chat_id, saved.message_id, undefined); } catch { /* меню могло быть удалено */ }
@@ -118,7 +118,7 @@ async function refreshUserMenu(bot, db, env, userId) {
 
 // sync_website_role из bot.py: бот и сайт теперь один воркер — пишем users.role
 // напрямую (remote_favorites.py исчезает как класс).
-async function syncWebsiteRole(db, telegramId, role) {
+export async function syncWebsiteRole(db, telegramId, role) {
   const serverRole = role === ROLE_MASTER ? "master" : "user";
   await ensureWebsiteUser(db, telegramId);
   await db.prepare("UPDATE users SET role=? WHERE telegram_id=?").bind(serverRole, String(telegramId)).run();
@@ -154,7 +154,7 @@ async function notifyReviewBot(deps, kind, { text, keyboard, file }) {
   return response.json();
 }
 
-async function downloadTelegramFile(deps, fileId) {
+export async function downloadTelegramFile(deps, fileId) {
   const { env, tokenFor } = deps;
   const token = tokenFor("main", env);
   const apiRoot = String(env.TG_API_ROOT || "https://api.telegram.org");
@@ -247,13 +247,13 @@ async function showFavorites(ctx, deps, page) {
 
 // ---------- поддержка ----------
 
-function supportIdentity(row) {
+export function supportIdentity(row) {
   const username = row.username ? `@${row.username}` : "без username";
   return `${row.display_name || "Без имени"} (${username}, ID ${row.user_id})`;
 }
 
 // support_request_text из review_bots.py (формат уведомления сапорт-боту).
-function supportRequestText(row) {
+export function supportRequestText(row) {
   const header = `🆘 Обращение #${row.id}\nТема: ${SUPPORT_CATEGORY_LABELS[row.category] || "Другое"}\nСтатус: ${row.status || "ожидает"}\nОт: ${supportIdentity(row)}\n\n`;
   let text = row.text;
   const budget = SUPPORT_TEXT_LIMIT - header.length - "…(обрезано)".length;
@@ -261,7 +261,7 @@ function supportRequestText(row) {
   return header + text;
 }
 
-function supportKeyboard(requestId, status = "ожидает") {
+export function supportKeyboard(requestId, status = "ожидает") {
   const button = status === "ожидает"
     ? { text: "🟡 Взять в работу", callback_data: `support:take:${requestId}` }
     : { text: "✍️ Ответить и закрыть", callback_data: `support:reply:${requestId}` };
