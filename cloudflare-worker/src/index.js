@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { handleBotRoute } from "./bots.js";
+import { handleBotRoute } from "./bots.js";
+import { userRole as botUserRole, ROLE_ADMIN } from "./bot-roles.js";
+import { normalizeShape } from "./bot-catalog.js";
 import { generationRequest, generateImages, refundGeneration, refillDailyAllowances, todayUTC } from "./ai.js";
 import { PRODUCTS } from "./products.js";
 import { toggleFavorite } from "./favorites.js";
@@ -335,14 +337,37 @@ async function trackAnalyticsEvent(db, userId, eventType) {
   await db.prepare("INSERT INTO analytics_events (id,user_id,event_type) VALUES (?,?,?)").bind(randomUUID(), userId, eventType).run();
 }
 
+// Фаза 5 миграции: витрина читает designs напрямую — public_catalog как вторая
+// копия каталога исчезает (рассинхрон F-028/F-N1-03 невозможен структурно:
+// правка карточки в админке мгновенно видна и на сайте, и в боте).
+const parseList = (value) => {
+  try {
+    const parsed = JSON.parse(value || "[]");
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+};
+
+export function designToPublicPayload(row) {
+  return {
+    id: row.id, title: row.title, description: row.description || "", shape: row.shape || "", length: row.length || "",
+    colors: parseList(row.colors), style: row.style || "", decor: parseList(row.decor), materials: parseList(row.materials),
+    technique: parseList(row.technique), designTypes: parseList(row.design_types),
+    image: `images/${row.id}.webp`, thumbnail: `images/${row.id}-480.webp`,
+    thumbnailSrcset: `images/${row.id}-320.webp 320w, images/${row.id}-480.webp 480w`,
+    sourceType: row.source_type || "", createdAt: row.created_at || "", catalogKind: row.catalog_kind,
+  };
+}
+
 export default {
   async fetch(request, env, executionCtx) {
   if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders(request) });
   const url = new URL(request.url);
   if (request.method === "GET" && url.pathname === "/catalog") {
     const kind = url.searchParams.get("kind") === "masters" ? "мастера" : "общий";
-    const rows = await env.DB.prepare("SELECT payload_json FROM public_catalog WHERE catalog_kind=? ORDER BY id DESC").bind(kind).all();
-    return json({ designs: (rows.results || []).map(row => JSON.parse(row.payload_json)) }, 200, request);
+    const rows = await env.DB.prepare("SELECT * FROM designs WHERE status='опубликован' AND catalog_kind=? ORDER BY id DESC").bind(kind).all();
+    return json({ designs: (rows.results || []).map(designToPublicPayload) }, 200, request);
   }
   // Фаза 2 миграции: вебхуки четырёх ботов (секрет в X-Telegram-Bot-Api-Secret-Token).
   if (url.pathname.startsWith("/tg/")) return handleBotRoute(request, env, url, executionCtx);
@@ -353,53 +378,15 @@ export default {
     const ownerTelegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
     const configuredOwnerId = String(env.ADMIN_TELEGRAM_USER_ID || "");
     const isOwner = (user && user.telegram_id === configuredOwnerId) || ownerTelegramId === configuredOwnerId;
-    const isAdmin = user?.role === "администратор";
+    // F-007/M-02: источник истины ролей — user_roles (общая с ботами таблица),
+    // а не users.role ('master'|'user', администратор там недостижим).
+    const viewerTelegramId = user?.telegram_id || ownerTelegramId;
+    const isAdmin = viewerTelegramId
+      ? (await botUserRole(env.DB, env, Number(viewerTelegramId))) === ROLE_ADMIN
+      : false;
     if (url.pathname.startsWith("/admin/") && !isOwner && !isAdmin) return json({ error: "unauthorized" }, 401, request);
     if (url.pathname.startsWith("/me/") && !user) return json({ error: "unauthorized" }, 401, request);
     if (url.pathname.startsWith("/internal/me/") && !user && !url.pathname.endsWith("/refund")) return json({ error: "unauthorized" }, 401, request);
-    if (request.method === "POST" && url.pathname === "/internal/public-catalog/sync") {
-      const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
-      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
-      const { ok: bodyOk, data: payload } = await safeJson(request);
-      if (!bodyOk) return json({ error: "bad request" }, 400, request);
-      const cards = Array.isArray(payload?.cards) ? payload.cards : [];
-      // 2000: the catalog holds 245 cards today and keeps growing; the old 500
-      // cap covered both catalog kinds combined and was already tight.
-      if (cards.length > 2000 || cards.some(card => !Number.isSafeInteger(card?.id) || card.id < 1 || typeof card.title !== "string" || !["опубликован", "черновик"].includes(card.status) || !["общий", "мастера"].includes(card.catalog_kind))) return json({ error: "invalid catalog" }, 400, request);
-      const published = cards.filter(card => card.status === "опубликован");
-      // An empty snapshot (no cards, or drafts only) must never wipe the live
-      // showcase: the batch below starts with DELETE FROM public_catalog.
-      if (!published.length) return json({ error: "empty catalog" }, 400, request);
-      // F-019: malformed JSON in a list field of any card is a client error
-      // (400), not an unhandled SyntaxError crashing the whole sync (500).
-      const parsedCards = [];
-      for (const card of published) {
-        const fields = {};
-        for (const [key, source] of [["colors", card.colors], ["decor", card.decor], ["materials", card.materials], ["technique", card.technique], ["designTypes", card.design_types]]) {
-          try { fields[key] = JSON.parse(source || "[]"); } catch { return json({ error: "invalid catalog" }, 400, request); }
-        }
-        parsedCards.push({ card, fields });
-      }
-      await env.DB.batch([
-        env.DB.prepare("DELETE FROM public_catalog"),
-        ...parsedCards.map(({ card, fields }) => env.DB.prepare("INSERT INTO public_catalog (id,catalog_kind,payload_json,updated_at) VALUES (?,?,?,datetime('now'))").bind(card.id, card.catalog_kind, JSON.stringify({
-          id: card.id, title: card.title, description: card.description || "", shape: card.shape || "", length: card.length || "",
-          colors: fields.colors, style: card.style || "", decor: fields.decor, materials: fields.materials, technique: fields.technique,
-          designTypes: fields.designTypes, image: `images/${card.id}.webp`, thumbnail: `images/${card.id}-480.webp`, thumbnailSrcset: `images/${card.id}-320.webp 320w, images/${card.id}-480.webp 480w`,
-          sourceType: card.source_type || "", createdAt: card.created_at || "", catalogKind: card.catalog_kind,
-        })))
-      ]);
-      return json({ ok: true, count: published.length }, 200, request);
-    }
-    if (request.method === "POST" && url.pathname === "/internal/admin-users/sync") {
-      const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
-      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
-      const { ok: bodyOk, data: { users: syncedUsers } = {} } = await safeJson(request);
-      if (!bodyOk) return json({ error: "bad request" }, 400, request);
-      if (!Array.isArray(syncedUsers) || syncedUsers.length > 1000 || syncedUsers.some(item => !Number.isSafeInteger(item?.user_id) || item.user_id < 1 || typeof item.role !== "string" || typeof item.username !== "string" || typeof item.display_name !== "string")) return json({ error: "invalid users" }, 400, request);
-      await env.DB.batch(syncedUsers.map(item => env.DB.prepare("INSERT INTO admin_users (telegram_id,username,display_name,role,created_at,updated_at) VALUES (?,?,?,?,COALESCE(?,datetime('now')),datetime('now')) ON CONFLICT(telegram_id) DO UPDATE SET username=excluded.username,display_name=excluded.display_name,role=excluded.role,updated_at=datetime('now')").bind(String(item.user_id), item.username, item.display_name, item.role, item.started_at || null)));
-      return json({ ok: true, count: syncedUsers.length }, 200, request);
-    }
     if (request.method === "GET" && url.pathname === "/internal/support-requests") {
       const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
       if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
@@ -417,33 +404,46 @@ export default {
         .bind(opStatus, String(error).slice(0, 200), requestId).run();
       return json({ ok: true }, 200, request);
     }
-    if (request.method === "GET" && url.pathname === "/internal/admin-users/operations") {
-      const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
-      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
-      const rows = await env.DB.prepare("SELECT id,telegram_id,role FROM admin_user_operations WHERE status='pending' ORDER BY created_at LIMIT 50").all();
-      return json({ operations: rows.results || [] }, 200, request);
-    }
-    if (request.method === "POST" && /^\/internal\/admin-users\/operations\/[^/]+\/complete$/.test(url.pathname)) {
-      const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
-      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
-      const operationId = url.pathname.split("/")[4];
-      const { ok: bodyOk, data: { status: operationStatus, error = "" } = {} } = await safeJson(request);
-      if (!bodyOk) return json({ error: "bad request" }, 400, request);
-      if (!["applied", "failed"].includes(operationStatus)) return json({ error: "invalid status" }, 400, request);
-      await env.DB.prepare("UPDATE admin_user_operations SET status=?,error=?,applied_at=datetime('now') WHERE id=? AND status='pending'").bind(operationStatus, String(error).slice(0, 200), operationId).run();
-      return json({ ok: true }, 200, request);
-    }
     if (request.method === "PATCH" && /^\/admin\/users\/\d+$/.test(url.pathname)) {
-      const telegramId = url.pathname.split("/").pop();
+      // Фаза 5: прямая запись роли вместо очереди admin_user_operations —
+      // user_roles (общая с ботами) + users.role (сайт) одним батчем.
+      // Легас-роли подписки нормализуются в «пользователь» (M-02).
+      if (!isOwner) return json({ error: "unauthorized" }, 401, request);
+      const targetTelegramId = url.pathname.split("/").pop();
       const { ok: bodyOk, data: { role } = {} } = await safeJson(request);
       if (!bodyOk) return json({ error: "bad request" }, 400, request);
-      if (!["администратор", "мастер", "пользователь с подпиской", "пользователь без подписки"].includes(role)) return json({ error: "invalid role" }, 400, request);
-      const operationId = randomUUID();
-      await env.DB.prepare("INSERT INTO admin_user_operations (id,telegram_id,role) VALUES (?,?,?)").bind(operationId, telegramId, role).run();
-      return json({ operationId, status: "pending" }, 202, request);
+      const legacyAliases = { "пользователь с подпиской": "пользователь", "пользователь без подписки": "пользователь" };
+      const normalizedRole = legacyAliases[role] || role;
+      if (!["администратор", "мастер", "пользователь"].includes(normalizedRole)) return json({ error: "invalid role" }, 400, request);
+      if (targetTelegramId === configuredOwnerId) return json({ error: "owner role is fixed" }, 400, request);
+      // users.role хранит только master|user (скидка мастера на оплату);
+      // администратор — свойство user_roles, сайт читает его оттуда.
+      const siteRole = normalizedRole === "мастер" ? "master" : "user";
+      await env.DB.batch([
+        env.DB.prepare(
+          "INSERT INTO user_roles (telegram_id,role,assigned_by) VALUES (?,?,?) " +
+          "ON CONFLICT(telegram_id) DO UPDATE SET role=excluded.role, assigned_at=datetime('now'), assigned_by=excluded.assigned_by"
+        ).bind(Number(targetTelegramId), normalizedRole, Number(configuredOwnerId)),
+        env.DB.prepare("INSERT OR IGNORE INTO users (id,telegram_id) VALUES (?,?)").bind(randomUUID(), String(targetTelegramId)),
+        env.DB.prepare("UPDATE users SET role=? WHERE telegram_id=?").bind(siteRole, String(targetTelegramId)),
+      ]);
+      return json({ ok: true, telegramId: targetTelegramId, role: normalizedRole }, 200, request);
     }
     if (request.method === "GET" && url.pathname === "/admin/users") {
-      const rows = await env.DB.prepare("SELECT telegram_id,username,display_name,role,created_at,updated_at FROM admin_users ORDER BY created_at DESC, telegram_id DESC LIMIT 500").all();
+      // Фаза 5 (F-008): панель показывает роли из первоисточника user_roles ∪
+      // user_starts, а не из зеркала admin_users.
+      const rows = await env.DB.prepare(`
+        SELECT known.telegram_id AS telegram_id,
+               COALESCE(ur.role, 'пользователь') AS role,
+               COALESCE(us.username, '') AS username,
+               COALESCE(us.display_name, '') AS display_name,
+               COALESCE(us.started_at, ur.assigned_at) AS created_at,
+               COALESCE(ur.assigned_at, us.started_at) AS updated_at
+        FROM (SELECT telegram_id FROM user_roles UNION SELECT user_id FROM user_starts) known
+        LEFT JOIN user_roles ur ON ur.telegram_id = known.telegram_id
+        LEFT JOIN user_starts us ON us.user_id = known.telegram_id
+        ORDER BY created_at DESC, telegram_id DESC LIMIT 500
+      `).all();
       return json({ users: rows.results || [] }, 200, request);
     }
     if (request.method === "GET" && url.pathname === "/admin/overview") {
@@ -458,58 +458,51 @@ export default {
       const events = Object.fromEntries((funnelRows.results || []).map(row => [row.event_type, row.count]));
       return json({ today: { users: todayUsers?.count || 0, generations: todayGenerations?.count || 0, payments: todayPayments?.count || 0 }, funnel: { days: 7, events }, attention: { failedGenerations: failedGenerations?.count || 0, pendingReceipts: pendingReceipts?.count || 0 } }, 200, request);
     }
-    if (request.method === "POST" && url.pathname === "/internal/admin-catalog/sync") {
-      const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
-      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
-      const { ok: bodyOk, data: payload } = await safeJson(request);
-      if (!bodyOk) return json({ error: "bad request" }, 400, request);
-      const cards = Array.isArray(payload?.cards) ? payload.cards : [payload];
-      if (!cards.length || cards.length > 200 || cards.some(card => !Number.isSafeInteger(card?.id) || card.id < 1 || typeof card.title !== "string")) return json({ error: "invalid card" }, 400, request);
-      await env.DB.batch(cards.map(card => env.DB.prepare("INSERT INTO admin_catalog (id,payload_json,updated_at) VALUES (?,?,datetime('now')) ON CONFLICT(id) DO UPDATE SET payload_json=excluded.payload_json,updated_at=datetime('now')").bind(card.id, JSON.stringify(card))));
-      return json({ ok: true, count: cards.length }, 200, request);
-    }
-    if (request.method === "GET" && /^\/admin\/catalog\/\d+$/.test(url.pathname)) {
-      const id = Number(url.pathname.split("/").pop());
-      const card = await env.DB.prepare("SELECT payload_json FROM admin_catalog WHERE id=?").bind(id).first();
-      return card ? json({ card: JSON.parse(card.payload_json) }, 200, request) : json({ error: "card not found" }, 404, request);
-    }
-    if (request.method === "DELETE" && /^\/internal\/admin-catalog\/\d+$/.test(url.pathname)) {
-      const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
-      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
+    // Фаза 5: админка читает и пишет designs напрямую — очереди
+    // admin_catalog_operations и зеркала admin_catalog/public_catalog исчезают:
+    // правка мгновенно видна и витрине (/catalog из designs), и боту (тот же
+    // designs). Рассинхроны F-028/F-N1-03/F-007 невозможны структурно.
+    if (["GET", "PATCH", "DELETE"].includes(request.method) && /^\/admin\/catalog\/\d+$/.test(url.pathname)) {
       const designId = Number(url.pathname.split("/").pop());
-      await env.DB.prepare("DELETE FROM admin_catalog WHERE id=?").bind(designId).run();
-      return json({ ok: true }, 200, request);
-    }
-    if (["PATCH", "DELETE"].includes(request.method) && /^\/admin\/catalog\/\d+$/.test(url.pathname)) {
-      const designId = Number(url.pathname.split("/").pop());
-      let payload = {};
-      if (request.method === "PATCH") {
-        const parsed = await safeJson(request);
-        if (!parsed.ok) return json({ error: "bad request" }, 400, request);
-        const received = parsed.data;
-        const allowed = ["title", "description", "shape", "length", "colors", "style", "decor", "technique", "design_types", "status", "catalog_kind"];
-        payload = Object.fromEntries(Object.entries(received || {}).filter(([key, value]) => allowed.includes(key) && (typeof value === "string" || Array.isArray(value))));
-        if (!Object.keys(payload).length) return json({ error: "no editable fields" }, 400, request);
+      if (request.method === "GET") {
+        const row = await env.DB.prepare("SELECT * FROM designs WHERE id=?").bind(designId).first();
+        return row ? json({ card: {
+          id: row.id, title: row.title, description: row.description, shape: row.shape, length: row.length,
+          colors: parseList(row.colors), style: row.style, decor: parseList(row.decor),
+          technique: parseList(row.technique), design_types: parseList(row.design_types),
+          materials: parseList(row.materials), status: row.status, catalog_kind: row.catalog_kind,
+        } }, 200, request) : json({ error: "card not found" }, 404, request);
       }
-      const operationId = randomUUID();
-      await env.DB.prepare("INSERT INTO admin_catalog_operations (id,design_id,action,payload_json) VALUES (?,?,?,?)").bind(operationId, designId, request.method === "DELETE" ? "delete" : "update", JSON.stringify(payload)).run();
-      return json({ operationId, status: "pending" }, 202, request);
-    }
-    if (request.method === "GET" && url.pathname === "/internal/admin-catalog/operations") {
-      const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
-      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
-      const rows = await env.DB.prepare("SELECT id,design_id,action,payload_json FROM admin_catalog_operations WHERE status='pending' ORDER BY created_at LIMIT 20").all();
-      return json({ operations: (rows.results || []).map(row => ({ ...row, payload: JSON.parse(row.payload_json) })) }, 200, request);
-    }
-    if (request.method === "POST" && /^\/internal\/admin-catalog\/operations\/[^/]+\/complete$/.test(url.pathname)) {
-      const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
-      if (!telegramId || telegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
-      const operationId = url.pathname.split("/")[4];
-      const { ok: bodyOk, data: { status: operationStatus, error = "" } = {} } = await safeJson(request);
-      if (!bodyOk) return json({ error: "bad request" }, 400, request);
-      if (!["applied", "failed"].includes(operationStatus)) return json({ error: "invalid status" }, 400, request);
-      await env.DB.prepare("UPDATE admin_catalog_operations SET status=?,error=?,applied_at=datetime('now') WHERE id=? AND status='pending'").bind(operationStatus, String(error).slice(0, 200), operationId).run();
-      return json({ ok: true }, 200, request);
+      if (request.method === "DELETE") {
+        const deleted = await env.DB.prepare("DELETE FROM designs WHERE id=?").bind(designId).run();
+        return Number(deleted.meta?.changes || 0)
+          ? json({ ok: true }, 200, request)
+          : json({ error: "card not found" }, 404, request);
+      }
+      const parsed = await safeJson(request);
+      if (!parsed.ok) return json({ error: "bad request" }, 400, request);
+      const received = parsed.data;
+      const scalarFields = ["title", "description", "shape", "length", "style", "status", "catalog_kind"];
+      const listFields = ["colors", "decor", "technique", "design_types"];
+      const updates = [];
+      const args = [];
+      for (const [key, value] of Object.entries(received || {})) {
+        if (scalarFields.includes(key) && typeof value === "string") {
+          updates.push(`${key}=?`);
+          args.push(key === "shape" ? normalizeShape(value) : value);
+        } else if (listFields.includes(key) && Array.isArray(value) && value.every(v => typeof v === "string")) {
+          updates.push(`${key}=?`);
+          args.push(JSON.stringify(value.filter(v => v.trim()).map(v => v.trim())));
+        }
+      }
+      if (!updates.length) return json({ error: "no editable fields" }, 400, request);
+      if (updates.includes("status=?") && !["опубликован", "черновик"].includes(received.status)) return json({ error: "invalid status" }, 400, request);
+      if (updates.includes("catalog_kind=?") && !["общий", "мастера"].includes(received.catalog_kind)) return json({ error: "invalid catalog kind" }, 400, request);
+      args.push(designId);
+      const updated = await env.DB.prepare(`UPDATE designs SET ${updates.join(", ")} WHERE id=?`).bind(...args).run();
+      return Number(updated.meta?.changes || 0)
+        ? json({ ok: true, id: designId }, 200, request)
+        : json({ error: "card not found" }, 404, request);
     }
     if (request.method === "GET" && url.pathname === "/admin/payments") {
       const [payments, receipts] = await Promise.all([

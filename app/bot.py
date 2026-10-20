@@ -159,84 +159,6 @@ async def toggle_favorite(user_id, design_id):
     return remote_favorite
 
 
-async def sync_admin_card(owner_id: int, card: dict) -> None:
-    remote = remote_favorites()
-    if not remote:
-        return
-    await asyncio.to_thread(remote.sync_admin_card, owner_id, card)
-
-
-async def remove_admin_card(owner_id: int, design_id: int) -> None:
-    remote = remote_favorites()
-    if not remote:
-        return
-    await asyncio.to_thread(remote.remove_admin_card, owner_id, design_id)
-
-
-def schedule_admin_card_removal(context: ContextTypes.DEFAULT_TYPE, actor_id: int, design_id: int) -> None:
-    if str(actor_id) == os.environ.get("ADMIN_TELEGRAM_USER_ID", ""):
-        context.application.create_task(remove_admin_card(actor_id, design_id))
-
-
-async def apply_admin_catalog_operations(owner_id: int) -> None:
-    """Apply owner-approved WebApp operations locally, where photos and SQLite live."""
-    remote = remote_favorites()
-    if not remote:
-        return
-    try:
-        operations = await asyncio.to_thread(remote.pending_admin_operations, owner_id)
-    except RuntimeError:
-        logging.exception("Не удалось получить операции админ-WebApp")
-        return
-    changed = False
-    for operation in operations:
-        try:
-            design_id = int(operation["design_id"])
-            if operation["action"] == "delete":
-                catalog().delete_design(design_id)
-                await remove_admin_card(owner_id, design_id)
-            elif operation["action"] == "update":
-                catalog().update_design(design_id, operation["payload"], editor_id=owner_id, reason="админ-WebApp")
-            else:
-                raise ValueError("unknown admin operation")
-            card = catalog().get_design(design_id)
-            if card:
-                await sync_admin_card(owner_id, card)
-            await asyncio.to_thread(remote.complete_admin_operation, owner_id, operation["id"], "applied")
-            changed = True
-        except Exception as error:
-            logging.exception("Не удалось применить операцию админ-WebApp %s", operation.get("id"))
-            try:
-                await asyncio.to_thread(remote.complete_admin_operation, owner_id, operation["id"], "failed", type(error).__name__)
-            except RuntimeError:
-                logging.exception("Не удалось отметить ошибку операции админ-WebApp")
-    if changed:
-        await publish_website_catalog()
-
-
-async def apply_admin_user_operations(owner_id: int, telegram_bot) -> None:
-    remote = remote_favorites()
-    if not remote:
-        return
-    try:
-        operations = await asyncio.to_thread(remote.pending_admin_user_operations, owner_id)
-    except RuntimeError:
-        logging.exception("Не удалось получить операции пользователей админ-WebApp")
-        return
-    for operation in operations:
-        try:
-            access().assign_role(int(operation["telegram_id"]), operation["role"], owner_id)
-            await sync_website_role(int(operation["telegram_id"]), operation["role"], owner_id)
-            await refresh_user_menu(telegram_bot, int(operation["telegram_id"]))
-            await asyncio.to_thread(remote.complete_admin_user_operation, owner_id, operation["id"], "applied")
-        except Exception as error:
-            logging.exception("Не удалось применить операцию пользователя админ-WebApp %s", operation.get("id"))
-            try:
-                await asyncio.to_thread(remote.complete_admin_user_operation, owner_id, operation["id"], "failed", type(error).__name__)
-            except RuntimeError:
-                logging.exception("Не удалось отметить ошибку операции пользователя админ-WebApp")
-
-
 async def apply_website_support_requests(owner_id: int, telegram_bot) -> None:
     remote = remote_favorites()
     if not remote:
@@ -268,67 +190,16 @@ async def apply_website_support_requests(owner_id: int, telegram_bot) -> None:
                 logging.exception("Не удалось отметить ошибку обращения с сайта")
 
 
-async def sync_admin_users_snapshot(context: ContextTypes.DEFAULT_TYPE) -> None:
-    configured_id = os.environ.get("ADMIN_TELEGRAM_USER_ID", "")
-    remote = remote_favorites()
-    if not configured_id.isdigit() or not remote:
-        return
-    try:
-        await asyncio.to_thread(remote.sync_admin_users, int(configured_id), access().list_users_with_roles())
-    except RuntimeError:
-        logging.exception("Не удалось синхронизировать пользователей для админ-WebApp")
+async def website_support_sync_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Импорт обращений с сайта в локальную поддержку (очередь website_support_requests).
 
-
-async def admin_catalog_sync_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    Фаза 5 миграции: очереди админ-WebApp (карточки/роли/снимки каталога и
+    пользователей) удалены — админка пишет напрямую в D1. Эта очередь остаётся
+    до cutover (фаза 6): обращения с сайта по-прежнему импортируются ботом.
+    """
     configured_id = os.environ.get("ADMIN_TELEGRAM_USER_ID", "")
     if configured_id.isdigit():
-        await apply_admin_catalog_operations(int(configured_id))
-        await apply_admin_user_operations(int(configured_id), context.bot)
         await apply_website_support_requests(int(configured_id), context.bot)
-        await sync_admin_users_snapshot(context)
-
-
-async def sync_admin_catalog_snapshot(context: ContextTypes.DEFAULT_TYPE) -> None:
-    configured_id = os.environ.get("ADMIN_TELEGRAM_USER_ID", "")
-    remote = remote_favorites()
-    if not configured_id.isdigit() or not remote:
-        return
-    cards = [catalog().get_design(item["id"]) for status in ("опубликован", "черновик") for kind in ("общий", "мастера") for item in catalog().list_designs(status=status, catalog_kind=kind)]
-    cards = [card for card in cards if card]
-    if not cards:
-        logging.warning("Снимок каталога для админ-WebApp пуст — синхронизация пропущена, чтобы не стереть данные на сайте")
-        return
-    try:
-        for start in range(0, len(cards), 200):
-            await asyncio.to_thread(remote.sync_admin_cards, int(configured_id), cards[start:start + 200])
-    except RuntimeError:
-        logging.exception("Не удалось синхронизировать снимок каталога для админ-WebApp")
-
-
-async def sync_public_catalog_snapshot() -> bool:
-    """Mirror the SQLite catalog into D1 so the public API changes immediately."""
-    configured_id = os.environ.get("ADMIN_TELEGRAM_USER_ID", "")
-    remote = remote_favorites()
-    if not configured_id.isdigit() or not remote:
-        return False
-    cards = [
-        card for kind in ("общий", "мастера")
-        for card in (catalog().get_design(item["id"]) for item in catalog().list_designs(status="опубликован", catalog_kind=kind))
-        if card
-    ]
-    if not cards:
-        logging.warning("Публичный снимок каталога пуст — синхронизация пропущена, чтобы не стереть витрину на сайте")
-        return False
-    try:
-        await asyncio.to_thread(remote.sync_public_catalog, int(configured_id), cards)
-        return True
-    except RuntimeError:
-        logging.exception("Не удалось быстро синхронизировать публичный каталог")
-        return False
-
-
-async def sync_public_catalog_snapshot_job(_context: ContextTypes.DEFAULT_TYPE) -> None:
-    await sync_public_catalog_snapshot()
 
 
 async def publish_website_catalog() -> None:
@@ -352,9 +223,9 @@ def schedule_catalog_publish(context: ContextTypes.DEFAULT_TYPE) -> None:
         try:
             while True:
                 context.application.bot_data["catalog_publish_pending"] = False
-                # D1 is the fast path. Continue updating static Assets so new
-                # photos and responsive previews become available in the background.
-                await sync_public_catalog_snapshot()
+
+                # D1 — единственный источник каталога: витрина и бот читают
+                # designs напрямую (фаза 5), синхронизация снимков не нужна.
                 await publish_website_catalog()
                 if not context.application.bot_data.pop("catalog_publish_pending", False):
                     return
@@ -1674,7 +1545,8 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not catalog().delete_design(design_id):
                 await query.answer("Карточка уже удалена.", show_alert=True)
                 return
-            schedule_admin_card_removal(context, update.effective_user.id, design_id)
+            # Фаза 5: снапшот админ-WebApp больше не ведётся (админка пишет в D1
+            # напрямую); локальное удаление остаётся, но на D1 не распространяется.
             schedule_catalog_publish(context)
             await _replace_with_text(query, f"✅ Карточка №{design_id} удалена.", menu_keyboard(user_role(update.effective_user.id)))
         finally:
@@ -1848,10 +1720,9 @@ async def callbacks(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def post_init(application: Application) -> None:
     await configure_commands(application)
     if application.job_queue:
-        application.job_queue.run_repeating(admin_catalog_sync_job, interval=15, first=10, name="admin-catalog-operations")
-        application.job_queue.run_once(sync_admin_catalog_snapshot, when=0, name="admin-catalog-startup-sync")
-        application.job_queue.run_once(sync_admin_users_snapshot, when=0, name="admin-users-startup-sync")
-        application.job_queue.run_once(sync_public_catalog_snapshot_job, when=0, name="public-catalog-startup-sync")
+        # Фаза 5: 15-секундный job очередей админки удалён (админка пишет в D1
+        # напрямую). Импорт обращений с сайта остаётся до cutover (фаза 6).
+        application.job_queue.run_repeating(website_support_sync_job, interval=15, first=10, name="website-support-import")
 
 
 def main():

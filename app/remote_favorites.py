@@ -58,35 +58,12 @@ class RemoteFavorites:
             raise ValueError("Неизвестная серверная роль")
         return self._request(actor_id if actor_id is not None else user_id, "/internal/user-role", method="POST", payload={"telegram_id": user_id, "role": role})
 
-    def sync_public_catalog(self, owner_id: int, cards: list[dict]) -> dict:
-        return self._request(owner_id, "/internal/public-catalog/sync", method="POST", payload={"cards": cards})
-
-    def sync_admin_card(self, owner_id: int, card: dict) -> dict:
-        return self._request(owner_id, "/internal/admin-catalog/sync", method="POST", payload=card)
-
-    def sync_admin_cards(self, owner_id: int, cards: list[dict]) -> dict:
-        return self._request(owner_id, "/internal/admin-catalog/sync", method="POST", payload={"cards": cards})
-
-    def remove_admin_card(self, owner_id: int, design_id: int) -> dict:
-        return self._request(owner_id, f"/internal/admin-catalog/{design_id}", method="DELETE")
-
-    def pending_admin_operations(self, owner_id: int) -> list[dict]:
-        return self._request(owner_id, "/internal/admin-catalog/operations").get("operations", [])
-
-    def sync_admin_users(self, owner_id: int, users: list[dict]) -> dict:
-        return self._request(owner_id, "/internal/admin-users/sync", method="POST", payload={"users": users})
-
-    def pending_admin_user_operations(self, owner_id: int) -> list[dict]:
-        return self._request(owner_id, "/internal/admin-users/operations").get("operations", [])
+    # Фаза 5 миграции: sync_public_catalog / sync_admin_card(s) / remove_admin_card /
+    # pending_admin_operations / sync_admin_users / pending_admin_user_operations и
+    # их complete-пары удалены — админка пишет напрямую в D1, очередей больше нет.
 
     def pending_website_support_requests(self, owner_id: int) -> list[dict]:
         return self._request(owner_id, "/internal/support-requests").get("requests", [])
 
     def complete_website_support_request(self, owner_id: int, request_id: str, status: str, error: str = "") -> dict:
         return self._request(owner_id, f"/internal/support-requests/{request_id}/complete", method="POST", payload={"status": status, "error": error})
-
-    def complete_admin_user_operation(self, owner_id: int, operation_id: str, status: str, error: str = "") -> dict:
-        return self._request(owner_id, f"/internal/admin-users/operations/{operation_id}/complete", method="POST", payload={"status": status, "error": error})
-
-    def complete_admin_operation(self, owner_id: int, operation_id: str, status: str, error: str = "") -> dict:
-        return self._request(owner_id, f"/internal/admin-catalog/operations/{operation_id}/complete", method="POST", payload={"status": status, "error": error})

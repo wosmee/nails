@@ -79,7 +79,8 @@ function renderUsers(users) {
     const profile = username ? `<a class="telegram-profile" href="https://t.me/${encodeURIComponent(username)}" target="_blank" rel="noopener noreferrer">@${safeUsername}</a>` : "";
     row.innerHTML = `<td>${displayName || profile || "—"}${profile && displayName ? `<br><small>${profile}</small>` : ""}</td><td>${escapeHtml(user.telegram_id)}</td><td></td><td></td>`;
     const select = document.createElement("select");
-    ["администратор", "мастер", "пользователь с подпиской", "пользователь без подписки"].forEach(role => {
+    // M-02: подписка — не роль (entitlements в D1); четыре роли модели.
+    ["администратор", "мастер", "пользователь"].forEach(role => {
       const option = new Option(role, role, false, user.role === role);
       select.add(option);
     });
@@ -92,7 +93,7 @@ function renderUsers(users) {
       button.disabled = true;
       try {
         await api(`/admin/users/${encodeURIComponent(user.telegram_id)}`, { method: "PATCH", body: JSON.stringify({ role: select.value }) });
-        setStatus("Роль поставлена в очередь. Обновляем список…");
+        setStatus("Роль применена. Обновляем список…");
       } catch (error) {
         setStatus(error.message, true);
       } finally {
@@ -137,9 +138,9 @@ async function refresh() {
 }
 function csv(value) { return String(value || "").split(",").map(item => item.trim()).filter(Boolean); }
 function fillCard(card) { currentCardId = card.id; const form = document.querySelector("#cardForm"); for (const field of form.elements) { if (!field.name) continue; field.value = Array.isArray(card[field.name]) ? card[field.name].join(", ") : (card[field.name] || ""); } form.hidden = false; }
-async function findCard(event) { event.preventDefault(); const id = Number(document.querySelector("#cardNumber").value); const note = document.querySelector("#cardSearchStatus"); try { note.textContent = "Ищем…"; fillCard((await api(`/admin/catalog/${id}`)).card); note.textContent = `Карточка №${id}`; } catch { document.querySelector("#cardForm").hidden = true; note.textContent = "Карточка не найдена или ещё синхронизируется."; } }
-async function saveCard(event) { event.preventDefault(); if (!currentCardId) return; const form = event.currentTarget; const payload = Object.fromEntries(new FormData(form)); for (const key of ["colors", "decor", "technique", "design_types"]) payload[key] = csv(payload[key]); await api(`/admin/catalog/${currentCardId}`, { method: "PATCH", body: JSON.stringify(payload) }); document.querySelector("#cardSearchStatus").textContent = "Изменение принято и будет применено ботом в течение 15 секунд."; }
-async function deleteCard() { if (!currentCardId || !confirm(`Удалить карточку №${currentCardId}? Это необратимо.`)) return; await api(`/admin/catalog/${currentCardId}`, { method: "DELETE" }); document.querySelector("#cardForm").hidden = true; document.querySelector("#cardSearchStatus").textContent = "Удаление принято и будет применено ботом в течение 15 секунд."; }
+async function findCard(event) { event.preventDefault(); const id = Number(document.querySelector("#cardNumber").value); const note = document.querySelector("#cardSearchStatus"); try { note.textContent = "Ищем…"; fillCard((await api(`/admin/catalog/${id}`)).card); note.textContent = `Карточка №${id}`; } catch { document.querySelector("#cardForm").hidden = true; note.textContent = "Карточка не найдена."; } }
+async function saveCard(event) { event.preventDefault(); if (!currentCardId) return; const form = event.currentTarget; const payload = Object.fromEntries(new FormData(form)); for (const key of ["colors", "decor", "technique", "design_types"]) payload[key] = csv(payload[key]); await api(`/admin/catalog/${currentCardId}`, { method: "PATCH", body: JSON.stringify(payload) }); document.querySelector("#cardSearchStatus").textContent = "Изменение сохранено — карточка сразу видна на витрине и в боте."; }
+async function deleteCard() { if (!currentCardId || !confirm(`Удалить карточку №${currentCardId}? Это необратимо.`)) return; await api(`/admin/catalog/${currentCardId}`, { method: "DELETE" }); document.querySelector("#cardForm").hidden = true; document.querySelector("#cardSearchStatus").textContent = "Карточка удалена из каталога."; }
 document.querySelectorAll(".nav-link").forEach(button => button.addEventListener("click", () => openSection(button.dataset.section)));
 document.querySelector("#cardSearch").addEventListener("submit", findCard);
 document.querySelector("#cardForm").addEventListener("submit", saveCard);

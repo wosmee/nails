@@ -83,41 +83,35 @@ describe("F-019 malformed request bodies produce 400, not 500", () => {
     await expect(response.json()).resolves.toEqual({ error: "bad request" });
   });
 
-  it("rejects a broken colors field in public-catalog sync with 400", async () => {
-    const db = dbMock();
-    const response = await worker.fetch(new Request("https://api.example/internal/public-catalog/sync", {
-      method: "POST",
+  // Фаза 5: /internal/public-catalog/sync удалён (витрина читает designs
+  // напрямую). F-019 «битое тело → 400, не 500» перепроверен на живом роуте
+  // PATCH /admin/catalog/:id, который принимает JSON из админки.
+  it("rejects a non-JSON admin catalog PATCH body with 400", async () => {
+    const response = await worker.fetch(new Request("https://api.example/admin/catalog/7", {
+      method: "PATCH",
       headers: { ...auth(99), "content-type": "application/json" },
-      body: JSON.stringify({ cards: [{ id: 7, title: "Битая", status: "опубликован", catalog_kind: "общий", colors: "НЕ-JSON" }] }),
-    }), ownerEnv(db));
-    expect(response.status).toBe(400);
-    await expect(response.json()).resolves.toEqual({ error: "invalid catalog" });
-    expect(db.calls.some(call => call.batch)).toBe(false);
-  });
-
-  it("rejects a non-JSON sync body with 400", async () => {
-    const response = await worker.fetch(new Request("https://api.example/internal/public-catalog/sync", {
-      method: "POST", headers: { ...auth(99), "content-type": "application/json" }, body: "{",
+      body: "{",
     }), ownerEnv(dbMock()));
     expect(response.status).toBe(400);
     await expect(response.json()).resolves.toEqual({ error: "bad request" });
   });
 
-  it("accepts a snapshot above the old 500-card cap and rejects one above 2000", async () => {
-    const card = (id) => ({ id, title: `Карточка ${id}`, status: "опубликован", catalog_kind: "общий" });
-    const ok = await worker.fetch(new Request("https://api.example/internal/public-catalog/sync", {
-      method: "POST", headers: { ...auth(99), "content-type": "application/json" },
-      body: JSON.stringify({ cards: Array.from({ length: 600 }, (_unused, index) => card(index + 1)) }),
+  it("rejects a PATCH with no editable fields with 400", async () => {
+    const response = await worker.fetch(new Request("https://api.example/admin/catalog/7", {
+      method: "PATCH",
+      headers: { ...auth(99), "content-type": "application/json" },
+      body: JSON.stringify({ ignored: "нельзя", colors: "не-массив" }),
     }), ownerEnv(dbMock()));
-    expect(ok.status).toBe(200);
-    await expect(ok.json()).resolves.toEqual({ ok: true, count: 600 });
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toEqual({ error: "no editable fields" });
+  });
 
-    const tooMany = await worker.fetch(new Request("https://api.example/internal/public-catalog/sync", {
+  it("the removed public-catalog sync endpoint answers 404", async () => {
+    const response = await worker.fetch(new Request("https://api.example/internal/public-catalog/sync", {
       method: "POST", headers: { ...auth(99), "content-type": "application/json" },
-      body: JSON.stringify({ cards: Array.from({ length: 2001 }, (_unused, index) => card(index + 1)) }),
+      body: JSON.stringify({ cards: [{ id: 7, title: "Карточка", status: "опубликован", catalog_kind: "общий" }] }),
     }), ownerEnv(dbMock()));
-    expect(tooMany.status).toBe(400);
-    await expect(tooMany.json()).resolves.toEqual({ error: "invalid catalog" });
+    expect(response.status).toBe(404);
   });
 
   it("rejects a non-JSON /payments body with 400", async () => {
