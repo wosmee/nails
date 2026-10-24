@@ -88,18 +88,17 @@ describe("скелет вебхуков ботов (фаза 2)", () => {
     expect(res.status).toBe(401);
   });
 
-  it("обрабатывает текстовый апдейт и отвечает эхом (боты без порта: receipt)", async () => {
+  it("receipt портирован: текст от постороннего — «Нет доступа.», не эхо (порт 21.10)", async () => {
     const db = createDb();
     const res = await worker.fetch(post("/tg/receipt", textUpdate(10, 5, "привет мир"), { "X-Telegram-Bot-Api-Secret-Token": SECRETS.receipt }), envFor(db));
     const resText = await res.text();
     expect(res.status, resText).toBe(200);
     const send = sent.find(c => c.method === "sendMessage");
     expect(send).toBeTruthy();
-    expect(send.payload.text).toContain("эхо: привет мир");
-    expect(send.payload.chat_id).toBe(5);
+    expect(send.payload.text).toBe("Нет доступа.");
   });
 
-  // master/support портированы в фазе 4 — скелетное эхо осталось только у receipt.
+  // master/support портированы в фазе 4, receipt — 21.10; скелетных ботов нет.
   it("master без доступа: список заявок не отдаёт (порт фазы 4, не эхо)", async () => {
     const db = createDb();
     const res = await worker.fetch(post("/tg/master", textUpdate(30, 5, "привет мир"), { "X-Telegram-Bot-Api-Secret-Token": SECRETS.master }), envFor(db));
@@ -116,23 +115,13 @@ describe("скелет вебхуков ботов (фаза 2)", () => {
     expect(sent.find(c => c.method === "sendMessage")).toBeFalsy();
   });
 
-  it("/ping отвечает pong (receipt)", async () => {
+  it("receipt: /start владельца — инструкция по отправке чека", async () => {
     const db = createDb();
-    const res = await worker.fetch(post("/tg/receipt", textUpdate(11, 7, "/ping"), { "X-Telegram-Bot-Api-Secret-Token": SECRETS.receipt }), envFor(db));
+    const res = await worker.fetch(post("/tg/receipt", textUpdate(12, 7, "/start"), { "X-Telegram-Bot-Api-Secret-Token": SECRETS.receipt }), envFor(db, { ADMIN_TELEGRAM_USER_ID: "7" }));
     const resText = await res.text();
     expect(res.status, resText).toBe(200);
     const send = sent.find(c => c.method === "sendMessage");
-    expect(send.payload.text).toBe("pong");
-  });
-
-  it("/start отвечает подтверждением жизни с меткой бота (receipt)", async () => {
-    const db = createDb();
-    const res = await worker.fetch(post("/tg/receipt", textUpdate(12, 7, "/start"), { "X-Telegram-Bot-Api-Secret-Token": SECRETS.receipt }), envFor(db));
-    const resText = await res.text();
-    expect(res.status, resText).toBe(200);
-    const send = sent.find(c => c.method === "sendMessage");
-    expect(send.payload.text).toContain("NailMood");
-    expect(send.payload.text).toContain("чеки");
+    expect(send.payload.text).toContain("Нажми «Отправить чек»");
   });
 
   it("идемпотентность: повторный update_id не обрабатывается дважды", async () => {
