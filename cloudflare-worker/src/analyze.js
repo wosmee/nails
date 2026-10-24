@@ -1,0 +1,290 @@
+// Провайдер AI-разметки новых загрузок каталога (фаза 3.5 миграции ботов на CF).
+// Порт app/importer.py:VisionAnalyzer + app/catalog.py:normalize_metadata_tags /
+// normalize_length на fetch (OpenAI SDK в Workers не нужен, эндпоинт тот же —
+// chat/completions c response_format json_object). Промпты, схемы и пороги
+// скопированы из Python дословно: разметка бота и старого импортера обязана
+// совпадать, иначе фильтры витрины разъедутся.
+//
+// Отличия от Python-версии — только транспорт:
+// - байты приходят из Telegram (уже скачанные), а не читаются с диска;
+// - ошибки квоты/лимита провайдера определяются по status/тексту HTTP-ответа.
+import { normalizeShape } from "./bot-catalog.js";
+
+const UNKNOWN = "неизвестно";
+
+export class IrrelevantImageError extends Error {
+  constructor(message = "Фото не прошло проверку: это не уверенное фото маникюра") {
+    super(message);
+    this.name = "IrrelevantImageError";
+  }
+}
+
+export class AIQuotaError extends Error {
+  constructor(message = "Закончился лимит или доступ к AI API. Замени AI_API_KEY/баланс и перезапусти импорт.") {
+    super(message);
+    this.name = "AIQuotaError";
+  }
+}
+
+// SHAPE_GUIDANCE из importer.py (эталоны форм для промпта).
+const SHAPE_GUIDANCE = {
+  "балерина": "ровный плоский верх, прямые углы около 90 градусов, сильное сужение боков к кончику; не квадрат и не заострённый стилет",
+  "острый квадрат": "ровный плоский верх, острые углы около 90 градусов, прямые почти параллельные боковые линии; ширина кончика почти равна ширине у кутикулы",
+  "мягкий квадрат": "ровный плоский верх, но заметно скруглённые углы и плавный переход к бокам; боковые линии почти параллельны",
+  "круг": "короткий широкий полукруглый свободный край без плоских участков, углов и выраженного сужения",
+  "овал": "вытянутый эллипсовидный дугообразный край без углов, с равномерным умеренным сужением и тупым округлым кончиком",
+};
+
+// TAG_ALIASES из catalog.py (normalize_metadata_tags).
+const TAG_ALIASES = {
+  colors: { "черный": "чёрный", "серебряный": "серебристый", "золотистый": "золотой" },
+  decor: { "блестки": "блёстки", "глиттер": "блёстки", "звезды": "звёзды", "бантик": "банты", "бантики": "банты", "объемные цветы": "объёмные цветы" },
+  technique: { "французский маникюр": "френч", "роспись": "ручная роспись", "художественная роспись": "ручная роспись", "объемный декор": "объёмный декор", "3d-дизайн": "объёмный декор", "3d-декор": "объёмный декор" },
+  design_types: { "французский маникюр": "френч", "горох": "маникюр в горошек", "дизайн в горошек": "маникюр в горошек", "абстракция": "абстрактный дизайн", "объемный дизайн": "объёмный дизайн", "3d-дизайн": "объёмный дизайн" },
+};
+
+// _ALIASES из importer.py (_normalize_value).
+const VALUE_ALIASES = {
+  "almond": "миндаль", "oval": "овал", "square": "квадрат", "coffin": "балерина",
+  "ballerina": "балерина", "stiletto": "стилет", "short": "короткие", "medium": "средние",
+  "long": "длинные", "nude": "нюдовый", "pink": "розовый", "rose": "розовый",
+  "soft minimalism": "нежный минимализм", "minimalism": "минимализм", "glitter": "блёстки",
+  "sparkles": "блёстки", "french": "френч", "французский маникюр": "френч",
+  "ombre": "омбре", "омбре": "омбре", "gradient": "градиент",
+};
+
+// normalize_length из catalog.py.
+export function normalizeLength(value) {
+  const normalized = String(value ?? "").trim().toLowerCase();
+  if (["короткая", "короткие", "короткий", "короткое", "short"].includes(normalized)) return "короткие";
+  if (["средняя", "средние", "средний", "среднее", "medium", "mid"].includes(normalized)) return "средние";
+  if (["длинная", "длинные", "длинный", "длинное", "long"].includes(normalized)) return "длинные";
+  return UNKNOWN;
+}
+
+// normalize_metadata_tags из catalog.py: алиасы, «неизвестно» и пустые
+// отбрасываются, дедуп с сохранением порядка.
+export function normalizeMetadataTags(field, values) {
+  const aliases = TAG_ALIASES[field] || {};
+  const result = [];
+  for (const value of values || []) {
+    if (typeof value !== "string") continue;
+    const key = value.trim().toLowerCase().split(/\s+/).filter(Boolean).join(" ");
+    const canonical = aliases[key] || key;
+    if (canonical && canonical !== UNKNOWN && !result.includes(canonical)) result.push(canonical);
+  }
+  return result;
+}
+
+// _normalize_value из importer.py.
+function normalizeValue(value) {
+  const normalized = value.trim().toLowerCase().split(/\s+/).filter(Boolean).join(" ");
+  return Object.prototype.hasOwnProperty.call(VALUE_ALIASES, normalized) ? VALUE_ALIASES[normalized] : value;
+}
+
+function clampConfidence(value) {
+  const parsed = Number(value);
+  if (!Number.isFinite(parsed)) return 1;
+  return Math.max(0, Math.min(1, parsed));
+}
+
+const LIST_FIELDS = ["colors", "decor", "materials", "technique", "design_types"];
+const SCALAR_FIELDS = ["shape", "length", "style"];
+
+// _validate_analysis из importer.py.
+export function validateAnalysis(raw) {
+  if (!raw || typeof raw !== "object") throw new Error("AI вернул некорректный JSON");
+  const result = {};
+  for (const field of LIST_FIELDS) result[field] = normalizeMetadataTags(field, Array.isArray(raw[field]) ? raw[field] : []);
+  let relevance = raw.is_manicure_photo !== undefined ? raw.is_manicure_photo : true;
+  if (typeof relevance === "string") relevance = ["true", "1", "yes", "да"].includes(relevance.trim().toLowerCase());
+  result.is_manicure_photo = Boolean(relevance);
+  const relevanceConfidence = Number(raw.relevance_confidence !== undefined ? raw.relevance_confidence : 1.0);
+  if (!Number.isFinite(relevanceConfidence)) throw new Error("AI вернул неверную уверенность релевантности");
+  result.relevance_confidence = Math.max(0, Math.min(1, relevanceConfidence));
+  for (const field of LIST_FIELDS) {
+    if (!Array.isArray(raw[field] || []) || !(raw[field] || []).every(item => typeof item === "string")) {
+      throw new Error(`AI вернул неверное поле ${field}`);
+    }
+  }
+  for (const key of ["title", "description", ...SCALAR_FIELDS]) {
+    const value = raw[key] !== undefined ? raw[key] : UNKNOWN;
+    if (typeof value !== "string" || !value.trim()) throw new Error(`AI вернул неверное поле ${key}`);
+    result[key] = normalizeValue(value.trim());
+  }
+  result.shape = normalizeShape(result.shape);
+  result.length = normalizeLength(result.length);
+
+  const confidenceRaw = raw.confidence !== undefined ? raw.confidence : {};
+  if (!confidenceRaw || typeof confidenceRaw !== "object" || Array.isArray(confidenceRaw)) throw new Error("AI вернул неверные уверенности полей");
+  const confidence = {};
+  for (const field of [...SCALAR_FIELDS, ...LIST_FIELDS]) {
+    confidence[field] = clampConfidence(confidenceRaw[field] !== undefined ? confidenceRaw[field] : 1.0);
+  }
+  const inferred = raw.inferred !== undefined ? raw.inferred : {};
+  if (!inferred || typeof inferred !== "object" || Array.isArray(inferred)) throw new Error("AI вернул неверные предполагаемые признаки");
+  for (const field of LIST_FIELDS) {
+    const inferredValues = new Set(normalizeMetadataTags(field, Array.isArray(inferred[field]) ? inferred[field] : []));
+    if (confidence[field] < 0.75 || inferredValues.size) {
+      result[field] = result[field].filter(value => !inferredValues.has(value));
+    }
+    if (confidence[field] < 0.75) result[field] = [];
+  }
+  for (const field of SCALAR_FIELDS) {
+    if (confidence[field] < 0.75) result[field] = UNKNOWN;
+  }
+  result.ai_confidence = confidence;
+  result.ai_review_status = Object.values(confidence).some(value => value < 0.75) ? "нужна проверка" : "проверено AI";
+  return result;
+}
+
+// _merge_verification из importer.py.
+export function mergeVerification(analysis, verification) {
+  const result = { ...analysis, ai_confidence: { ...(analysis.ai_confidence || {}) } };
+  const visible = verification && typeof verification.visible === "object" && verification.visible ? verification.visible : {};
+  const confidence = verification && typeof verification.confidence === "object" && verification.confidence ? verification.confidence : {};
+  for (const field of ["decor", "technique", "design_types"]) {
+    if (field in visible) result[field] = normalizeMetadataTags(field, Array.isArray(visible[field]) ? visible[field] : []);
+    if (field in confidence) {
+      const parsed = Number(confidence[field]);
+      if (Number.isFinite(parsed)) result.ai_confidence[field] = Math.max(0, Math.min(1, parsed));
+    }
+    const current = result.ai_confidence[field] !== undefined ? result.ai_confidence[field] : 1;
+    if (current < 0.75) result[field] = [];
+  }
+  result.ai_review_status = Object.values(result.ai_confidence).some(value => value < 0.75) ? "нужна проверка" : "проверено AI";
+  return result;
+}
+
+function bytesToDataUrl(bytes, mimeType) {
+  let binary = "";
+  for (let offset = 0; offset < bytes.length; offset += 0x8000) binary += String.fromCharCode.apply(null, bytes.subarray(offset, offset + 0x8000));
+  return `data:${mimeType};base64,${btoa(binary)}`;
+}
+
+function analysisPrompt(shapeHint, lengthHint) {
+  const schema = {
+    is_manicure_photo: true,
+    relevance_confidence: 0.0,
+    title: "краткое русское название",
+    description: "1–2 русских предложения",
+    shape: "только русский канонический тег формы или неизвестно",
+    length: "только короткие, средние, длинные или неизвестно",
+    colors: ["русские названия цветов"],
+    style: "русский стиль или неизвестно",
+    decor: ["русские элементы декора"],
+    materials: ["русские материалы и основы"],
+    technique: ["русские техники"],
+    design_types: ["русские узнаваемые виды дизайна"],
+    confidence: { shape: 0.0, length: 0.0, colors: 0.0, style: 0.0, decor: 0.0, materials: 0.0, technique: 0.0, design_types: 0.0 },
+    inferred: { technique: ["только предполагаемые, а не видимые значения"], decor: ["только предполагаемые, а не видимые значения"] },
+  };
+  return (
+    "Ты — строгий визуальный редактор русскоязычного каталога дизайнов ногтей. " +
+    `Папки дают лишь слабую подсказку: форма=${shapeHint}, длина=${lengthHint}; определяй по самому фото и не копируй подсказку при противоречии. ` +
+    "Верни только реально видимые признаки. Не описывай материалы, технику или декор, если их нельзя уверенно увидеть. " +
+    "Нужны только русские значения в канонической форме: цвета — чёрный (не черный), серебристый (не серебряный), золотой (не золотистый); " +
+    "декор — блёстки (не блестки/глиттер), звёзды (не звезды), банты (не бантик/бантики), объёмные элементы (с ё); " +
+    "техники — френч (не французский маникюр), ручная роспись (не роспись/художественная роспись), градиент, омбре, однотонное покрытие, объёмный декор; " +
+    "материалы и основы: оцени прежде всего видимый тип покрытия, а не химический состав. Учитывай толщину, характер блика, прозрачность, видимость натурального ногтя, переход у кутикулы, толщину торца, выравнивание и апекс. Не определяй материал по цвету, дизайну, форме или длине. Выбери одну категорию materials: натуральный ноготь, обычный лак, гель-лак, прозрачная база, каучуковая база, камуфлирующая база, builder gel, hard gel, акрил, полигель/акригель или неопределённо. Акрил, полигель и hard gel не утверждай по общим признакам плотного покрытия — при сомнении выбирай неопределённо. Отдельно оцени artificial_extension: есть, нет или неопределённо. Если поверх основы виден цветной гель-лак, укажи основу в materials, но не смешивай материал с technique. " +
+    "виды дизайна — френч, маникюр в горошек, абстрактный дизайн, цветочный дизайн, геометрический дизайн, полосатый дизайн, объёмный дизайн или другой точный русский вид. " +
+    "Френч можно указать и в technique, и в design_types. " +
+    "shape: миндаль, квадрат, мягкий квадрат, острый квадрат, овал, круг, балерина, стилет, когти или неизвестно. " +
+    "Эталоны форм: " + Object.entries(SHAPE_GUIDANCE).map(([name, description]) => `${name}: ${description}`).join("; ") + ". " +
+    "Сначала определи геометрию свободного края и боковых линий, затем выбери одну форму. " +
+    "Длину определяй строго по центральной продольной оси ногтя, а не по боковым линиям. " +
+    "Измерь в пикселях A — свободный край от дистальной границы ногтевого ложа до кончика, " +
+    "и B — ногтевое ложе от кутикулы до дистальной границы ложа; вычисли K=A/B. " +
+    "Линию улыбки используй как границу ложа только если она чётко совпадает с этой границей. " +
+    "Категории длины: короткие — K<0.5, средние — 0.5≤K<1.0, длинные — K≥1.0. " +
+    "Короткие: свободный край меньше половины ложа, едва выступает за палец, тень отсутствует или минимальна. " +
+    "Средние: свободный край от половины до полной длины ложа, отчётливо виден, но не длиннее ложа; тень может быть заметна. " +
+    "Длинные: свободный край равен ложу или длиннее, заметно выступает за подушечку, тень часто хорошо видна. " +
+    "Не используй миллиметры без масштаба и не делай положение относительно пальца, тень или сужение кончика основным критерием. " +
+    "Если кутикула, граница ложа, кончик или центральная ось не видны достаточно чётко, укажи length=неизвестно, " +
+    "а не угадывай. Если визуальные признаки противоречат K, выбирай категорию по K. " +
+    "Когти — отдельная форма: у ногтя заметно большой бугорок/арка и сильный изгиб свободного края вниз, как клюв; " +
+    "не называй такие ногти стилетами. Стилет — прямее, без выраженного изгиба вниз и бугорка. " +
+    "length: только короткие, средние, длинные или неизвестно. " +
+    "Если фото не является маникюром, is_manicure_photo=false. Если признак не виден уверенно, ставь неизвестно либо не добавляй его в список. " +
+    "Для каждого поля confidence дай число 0..1, оценивая уверенность именно в видимом результате. " +
+    "В inferred перечисляй лишь предположения: они не попадут в каталог. Особенно не предполагай технику или декор по одной догадке. " +
+    "Верни только корректный JSON без Markdown, строго с ключами и типами этого примера: " +
+    JSON.stringify(schema)
+  );
+}
+
+function verificationPrompt(analysis) {
+  const schema = { visible: { decor: [], technique: [], design_types: [] }, confidence: { decor: 0.0, technique: 0.0, design_types: 0.0 } };
+  return (
+    "Ты — независимый проверяющий AI-разметки маникюра. Сверь ТОЛЬКО декор, технику и вид дизайна с фото. " +
+    "В visible оставь лишь признаки, которые действительно видны. Не угадывай материал или технику. " +
+    "Верни JSON без Markdown: " + JSON.stringify(schema) + ". Исходная разметка: " + JSON.stringify(analysis)
+  );
+}
+
+const QUOTA_WORDS = ["quota", "rate limit", "insufficient", "exhaust", "лимит", "баланс", "кредит"];
+
+async function chatCompletion(fetcher, baseUrl, apiKey, model, { prompt, dataUrl, maxTokens }) {
+  const response = await fetcher(`${baseUrl.replace(/\/$/, "")}/chat/completions`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      model,
+      max_tokens: maxTokens,
+      response_format: { type: "json_object" },
+      messages: [{
+        role: "user",
+        content: [
+          { type: "text", text: prompt },
+          { type: "image_url", image_url: { url: dataUrl } },
+        ],
+      }],
+    }),
+  });
+  if (!response.ok) {
+    const text = String(await response.text().catch(() => "")).toLowerCase();
+    if ([401, 402, 429].includes(response.status) || QUOTA_WORDS.some(word => text.includes(word))) throw new AIQuotaError();
+    throw new Error(`Vision API request failed: ${response.status} ${text.slice(0, 300)}`);
+  }
+  const content = (await response.json())?.choices?.[0]?.message?.content;
+  if (typeof content !== "string" || !content.trim()) throw new Error("AI вернул некорректный JSON");
+  try {
+    return JSON.parse(content);
+  } catch {
+    throw new Error("AI вернул некорректный JSON");
+  }
+}
+
+// VisionAnalyzer.analyze из importer.py: два запроса (analysis + verification),
+// merge, порог релевантности. Возвращает объект со всеми ключами разметки.
+export async function analyzeImage(env, options) {
+  const { bytes, mimeType = "image/jpeg", shapeHint = UNKNOWN, lengthHint = UNKNOWN } = options || {};
+  const fetcher = options?.fetcher || env?.FETCH || fetch;
+  const baseUrl = String(env?.AI_BASE_URL || "").trim();
+  const apiKey = String(env?.AI_API_KEY || "").trim();
+  const model = String(env?.AI_ANALYZER_MODEL || env?.AI_MODEL || "").trim();
+  if (!baseUrl || !apiKey || !model) throw new Error("Для AI-разметки нужны AI_API_KEY, AI_BASE_URL и AI_ANALYZER_MODEL (или AI_MODEL)");
+  if (!bytes || !bytes.length) throw new Error("Пустое изображение");
+
+  const dataUrl = bytesToDataUrl(bytes, mimeType);
+  const raw = await chatCompletion(fetcher, baseUrl, apiKey, model, {
+    prompt: analysisPrompt(shapeHint, lengthHint), dataUrl, maxTokens: 700,
+  });
+  const analysis = validateAnalysis(raw);
+
+  // Контрольный запрос: любой сбой не ломает основную разметку (как в Python).
+  let verification = { visible: {}, confidence: {} };
+  try {
+    const parsed = await chatCompletion(fetcher, baseUrl, apiKey, model, {
+      prompt: verificationPrompt(analysis), dataUrl, maxTokens: 350,
+    });
+    if (parsed && typeof parsed === "object") verification = parsed;
+  } catch {
+    verification = { visible: {}, confidence: {} };
+  }
+
+  const merged = mergeVerification(analysis, verification);
+  if (!merged.is_manicure_photo || merged.relevance_confidence < 0.80) throw new IrrelevantImageError();
+  return merged;
+}

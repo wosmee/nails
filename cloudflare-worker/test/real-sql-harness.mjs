@@ -39,7 +39,7 @@ class BoundStatement {
   }
   runSync() {
     const result = this.sqlite.prepare(this.sql).run(...this.args);
-    return { success: true, meta: { changes: Number(result.changes) } };
+    return { success: true, meta: { changes: Number(result.changes), last_row_id: Number(result.lastInsertRowid) } };
   }
   async run() { return this.runSync(); }
   async first() {

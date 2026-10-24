@@ -349,13 +349,21 @@ const parseList = (value) => {
   }
 };
 
-export function designToPublicPayload(row) {
+export function designToPublicPayload(row, apiOrigin = "") {
+  // Фаза 3.5: новые загрузки бота живут BLOB'ом в D1 (image_path = "blob:<id>")
+  // и раздаются роутом /img/:id воркера — webp для них не рендерится (решение
+  // §6.6), поэтому image и thumbnail указывают на один и тот же оригинал, srcset пуст.
+  const blobMatch = /^blob:(\d+)$/.exec(String(row.image_path || ""));
+  const image = blobMatch
+    ? `${apiOrigin}/img/${blobMatch[1]}`
+    : `images/${row.id}.webp`;
   return {
     id: row.id, title: row.title, description: row.description || "", shape: row.shape || "", length: row.length || "",
     colors: parseList(row.colors), style: row.style || "", decor: parseList(row.decor), materials: parseList(row.materials),
     technique: parseList(row.technique), designTypes: parseList(row.design_types),
-    image: `images/${row.id}.webp`, thumbnail: `images/${row.id}-480.webp`,
-    thumbnailSrcset: `images/${row.id}-320.webp 320w, images/${row.id}-480.webp 480w`,
+    image,
+    thumbnail: blobMatch ? image : `images/${row.id}-480.webp`,
+    thumbnailSrcset: blobMatch ? "" : `images/${row.id}-320.webp 320w, images/${row.id}-480.webp 480w`,
     sourceType: row.source_type || "", createdAt: row.created_at || "", catalogKind: row.catalog_kind,
   };
 }
@@ -367,7 +375,23 @@ export default {
   if (request.method === "GET" && url.pathname === "/catalog") {
     const kind = url.searchParams.get("kind") === "masters" ? "мастера" : "общий";
     const rows = await env.DB.prepare("SELECT * FROM designs WHERE status='опубликован' AND catalog_kind=? ORDER BY id DESC").bind(kind).all();
-    return json({ designs: (rows.results || []).map(designToPublicPayload) }, 200, request);
+    return json({ designs: (rows.results || []).map(row => designToPublicPayload(row, url.origin)) }, 200, request);
+  }
+  // Фаза 3.5: раздача новых загрузок (media_blobs). Байты Telegram как есть;
+  // контент неизменяемый (id — автоинкремент, строка не перезаписывается),
+  // поэтому долгий кэш. Публичный роут: картинки карточек видит любой посетитель
+  // витрины, как и webp на Pages.
+  const imgMatch = request.method === "GET" && url.pathname.match(/^\/img\/(\d+)$/);
+  if (imgMatch) {
+    const row = await env.DB.prepare("SELECT mime_type,data FROM media_blobs WHERE id=?").bind(Number(imgMatch[1])).first();
+    if (!row || !row.data) return new Response("not found", { status: 404 });
+    return new Response(row.data, {
+      headers: {
+        "content-type": row.mime_type || "image/jpeg",
+        "cache-control": "public, max-age=31536000, immutable",
+        ...corsHeaders(request),
+      },
+    });
   }
   // Фаза 2 миграции: вебхуки четырёх ботов (секрет в X-Telegram-Bot-Api-Secret-Token).
   if (url.pathname.startsWith("/tg/")) return handleBotRoute(request, env, url, executionCtx);

@@ -256,8 +256,8 @@ describe("menuKeyboard", () => {
       [{ text: "⭐ Избранное", callback_data: "favorites" }],
       [{ text: "🆘 Поддержка / сообщить об ошибке", callback_data: "support:start" }],
     ]);
-    // кнопки загрузки/поиска карточек в фазе 3 нет
-    expect(flat(kb).find((b) => String(b.callback_data).startsWith("upload:"))).toBeUndefined();
+    // фаза 3.5: у владельца есть «Добавить фото», поиск карточек — только в админке
+    expect(flat(kb)).toContainEqual({ text: "📥 Добавить фото", callback_data: "upload:start:общий" });
     expect(flat(kb).find((b) => b.callback_data === "card:search")).toBeUndefined();
   });
 

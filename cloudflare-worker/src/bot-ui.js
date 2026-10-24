@@ -3,6 +3,8 @@
 
 export const WEB_CATALOG_URL = "https://nailmood.pages.dev/?v=20261019-audit-wave2";
 export const ADMIN_WEBAPP_URL = "https://nailmood-admin.vinogradrossii.workers.dev/?v=20261019-audit-wave2";
+// API-воркер: с фазы 3.5 раздаёт байты новых загрузок (/img/:id из media_blobs).
+export const WORKER_API_URL = "https://nailmood-api.vinogradrossii.workers.dev";
 export const CAPTION_LIMIT = 1024;
 
 export const FILTERS = [
@@ -107,7 +109,8 @@ export function newsText() {
   return "📰 Новости NailMood\n\nПодписывайся, чтобы узнавать о новых идеях, обновлениях и возможностях NailMood.";
 }
 
-// Кнопки загрузки фото и управления карточками появятся в фазе 5.
+// Кнопки загрузки фото (фаза 3.5); управление карточками (card:*) остаётся в
+// админке — в боте не появляется.
 export function menuKeyboard(role) {
   const normalized = normalizeRole(role);
   const rows = [
@@ -117,6 +120,13 @@ export function menuKeyboard(role) {
   ];
   if (normalized === "пользователь") {
     rows.push([{ text: "🧑‍🎨 Стать мастером", callback_data: "master:apply" }]);
+  }
+  // catalog_upload есть у владельца, администратора и мастера (PERMISSIONS).
+  if (normalized === "владелец" || normalized === "администратор" || normalized === "мастер") {
+    rows.push([{ text: "📥 Добавить фото", callback_data: "upload:start:общий" }]);
+  }
+  if (normalized === "мастер") {
+    rows.push([{ text: "🧑‍🎨 Добавить работу в каталог мастеров", callback_data: "upload:start:мастера" }]);
   }
   if (normalized === "владелец" || normalized === "администратор") {
     rows.push([{ text: "🛡 Управление", web_app: { url: ADMIN_WEBAPP_URL } }]);
@@ -213,6 +223,28 @@ export function generationKeyboard(canGenerate = false) {
     [{ text: "🏠 Меню", callback_data: "menu" }],
   );
   return { inline_keyboard: rows };
+}
+
+// upload_keyboard из bot.py (фаза 3.5).
+export function uploadKeyboard() {
+  return {
+    inline_keyboard: [
+      [{ text: "✅ Завершить загрузку", callback_data: "upload:finish" }],
+      [{ text: "🗑 Отменить загрузку", callback_data: "upload:cancel" }],
+      [{ text: "🏠 Меню", callback_data: "menu" }],
+    ],
+  };
+}
+
+// master_draft_keyboard из bot.py (фаза 3.5).
+export function masterDraftKeyboard(designId) {
+  return {
+    inline_keyboard: [
+      [{ text: "✅ Опубликовать", callback_data: `mastercard:publish:${designId}` }],
+      [{ text: "✏️ Изменить описание", callback_data: `mastercard:edit:${designId}` }],
+      [{ text: "🗑 Не публиковать", callback_data: `mastercard:discard:${designId}` }],
+    ],
+  };
 }
 
 export function supportCategoriesKeyboard() {

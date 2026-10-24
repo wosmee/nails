@@ -654,12 +654,12 @@ describe("клиентский бот (фаза 3)", () => {
     expect(userButtons.some(b => b.callback_data === "master:apply")).toBe(true);
   });
 
-  it("кнопки фазы 5 (card:/upload:/reanalyze:) отвечают внятным alert", async () => {
+  it("кнопки управления карточками (card:/reanalyze:) отвечают внятным alert", async () => {
     const db = createDb();
     await post(db, callbackUpdate(1300, OWNER, "card:search"));
-    expect(lastSend("answerCallbackQuery").payload.text).toContain("переезжает");
+    expect(lastSend("answerCallbackQuery").payload.text).toContain("Управление карточками");
     await post(db, callbackUpdate(1301, OWNER, "reanalyze:1:0"));
-    expect(lastSend("answerCallbackQuery").payload.text).toContain("Переанализ");
+    expect(lastSend("answerCallbackQuery").payload.text).toContain("Управление карточками");
   });
 
   it("состояние диалога переживает изоляты (D1, не память)", async () => {

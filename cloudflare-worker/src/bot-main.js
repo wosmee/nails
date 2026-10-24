@@ -3,9 +3,11 @@
 // поддержка, заявка мастера, owner-команды (роли, новости, гранты), AI-генерация
 // через общий провайдер-слой src/ai.js (тот же, что /me/generations сайта).
 //
-// Не входит в фазу 3 (решения владельца 19.10): загрузка фото в каталог
-// (/upload, mastercard:*) и управление карточками (card:*, reanalyze:*) —
-// фаза 5 вместе с админкой без очередей.
+// Не входит в фазу 3 (решения владельца 19.10): управление карточками
+// (card:*, reanalyze:*) — после миграции остаются в админке. Загрузка фото
+// (/upload, mastercard:*) портирована в фазе 3.5: оригиналы — D1 BLOB
+// (media_blobs, миграция 0020), раздача — роут /img/:id, рендер webp новых
+// загрузок не делаем (решение §6.6).
 //
 // Уроки, зашитые в код:
 // - ViTuCoin §35: состояния диалогов в D1 (bot_states), запись состояния ДО
@@ -19,17 +21,19 @@ import { randomUUID } from "node:crypto";
 import { GrammyError, InputFile } from "grammy";
 import { loadState, saveState } from "./bot-state.js";
 import {
-  userRole, assignRole, listUsersWithRoles, ownerIdFromEnv,
+  userRole, assignRole, listUsersWithRoles, ownerIdFromEnv, hasPermission,
   ROLE_MASTER, ROLE_USER,
 } from "./bot-roles.js";
 import {
-  WEB_CATALOG_URL, CAPTION_LIMIT, FILTERS, OPTION_KEYS,
-  formatDesign, truncateCaption, welcomeText, menuText, newsText,
+  WEB_CATALOG_URL, WORKER_API_URL, CAPTION_LIMIT, FILTERS, OPTION_KEYS,
+  formatDesign, truncateCaption, welcomeText, menuText, newsText, mdEscape,
   menuKeyboard, catalogKeyboard, favoritesKeyboard, filtersKeyboard,
   optionsKeyboard, generationKeyboard, supportCategoriesKeyboard, newsKeyboard,
+  uploadKeyboard, masterDraftKeyboard,
   formatRoleList, formatFirstStartLog,
 } from "./bot-ui.js";
 import { designPage, filterOptions, favoriteDesigns } from "./bot-catalog.js";
+import { analyzeImage, IrrelevantImageError } from "./analyze.js";
 import { toggleFavorite, isFavorite } from "./favorites.js";
 import { generationRequest, generateImages, refundGeneration, todayUTC } from "./ai.js";
 import { enforceRateLimit, internalGenerationGlobalLimit } from "./ratelimit.js";
@@ -81,13 +85,20 @@ async function replaceWithText(ctx, text, keyboard, { parseMode } = {}) {
   }
 }
 
-// Показ карточки: картинка — webp с Pages (Telegram сам скачивает URL),
+// Картинка карточки: webp с Pages (старый каталог) или /img/:id воркера
+// (новые загрузки — D1 BLOB, image_path = "blob:<id>", фаза 3.5).
+export function designImageUrl(row) {
+  const blobMatch = /^blob:(\d+)$/.exec(String(row?.image_path || ""));
+  return blobMatch ? `${WORKER_API_URL}/img/${blobMatch[1]}` : `${SITE_ORIGIN}/images/${row.id}.webp`;
+}
+
+// Показ карточки: картинка по URL (Telegram сам скачивает),
 // при ошибке загрузки фото — текстовый fallback. Из callback — предыдущее
 // сообщение удаляется (фото в текст не редактируется).
-async function sendCard(ctx, designId, caption, text, keyboard) {
+async function sendCard(ctx, design, caption, text, keyboard) {
   if (ctx.callbackQuery) await ctx.deleteMessage().catch(() => {});
   try {
-    await ctx.replyWithPhoto(`${SITE_ORIGIN}/images/${designId}.webp`, {
+    await ctx.replyWithPhoto(designImageUrl(design), {
       caption, parse_mode: "Markdown", reply_markup: keyboard,
     });
   } catch (error) {
@@ -223,7 +234,7 @@ async function showCatalog(ctx, deps, page, catalogKind, { freshSeed = false } =
     page, total, hasFilters: Object.keys(state.filters || {}).length > 0,
     designId: item.id, favorite, catalogKind, role,
   });
-  await sendCard(ctx, item.id, caption, design + suffix, keyboard);
+  await sendCard(ctx, item, caption, design + suffix, keyboard);
 }
 
 async function showFavorites(ctx, deps, page) {
@@ -242,7 +253,7 @@ async function showFavorites(ctx, deps, page) {
   const design = formatDesign(item);
   const caption = truncateCaption(design, CAPTION_LIMIT - suffix.length) + suffix;
   const keyboard = favoritesKeyboard({ page: safePage, total: items.length, designId: item.id });
-  await sendCard(ctx, item.id, caption, design + suffix, keyboard);
+  await sendCard(ctx, item, caption, design + suffix, keyboard);
 }
 
 // ---------- поддержка ----------
@@ -392,6 +403,160 @@ async function grantEntitlement(db, env, targetTelegramId, productId, grantedBy)
   return { entitlementId, product };
 }
 
+// ---------- загрузка фото в каталог (фаза 3.5) ----------
+
+// Порт receive_upload/begin_upload/finish_upload/cancel_upload и mastercard:*
+// из app/bot.py. Оригиналы — D1 BLOB (media_blobs), image_path карточки =
+// "blob:<media_blobs.id>", раздача — /img/:id. AI-разметка — analyze.js (порт
+// VisionAnalyzer из importer.py); длинные вызовы провайдера живут в
+// executionCtx.waitUntil, как генерация.
+
+const MAX_BATCH_UPLOADS = 30;
+const AI_MARKUP_PROGRESS = "⏳ В процессе… AI размечает фото. Бот не завис — это не больше пяти минут.";
+
+async function sha256Hex(bytes) {
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
+}
+
+const jsonList = value => JSON.stringify(Array.isArray(value) ? value : []);
+
+// create_design из catalog.py: значения analyze.js уже нормализованы
+// (normalizeShape/normalizeLength/normalizeMetadataTags в validateAnalysis).
+async function insertUploadedDesign(db, { analysis, imageHash, imagePath, catalogKind, creatorId, creatorUsername }) {
+  await db.prepare(
+    `INSERT INTO designs (title,description,shape,length,colors,style,decor,materials,technique,design_types,
+       image_path,source_type,status,ai_image_hash,ai_analyzed_at,ai_confidence,ai_review_status,
+       creator_id,creator_username,catalog_kind)
+     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+  ).bind(
+    analysis.title, analysis.description, analysis.shape, analysis.length,
+    jsonList(analysis.colors), analysis.style, jsonList(analysis.decor), jsonList(analysis.materials),
+    jsonList(analysis.technique), jsonList(analysis.design_types),
+    imagePath, "собственное фото", catalogKind === "мастера" ? "черновик" : "опубликован",
+    imageHash, new Date().toISOString(), JSON.stringify(analysis.ai_confidence || {}),
+    analysis.ai_review_status || "", creatorId, creatorUsername, catalogKind,
+  ).run();
+  return db.prepare("SELECT * FROM designs WHERE image_path=?").bind(imagePath).first();
+}
+
+// AI-разметка и создание карточки — фон (waitUntil): вебхук отвечает Telegram
+// сразу, прогресс-сообщение редактируется по результату. Провал разметки или
+// «не маникюр» — blob удаляется, карточка не создаётся (как unlink в Python).
+async function runUploadMarkup(bot, deps, info) {
+  const { db, env } = deps;
+  const { chatId, messageId, userId, bytes, mimeType, blobId, catalogKind, count } = info;
+  const finish = async (text, keyboard) => {
+    try {
+      await bot.api.editMessageText(chatId, messageId, text, { reply_markup: keyboard, parse_mode: "Markdown" });
+    } catch (error) {
+      console.error("Не удалось обновить сообщение загрузки", error?.message || error);
+    }
+  };
+  const discardBlob = async () => {
+    try { await db.prepare("DELETE FROM media_blobs WHERE id=?").bind(blobId).run(); } catch { /* уже удалён */ }
+  };
+  try {
+    let analysis;
+    try {
+      analysis = await analyzeImage(env, { bytes, mimeType });
+    } catch (error) {
+      await discardBlob();
+      if (error instanceof IrrelevantImageError) {
+        return finish(
+          "🤖 AI не распознал маникюр на фото — карточка не создана, файл удалён. " +
+          "Отправь снимок, где ногти видны крупно и чётко, либо другое фото.",
+          uploadKeyboard(),
+        );
+      }
+      console.error("AI-разметка при загрузке не удалась", error?.message || error);
+      try { await reportCriticalEvent(db, env, "ai_markup_failure"); } catch (alertError) { console.error("critical alert failed", alertError?.message || alertError); }
+      return finish(`Не удалось обработать фото: ${String(error?.message || error).slice(0, 200)}`, uploadKeyboard());
+    }
+    const imageHash = await sha256Hex(bytes);
+    // Дедуп по содержимому: гонка альбома могла создать карточку, пока фон ждал
+    // провайдера (в Python то же проверял import_photo по ai_image_hash).
+    const duplicate = await db.prepare("SELECT id FROM designs WHERE ai_image_hash=? AND image_path != ?").bind(imageHash, `blob:${blobId}`).first();
+    if (duplicate) {
+      await discardBlob();
+      return finish("♻️ Такое же фото уже есть в каталоге — новый AI-запрос не выполнялся, копия удалена.", uploadKeyboard());
+    }
+    const imagePath = `blob:${blobId}`;
+    const creatorId = catalogKind === "мастера" ? Number(userId) : null;
+    const creatorUsername = catalogKind === "мастера" && info.username ? `@${info.username}` : "";
+    const card = await insertUploadedDesign(db, { analysis, imageHash, imagePath, catalogKind, creatorId, creatorUsername });
+    const state = await loadState(db, BOT, userId);
+    state.uploadCount = Math.max(Number(state.uploadCount) || 0, count + 1);
+    await saveState(db, BOT, userId, state);
+    if (catalogKind === "мастера") {
+      // Черновик мастера: фото с подписью и кнопками публикации (Python слал
+      // photo.file_id; у нас байты уже скачаны — шлём их, сообщение то же).
+      try { await bot.api.deleteMessage(chatId, messageId); } catch { /* могло быть удалено */ }
+      const caption = truncateCaption(
+        "📝 *Черновик для каталога мастеров*\n\n" + formatDesign(card) +
+        "\n\nПроверь AI-описание. Можешь опубликовать его, либо нажать «Изменить описание» и отправить свой текст.",
+        CAPTION_LIMIT,
+      );
+      await bot.api.sendPhoto(chatId, new InputFile(bytes, `draft-${card.id}.jpg`), {
+        caption, parse_mode: "Markdown", reply_markup: masterDraftKeyboard(card.id),
+      });
+      return;
+    }
+    return finish(
+      `✅ ${count + 1}/${MAX_BATCH_UPLOADS}: добавлено и AI-размечено\n*${mdEscape(card.title)}*\n${mdEscape(card.description)}`,
+      uploadKeyboard(),
+    );
+  } catch (error) {
+    console.error("upload background failed", error?.message || error);
+    await discardBlob();
+    return finish("⚠️ Не удалось сохранить фото. Попробуй ещё раз.", uploadKeyboard());
+  }
+}
+
+async function receiveUploadPhoto(bot, ctx, deps, state) {
+  const { db, env } = deps;
+  const userId = ctx.from.id;
+  const role = await userRole(db, env, userId);
+  if (!hasPermission(role, "catalog_upload")) return;
+  const catalogKind = state.uploadKind === "мастера" ? "мастера" : "общий";
+  const count = Number(state.uploadCount) || 0;
+  if (count >= MAX_BATCH_UPLOADS) {
+    await ctx.reply(`Лимит одного пакета — ${MAX_BATCH_UPLOADS} фото. Нажми «Завершить загрузку».`, { reply_markup: uploadKeyboard() });
+    return;
+  }
+  const photo = ctx.message.photo?.[ctx.message.photo.length - 1];
+  if (!photo) return;
+  let bytes;
+  try {
+    bytes = (await downloadTelegramFile(deps, photo.file_id)).bytes;
+  } catch (error) {
+    await ctx.reply(`Не удалось обработать фото: ${String(error?.message || error).slice(0, 200)}`);
+    return;
+  }
+  const imageHash = await sha256Hex(bytes);
+  // Дедуп ДО дорогого AI-запроса (import_photo: копия не анализируется).
+  const duplicate = await db.prepare("SELECT id FROM designs WHERE ai_image_hash=?").bind(imageHash).first();
+  if (duplicate) {
+    await ctx.reply("♻️ Такое же фото уже есть в каталоге — новый AI-запрос не выполнялся, копия удалена.", { reply_markup: uploadKeyboard() });
+    return;
+  }
+  const inserted = await db.prepare(
+    "INSERT INTO media_blobs (mime_type,data,size_bytes,file_name) VALUES (?,?,?,?)"
+  ).bind("image/jpeg", bytes, bytes.length, `telegram_${userId}.jpg`).run();
+  const blobId = Number(inserted.meta?.last_row_id || 0);
+  if (!blobId) {
+    await ctx.reply("Не удалось сохранить фото. Попробуй ещё раз.");
+    return;
+  }
+  const progress = await ctx.reply(AI_MARKUP_PROGRESS);
+  const task = runUploadMarkup(bot, deps, {
+    chatId: progress.chat.id, messageId: progress.message_id, userId, bytes, mimeType: "image/jpeg",
+    blobId, catalogKind, count, username: ctx.from.username || "",
+  });
+  if (ctx.executionCtx?.waitUntil) ctx.executionCtx.waitUntil(task);
+  else await task;
+}
+
 // ---------- регистрация обработчиков ----------
 
 export function registerMainHandlers(bot, deps) {
@@ -433,6 +598,25 @@ export function registerMainHandlers(bot, deps) {
 
   bot.command("catalog", ctx => showCatalog(ctx, deps, 0, "общий", { freshSeed: true }));
   bot.command("favorites", ctx => showFavorites(ctx, deps, 0));
+
+  // /upload (фаза 3.5): пакетная загрузка фото в общий каталог.
+  bot.command("upload", async ctx => {
+    const role = await userRole(db, env, ctx.from.id);
+    if (!hasPermission(role, "catalog_upload")) {
+      await ctx.reply("Добавлять фото могут только владелец, администратор или мастер.", { reply_markup: menuKeyboard(role) });
+      return;
+    }
+    const state = await stateOf(ctx);
+    state.uploadActive = true;
+    state.uploadKind = "общий";
+    state.uploadCount = 0;
+    await saveState(db, BOT, ctx.from.id, state);
+    await ctx.reply(
+      "Отправь до 30 фото — по одному или альбомом. Каждое новое фото сразу сохранится и будет размечено AI. " +
+      "Когда закончишь, нажми «Завершить загрузку».",
+      { reply_markup: uploadKeyboard() },
+    );
+  });
 
   bot.command("support", async ctx => {
     const state = await stateOf(ctx);
@@ -817,13 +1001,110 @@ export function registerMainHandlers(bot, deps) {
     else await task;
   });
 
-  // Кнопки управления карточками и переанализа — фаза 5; старые меню с ПК их
-  // ещё содержат, поэтому отвечаем внятно, а не молча.
-  bot.callbackQuery(/^reanalyze:/, async ctx => {
-    await ctx.answerCallbackQuery({ text: "Переанализ AI-разметки появится после завершения миграции.", show_alert: true });
+  // ----- загрузка фото и черновики мастеров (фаза 3.5) -----
+
+  bot.callbackQuery(/^upload:start:(общий|мастера)$/, async ctx => {
+    const catalogKind = ctx.match[1];
+    const role = await userRole(db, env, ctx.from.id);
+    if (!hasPermission(role, "catalog_upload")) {
+      await ctx.answerCallbackQuery({ text: "Добавлять фото могут только владелец, администратор или мастер.", show_alert: true });
+      return;
+    }
+    if (catalogKind === "мастера" && role !== ROLE_MASTER) {
+      await ctx.answerCallbackQuery({ text: "Публиковать в каталог мастеров могут только подтверждённые мастера.", show_alert: true });
+      return;
+    }
+    const state = await stateOf(ctx);
+    state.uploadActive = true;
+    state.uploadKind = catalogKind;
+    state.uploadCount = 0;
+    await saveState(db, BOT, ctx.from.id, state);
+    await ctx.answerCallbackQuery();
+    await replaceWithText(ctx,
+      "Отправь до 30 фото — по одному или альбомом. Каждое новое фото сразу сохранится и будет размечено AI. " +
+      "Когда закончишь, нажми «Завершить загрузку».",
+      uploadKeyboard());
   });
-  bot.callbackQuery(/^(card:|upload:|mastercard:)/, async ctx => {
-    await ctx.answerCallbackQuery({ text: "Раздел переезжает на новую платформу и временно недоступен.", show_alert: true });
+
+  bot.callbackQuery("upload:finish", async ctx => {
+    const role = await userRole(db, env, ctx.from.id);
+    if (!hasPermission(role, "catalog_upload")) {
+      const state = await stateOf(ctx);
+      delete state.uploadActive; delete state.uploadKind; delete state.uploadCount;
+      await saveState(db, BOT, ctx.from.id, state);
+      await ctx.answerCallbackQuery({ text: "Права на загрузку больше не действуют.", show_alert: true });
+      return;
+    }
+    const state = await stateOf(ctx);
+    const count = Number(state.uploadCount) || 0;
+    delete state.uploadActive; delete state.uploadKind; delete state.uploadCount;
+    await saveState(db, BOT, ctx.from.id, state);
+    await ctx.answerCallbackQuery();
+    await replaceWithText(ctx,
+      `Готово: в каталог добавлено ${count} фото. AI-разметка сохранена, повторной оплаты при просмотре не будет.`,
+      menuKeyboard(role));
+  });
+
+  bot.callbackQuery("upload:cancel", async ctx => {
+    const state = await stateOf(ctx);
+    delete state.uploadActive; delete state.uploadKind; delete state.uploadCount;
+    await saveState(db, BOT, ctx.from.id, state);
+    await ctx.answerCallbackQuery();
+    const role = await userRole(db, env, ctx.from.id);
+    await replaceWithText(ctx, "Загрузка отменена. Уже обработанные фото остаются в каталоге.", menuKeyboard(role));
+  });
+
+  // publish_master_draft из catalog.py: только свой черновик каталога мастеров.
+  bot.callbackQuery(/^mastercard:publish:(\d+)$/, async ctx => {
+    const designId = Number(ctx.match[1]);
+    const card = await db.prepare("SELECT * FROM designs WHERE id=?").bind(designId).first();
+    if (!card || card.catalog_kind !== "мастера" || card.status !== "черновик") {
+      await ctx.answerCallbackQuery({ text: "Черновик мастера не найден", show_alert: true });
+      return;
+    }
+    if (Number(card.creator_id) !== Number(ctx.from.id)) {
+      await ctx.answerCallbackQuery({ text: "Публиковать черновик может только его мастер", show_alert: true });
+      return;
+    }
+    await db.prepare("UPDATE designs SET status='опубликован' WHERE id=?").bind(designId).run();
+    await ctx.answerCallbackQuery();
+    const role = await userRole(db, env, ctx.from.id);
+    await replaceWithText(ctx, "✅ Карточка опубликована в каталоге мастеров.", menuKeyboard(role));
+  });
+
+  bot.callbackQuery(/^mastercard:edit:(\d+)$/, async ctx => {
+    const designId = Number(ctx.match[1]);
+    const card = await db.prepare("SELECT * FROM designs WHERE id=?").bind(designId).first();
+    if (!card || card.catalog_kind !== "мастера" || card.status !== "черновик" || Number(card.creator_id) !== Number(ctx.from.id)) {
+      await ctx.answerCallbackQuery({ text: "Редактировать можно только свой черновик.", show_alert: true });
+      return;
+    }
+    const state = await stateOf(ctx);
+    state.editingMasterDraft = designId;
+    await saveState(db, BOT, ctx.from.id, state);
+    await ctx.answerCallbackQuery();
+    await replaceWithText(ctx,
+      "Отправь новое описание одним текстовым сообщением. Оно заменит AI-описание; после этого карточку можно опубликовать.",
+      { inline_keyboard: [[{ text: "🏠 Отмена", callback_data: "menu" }]] });
+  });
+
+  bot.callbackQuery(/^mastercard:discard:(\d+)$/, async ctx => {
+    const designId = Number(ctx.match[1]);
+    const card = await db.prepare("SELECT * FROM designs WHERE id=?").bind(designId).first();
+    if (!card || card.catalog_kind !== "мастера" || card.status !== "черновик" || Number(card.creator_id) !== Number(ctx.from.id)) {
+      await ctx.answerCallbackQuery({ text: "Удалить можно только свой черновик.", show_alert: true });
+      return;
+    }
+    await db.prepare("UPDATE designs SET status='скрыт' WHERE id=?").bind(designId).run();
+    await ctx.answerCallbackQuery();
+    const role = await userRole(db, env, ctx.from.id);
+    await replaceWithText(ctx, "Карточка не опубликована.", menuKeyboard(role));
+  });
+
+  // Управление карточками (card:*, reanalyze:*) — в админке; старые меню с ПК их
+  // ещё содержат, поэтому отвечаем внятно, а не молча.
+  bot.callbackQuery(/^(card:|reanalyze:)/, async ctx => {
+    await ctx.answerCallbackQuery({ text: "Управление карточками доступно в панели «Управление».", show_alert: true });
   });
 
   // ----- медиа и текст -----
@@ -863,11 +1144,45 @@ export function registerMainHandlers(bot, deps) {
     await ctx.reply(`✅ Заявка #${row.id} отправлена на рассмотрение. Ответ придёт после проверки.`, { reply_markup: menuKeyboard(role) });
   });
 
-  // Обычный текст: диалог поддержки (receive_support_message в bot.py;
-  // Python-фильтр ~filters.COMMAND — команды сюда не попадают).
+  // Обычный текст: описание черновика мастера (фаза 3.5) или диалог поддержки
+  // (receive_message в bot.py; Python-фильтр ~filters.COMMAND — команды сюда
+  // не попадают).
   bot.on("message:text", async ctx => {
     if (ctx.message.entities?.some(e => e.type === "bot_command" && e.offset === 0)) return;
     const state = await stateOf(ctx);
+
+    // editing_master_draft из bot.py: только ROLE_MASTER, только свой черновик.
+    if (state.editingMasterDraft) {
+      const designId = Number(state.editingMasterDraft);
+      const role = await userRole(db, env, ctx.from.id);
+      if (role !== ROLE_MASTER) return;
+      const text = String(ctx.message.text || "").trim();
+      if (!text) {
+        await ctx.reply("Отправь текст описания одним сообщением.");
+        return;
+      }
+      const card = await db.prepare("SELECT * FROM designs WHERE id=?").bind(designId).first();
+      if (!card || card.catalog_kind !== "мастера" || card.status !== "черновик" || Number(card.creator_id) !== Number(ctx.from.id)) {
+        delete state.editingMasterDraft;
+        await saveState(db, BOT, ctx.from.id, state);
+        await ctx.reply("Черновик мастера не найден");
+        return;
+      }
+      await db.prepare("UPDATE designs SET description=? WHERE id=?").bind(text, designId).run();
+      delete state.editingMasterDraft;
+      await saveState(db, BOT, ctx.from.id, state);
+      await ctx.reply("✅ Описание обновлено. Проверь карточку и опубликуй, когда будешь готова.");
+      const updated = await db.prepare("SELECT * FROM designs WHERE id=?").bind(designId).first();
+      const caption = truncateCaption(formatDesign(updated), CAPTION_LIMIT);
+      try {
+        await ctx.replyWithPhoto(designImageUrl(updated), { caption, parse_mode: "Markdown", reply_markup: masterDraftKeyboard(designId) });
+      } catch (error) {
+        console.error("draft photo failed, falling back to text", error?.message || error);
+        await ctx.reply(formatDesign(updated), { parse_mode: "Markdown", reply_markup: masterDraftKeyboard(designId) });
+      }
+      return;
+    }
+
     const category = state.supportCategory;
     if (!category) return;
     const text = String(ctx.message.text || "").trim();
@@ -918,7 +1233,12 @@ export function registerMainHandlers(bot, deps) {
       return;
     }
 
-    if (!state.generationActive) return;
+    if (!state.generationActive) {
+      // Фаза 3.5: активная загрузка каталога — порт receive_photo из bot.py
+      // (порядок веток тот же: поддержка → генерация → загрузка).
+      if (state.uploadActive) return receiveUploadPhoto(bot, ctx, deps, state);
+      return;
+    }
     const refs = await listGenerationRefs(db, userId);
     if (refs.length >= MAX_GENERATION_REFERENCES) {
       const userPk = (await ensureWebsiteUser(db, userId)).id;

@@ -7,6 +7,8 @@ export const CRITICAL_ALERTS = Object.freeze({
   generation_failure: { threshold: 3, windowSeconds: 5 * 60, cooldownSeconds: 15 * 60, label: "сбоя генерации" },
   webhook_failure: { threshold: 5, windowSeconds: 30 * 60, cooldownSeconds: 120 * 60, label: "сбое webhook" },
   generation_abuse: { threshold: 3, windowSeconds: 5 * 60, cooldownSeconds: 60 * 60, label: "блокировок генераций по лимиту" },
+  // Фаза 3.5: notify_owner_of_technical_failure("ai_markup") из bot.py.
+  ai_markup_failure: { threshold: 3, windowSeconds: 5 * 60, cooldownSeconds: 15 * 60, label: "сбоя AI-разметки загрузки" },
 });
 
 export async function reportCriticalEvent(db, env, kind, details = {}) {
