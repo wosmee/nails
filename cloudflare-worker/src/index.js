@@ -385,7 +385,10 @@ export default {
   if (imgMatch) {
     const row = await env.DB.prepare("SELECT mime_type,data FROM media_blobs WHERE id=?").bind(Number(imgMatch[1])).first();
     if (!row || !row.data) return new Response("not found", { status: 404 });
-    return new Response(row.data, {
+    // D1 отдаёт BLOB числовым массивом, а не ArrayBuffer: Response из массива
+    // дал бы пустое тело (найдено живой приёмкой 24.10). Приводим к байтам явно.
+    const bytes = row.data instanceof Uint8Array ? row.data : Uint8Array.from(row.data);
+    return new Response(bytes, {
       headers: {
         "content-type": row.mime_type || "image/jpeg",
         "cache-control": "public, max-age=31536000, immutable",
