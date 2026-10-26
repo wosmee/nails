@@ -205,6 +205,9 @@ describe("скелет вебхуков ботов (фаза 2)", () => {
       expect(call.url).not.toContain("9000:PRODMAIN");
     }
     expect(body.bots.main.deleted).toBe(true);
+    // Независимое подтверждение: getWebhookInfo после deleteWebhook (мок отдаёт url:"").
+    expect(body.bots.main.webhook_url_after).toBe("");
+    expect(sent.some(c => c.method === "getWebhookInfo")).toBe(true);
   });
 
   it("teardown mode=prod снимает вебхуки прод-ботов (механизм отката)", async () => {

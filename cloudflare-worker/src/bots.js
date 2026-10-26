@@ -163,7 +163,8 @@ async function teardown(request, env) {
       // Чистый Bot без обработчиков: deleteWebhook не требует getMe/botInfo.
       const bot = new Bot(token, env?.TG_API_ROOT ? { client: { apiRoot: String(env.TG_API_ROOT) } } : undefined);
       await bot.api.deleteWebhook({ drop_pending_updates: false });
-      results[kind] = { deleted: true };
+      const info = await bot.api.getWebhookInfo();
+      results[kind] = { deleted: true, webhook_url_after: info.url || "", pending_after: info.pending_update_count };
     } catch (error) {
       results[kind] = { error: (error instanceof Error ? error.message : String(error)).slice(0, 200) };
     }
