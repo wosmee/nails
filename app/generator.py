@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import threading
 from pathlib import Path
 from urllib.request import Request, urlopen
@@ -15,6 +16,21 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 _DOWNLOAD_MAX_BYTES = 20 * 1024 * 1024
+
+# tokify (Qwen Image 3.0 Pro, 26.10.2026): /images/generations у шлюза нет,
+# картинка генерится через chat/completions, ответ содержит markdown-ссылку
+# на временный PNG. Прежние два генератора (ofox, tooken) заморожены.
+_IMAGE_URL_RE = re.compile(
+    r"!\[[^\]]*\]\(\s*(https?://[^\s)]+)\s*\)|(https?://[^\s\"'<>]+\.(?:png|jpe?g|webp))",
+    re.IGNORECASE,
+)
+
+
+def _extract_image_url(content: str) -> str:
+    match = _IMAGE_URL_RE.search(content or "")
+    if not match:
+        raise RuntimeError("Провайдер не вернул ссылку на изображение")
+    return (match.group(1) or match.group(2)).strip()
 
 
 def _download_image(url: str) -> bytes:
@@ -37,29 +53,21 @@ class NailIdeaGenerator:
 
     def __init__(self, client=None, model=None, vision_client=None, vision_model=None):
         load_dotenv(ROOT / ".env")
+        # Единственный image-провайдер — tokify chat/completions (26.10.2026).
+        # Второй клиент (IMAGE_AI_API_KEY_2, ротация ключей) заморожен вместе с
+        # генераторами ofox/tooken: один ключ, один шлюз, одна модель.
         self.model = model or os.environ.get("IMAGE_AI_MODEL")
-        image_keys = [os.environ.get("IMAGE_AI_API_KEY"), os.environ.get("IMAGE_AI_API_KEY_2")]
-        image_keys = list(dict.fromkeys(key for key in image_keys if key))
+        image_key = os.environ.get("IMAGE_AI_API_KEY")
         image_url = os.environ.get("IMAGE_AI_BASE_URL")
-        # Every image key may sit on its own gateway: *_2 overrides let the primary
-        # key point at another provider while the second one keeps the old settings.
-        image_urls = [image_url, os.environ.get("IMAGE_AI_BASE_URL_2") or image_url]
-        image_models = [self.model, os.environ.get("IMAGE_AI_MODEL_2") or self.model]
         if isinstance(client, (list, tuple)):
             self._image_clients = list(client)
         elif client is not None:
             self._image_clients = [client]
         else:
-            self._image_clients = [
-                OpenAI(api_key=key, base_url=image_urls[min(index, len(image_urls) - 1)])
-                for index, key in enumerate(image_keys)
-            ]
+            self._image_clients = [OpenAI(api_key=image_key, base_url=image_url)]
         self.client = self._image_clients[0] if self._image_clients else None
         # Injected test clients always share the explicitly passed model.
-        if client is not None:
-            self._image_models = [self.model for _ in self._image_clients]
-        else:
-            self._image_models = [image_models[min(index, len(image_models) - 1)] for index in range(len(self._image_clients))]
+        self._image_models = [self.model for _ in self._image_clients]
         self._image_client_index = 0
         self._image_client_lock = threading.Lock()
         self.vision_model = vision_model or os.environ.get("AI_MODEL")
@@ -81,22 +89,13 @@ class NailIdeaGenerator:
         for _attempt in range(3):
             try:
                 image_client, image_model = self._next_image_client()
-                response = image_client.images.generate(
+                # tokify: картинка генерится chat-запросом, ссылка на PNG — в тексте ответа.
+                response = image_client.chat.completions.create(
                     model=image_model,
-                    prompt=prompt,
-                    n=1,
-                    size="1024x1024",
+                    messages=[{"role": "user", "content": prompt}],
                 )
-                item = response.data[0]
-                data = getattr(item, "b64_json", None)
-                if not data:
-                    # Some image gateways (ofox) ignore response_format and only
-                    # hand back a temporary URL, so the bytes are fetched here.
-                    url = getattr(item, "url", None)
-                    if url:
-                        data = base64.b64encode(_download_image(url)).decode("ascii")
-                if not data:
-                    raise RuntimeError("Провайдер не вернул изображение в ожидаемом формате")
+                content = response.choices[0].message.content or ""
+                data = base64.b64encode(_download_image(_extract_image_url(content))).decode("ascii")
                 filename = output / f"idea_{index}_{hashlib.sha256(data.encode()).hexdigest()[:12]}.png"
                 filename.write_bytes(base64.b64decode(data))
                 return filename, None

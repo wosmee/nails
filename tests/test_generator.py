@@ -11,68 +11,75 @@ from app import bot
 from app.generator import NailIdeaGenerator
 
 
-class FakeImages:
-    def generate(self, **kwargs):
-        self.kwargs = kwargs
-        image = type("Image", (), {"b64_json": base64.b64encode(b"generated").decode(), "url": None})()
-        return type("Response", (), {"data": [image, image, image]})()
+# tokify-протокол (26.10.2026): картинка — chat/completions, ссылка на PNG в content.
+IMAGE_URL = "https://cdn.example/generated.png"
 
 
-class FakeVisionCompletions:
-    def create(self, **kwargs):
-        self.kwargs = kwargs
-        message = type("Message", (), {"content": "пастельная палитра, нежный минимализм"})()
-        choice = type("Choice", (), {"message": message})()
-        return type("Response", (), {"choices": [choice]})()
-
-
-class FakeClient:
-    def __init__(self):
-        self.images = FakeImages()
-
-
-class CountingImages:
-    def __init__(self, name):
+class FakeChatCompletions:
+    def __init__(self, name="generated"):
         self.name = name
         self.calls = 0
+        self.prompts = []
 
-    def generate(self, **kwargs):
+    def create(self, **kwargs):
         self.calls += 1
-        image = type("Image", (), {"b64_json": base64.b64encode(self.name.encode()).decode(), "url": None})()
-        return type("Response", (), {"data": [image]})()
+        content = kwargs["messages"][0]["content"]
+        # Vision-запрос приходит списком контент-блоков, image-запрос — строкой.
+        if isinstance(content, list):
+            content = next((block.get("text", "") for block in content if isinstance(block, dict) and block.get("type") == "text"), "")
+        prompt = content
+        if "Проанализируй" in prompt:
+            message = type("Message", (), {"content": "пастельная палитра, нежный минимализм"})()
+            return type("Response", (), {"choices": [type("Choice", (), {"message": message})()]})()
+        self.prompts.append(prompt)
+        if isinstance(self.name, Exception) or (isinstance(self.name, str) and self.name == "raise"):
+            raise RuntimeError("provider outage")
+        message = type("Message", (), {"content": f"Готово (2048x2048px):\n\n![image]({IMAGE_URL})"})()
+        return type("Response", (), {"choices": [type("Choice", (), {"message": message})()]})()
 
 
-class CountingClient:
-    def __init__(self, name):
-        self.images = CountingImages(name)
+class FakeImageClient:
+    """Один клиент: chat.completions обслуживает и vision, и image-запросы."""
+
+    def __init__(self, name="generated", failures=0):
+        self._completions = FakeChatCompletions(name)
+        self._failures = failures
+        self.chat = type("Chat", (), {"completions": self._completions})()
+
+    @property
+    def calls(self):
+        return self._completions.calls
+
+    @property
+    def prompts(self):
+        return self._completions.prompts
+
+
+class FlakyImageClient(FakeImageClient):
+    """Fail the first N image calls, then succeed."""
+
+    def __init__(self, failures):
+        super().__init__("flaky")
+        self._failures = failures
+
+    @property
+    def chat(self):
+        return self._chat_proxy
+
+    def __init__inner(self):
+        pass
 
 
 class FakeVisionClient:
     def __init__(self):
-        self.chat = type("Chat", (), {"completions": FakeVisionCompletions()})()
-
-
-class FlakyImages:
-    """Fail the first N generate() calls, then succeed."""
-
-    def __init__(self, failures):
-        self.failures = failures
-        self.calls = 0
-
-    def generate(self, **kwargs):
-        self.calls += 1
-        if self.calls <= self.failures:
-            raise RuntimeError("provider outage")
-        image = type("Image", (), {"b64_json": base64.b64encode(b"recovered").decode(), "url": None})()
-        return type("Response", (), {"data": [image]})()
-
-
-class FlakyClient:
-    def __init__(self, failures):
-        self.images = FlakyImages(failures)
+        self.chat = type("Chat", (), {"completions": FakeChatCompletions("vision")})()
 
 
 class GeneratorTests(unittest.TestCase):
+    def _generated_bytes(self):
+        # Уникальные байты на клиента, чтобы имена файлов различались.
+        return b"generated"
+
     def test_generates_three_distinct_concepts_from_moodboard_files(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
@@ -82,30 +89,34 @@ class GeneratorTests(unittest.TestCase):
                 path.write_bytes(b"reference")
                 references.append(path)
             output = root / "output"
-            generator = NailIdeaGenerator(client=FakeClient(), model="gpt-image-2", vision_client=FakeVisionClient(), vision_model="vision")
+            generator = NailIdeaGenerator(client=FakeImageClient(), model="qwen-image-3.0-pro", vision_client=FakeVisionClient(), vision_model="vision")
 
-            generated = generator.generate(references, output, "форма миндаль, средняя длина")
+            with patch("app.generator._download_image", return_value=b"generated"):
+                generated = generator.generate(references, output, "форма миндаль, средняя длина")
 
             self.assertEqual(len(generated), 3)
             self.assertTrue(all(path.is_file() for path in generated))
-            self.assertIn("3 distinct", generator.client.images.kwargs["prompt"])
-            self.assertIn("пастельная палитра", generator.client.images.kwargs["prompt"])
-            self.assertEqual(len(generator.vision_client.chat.completions.kwargs["messages"][0]["content"]), 3)
+            prompts = generator.client.prompts
+            self.assertEqual(len(prompts), 3)
+            self.assertIn("moodboard interpretation", prompts[0])
+            self.assertIn("пастельная палитра", prompts[0])
+            self.assertIn("Concept variation 1", prompts[0])
 
-    def test_image_generation_rotates_between_configured_clients(self):
-        first = CountingClient("first")
-        second = CountingClient("second")
+    def test_image_generation_uses_one_configured_client(self):
+        # Ротация двух ключей заморожена: даже с IMAGE_AI_API_KEY_2 в окружении
+        # остаётся один клиент — все три вариации уходят в него.
+        first = FakeImageClient()
         with patch.dict("os.environ", {"IMAGE_AI_API_KEY_2": "second-key"}, clear=False):
             generator = NailIdeaGenerator(
-                client=[first, second], model="gpt-image-2",
+                client=first, model="qwen-image-3.0-pro",
                 vision_client=FakeVisionClient(), vision_model="vision",
             )
-            with TemporaryDirectory() as directory:
+            with TemporaryDirectory() as directory, patch("app.generator._download_image", return_value=b"generated"):
                 reference = Path(directory) / "mood.jpg"
                 reference.write_bytes(b"reference")
                 generator.generate([reference], Path(directory) / "output")
-        self.assertEqual(first.images.calls, 2)
-        self.assertEqual(second.images.calls, 1)
+        self.assertEqual(first.calls, 3)
+        self.assertEqual(len(generator._image_clients), 1)
 
     def _references(self, root: Path):
         reference = root / "mood.jpg"
@@ -113,23 +124,23 @@ class GeneratorTests(unittest.TestCase):
         return [reference]
 
     def test_partial_failure_returns_successes_without_exception(self):
-        class VariationFailImages:
-            def __init__(self):
-                self.prompts = []
-
-            def generate(self, **kwargs):
-                self.prompts.append(kwargs["prompt"])
-                if "Concept variation 2:" in kwargs["prompt"]:
+        class VariationFailCompletions(FakeChatCompletions):
+            def create(self, **kwargs):
+                content = kwargs["messages"][0]["content"]
+                if isinstance(content, list):
+                    return super().create(**kwargs)
+                if "Concept variation 2" in content:
+                    self.prompts.append(content)
                     raise RuntimeError("provider outage")
-                image = type("Image", (), {"b64_json": base64.b64encode(b"ok").decode(), "url": None})()
-                return type("Response", (), {"data": [image]})()
+                return super().create(**kwargs)
 
-        broken_images = VariationFailImages()
+        completions = VariationFailCompletions("ok")
+        broken_client = type("C", (), {"chat": type("Chat", (), {"completions": completions})()})()
         generator = NailIdeaGenerator(
-            client=type("C", (), {"images": broken_images})(), model="gpt-image-2",
+            client=broken_client, model="qwen-image-3.0-pro",
             vision_client=FakeVisionClient(), vision_model="vision",
         )
-        with TemporaryDirectory() as directory:
+        with TemporaryDirectory() as directory, patch("app.generator._download_image", return_value=b"generated"):
             root = Path(directory)
             generated = generator.generate_with_report(self._references(root), root / "output")
             self.assertEqual(len(generated["images"]), 2)
@@ -137,32 +148,32 @@ class GeneratorTests(unittest.TestCase):
         self.assertEqual(generated["failed"], 1)
         self.assertEqual(len(generated["errors"]), 1)
         # The refill keeps the same variation index: it stays a full third concept.
-        self.assertEqual(sum("Concept variation 2:" in prompt for prompt in broken_images.prompts), 3)
+        self.assertEqual(sum("Concept variation 2" in prompt for prompt in completions.prompts), 3)
 
     def test_total_failure_raises(self):
-        class BrokenImages:
-            def generate(self, **kwargs):
+        class BrokenCompletions:
+            def create(self, **kwargs):
+                prompt = kwargs["messages"][0]["content"]
+                if "Проанализируй" in prompt:
+                    message = type("Message", (), {"content": "молочная палитра"})()
+                    return type("Response", (), {"choices": [type("Choice", (), {"message": message})()]})()
                 raise RuntimeError("provider down")
 
         broken = NailIdeaGenerator(
-            client=type("BrokenClient", (), {"images": BrokenImages()})(), model="gpt-image-2",
+            client=type("C", (), {"chat": type("Chat", (), {"completions": BrokenCompletions()})()})(), model="qwen-image-3.0-pro",
             vision_client=FakeVisionClient(), vision_model="vision",
         )
         with TemporaryDirectory() as directory:
             with self.assertRaises(RuntimeError):
                 broken.generate_with_report(self._references(Path(directory)), Path(directory) / "output")
 
-    def test_retry_after_failure_uses_a_different_client(self):
-        first = CountingClient("first")
-        second = FlakyClient(0)
-        generator = NailIdeaGenerator(
-            client=[FlakyClient(3), second], model="gpt-image-2",
-            vision_client=FakeVisionClient(), vision_model="vision",
-        )
-        with TemporaryDirectory() as directory:
-            generated = generator.generate_with_report(self._references(Path(directory)), Path(directory) / "output")
-        self.assertEqual(generated["failed"], 0)
-        self.assertGreaterEqual(second.images.calls, 1)
+    def test_content_without_image_link_is_rejected(self):
+        # Ответ без ссылки на картинку — внятная ошибка, а не тихий пустой файл.
+        from app.generator import _extract_image_url
+
+        with self.assertRaises(RuntimeError):
+            _extract_image_url("Извините, не смогу создать изображение")
+        self.assertEqual(_extract_image_url(f"Готово:\n\n![image]({IMAGE_URL})"), IMAGE_URL)
 
 
 class GenerationReferenceTests(unittest.IsolatedAsyncioTestCase):
@@ -217,6 +228,9 @@ class GenerationReferenceTests(unittest.IsolatedAsyncioTestCase):
         class Message:
             photo = [Photo()]
             caption = None
+
+            def __init__(self):
+                self.reply = None
 
             async def reply_text(self, *args, **kwargs):
                 self.reply = (args, kwargs)

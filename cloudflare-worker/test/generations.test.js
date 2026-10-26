@@ -98,8 +98,8 @@ describe("website generations", () => {
     });
     const fetcher = async (_url, options) => {
       if (/\s$/.test(options.headers.Authorization)) return new Response("invalid authorization header", { status: 400 });
-      if (options.body.includes('"model":"vision"')) return Response.json({ choices: [{ message: { content: "молочная палитра" } }] });
-      return Response.json({ data: [{ b64_json: "cG5n" }] });
+      if (options.body?.includes('"model":"vision"')) return Response.json({ choices: [{ message: { content: "молочная палитра" } }] });
+      return Response.json({ choices: [{ message: { content: "Готово:\n\n![image](https://cdn.example/generated.png)" } }] });
     };
     const request = new Request("https://api.example/me/generations", {
       method: "POST",
@@ -119,9 +119,21 @@ describe("website generations", () => {
       async run() { return { success: true, meta: { changes: 1 } }; },
     });
     const pixels = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]);
+    const imageCalls = [];
+    const events = [];
     const fetcher = async (url, options) => {
-      if (String(url).endsWith("/chat/completions")) return Response.json({ choices: [{ message: { content: "молочная палитра" } }] });
-      if (String(url).endsWith("/images/generations")) return Response.json({ data: [{ url: "https://cdn.example/generated.png" }] });
+      if (String(url).endsWith("/chat/completions")) {
+        const body = JSON.parse(options.body);
+        if (body.model === "image") {
+          // tokify-формат: картинка — markdown-ссылка в content ответа.
+          imageCalls.push({ url: String(url), model: body.model, key: options.headers.Authorization, hasSize: "size" in body, hasN: "n" in body });
+          events.push("gen");
+          return Response.json({ choices: [{ message: { content: "Готово (2048x2048px):\n\n![image](https://cdn.example/generated.png)" } }] });
+        }
+        events.push("vision");
+        return Response.json({ choices: [{ message: { content: "молочная палитра" } }] });
+      }
+      events.push("dl");
       expect(String(url)).toBe("https://cdn.example/generated.png");
       return new Response(pixels, { status: 200 });
     };
@@ -137,9 +149,18 @@ describe("website generations", () => {
     const body = await response.json();
     expect(body.images).toHaveLength(3);
     expect(body.images[0]).toBe(`data:image/png;base64,${Buffer.from(pixels).toString("base64")}`);
+    expect(imageCalls).toHaveLength(3);
+    expect(imageCalls.every(call => call.url === "https://api.example/v1/chat/completions")).toBe(true);
+    expect(imageCalls.every(call => call.key === "Bearer image-key")).toBe(true);
+    // tokify не имеет /images/generations и параметров n/size — запрос это chat/completions без них.
+    expect(imageCalls.every(call => !call.hasSize && !call.hasN)).toBe(true);
+    // Вариации строго последовательно: после каждой генерации — скачивание,
+    // и только потом следующая генерация (при параллельных 5-МБ загрузках CF
+    // рвёт соединения — живая приёмка 26.10.2026).
+    expect(events).toEqual(["vision", "gen", "dl", "gen", "dl", "gen", "dl"]);
   });
 
-  it("sends the second image key to its own gateway and model", async () => {
+  it("ignores the frozen second image key and always uses the single tokify config", async () => {
     const db = dbMock();
     db.prepare = (sql) => ({
       bind(...args) { db.calls.push({ sql, args }); return this; },
@@ -148,9 +169,15 @@ describe("website generations", () => {
     });
     const seen = [];
     const fetcher = async (url, options) => {
-      if (String(url).endsWith("/chat/completions")) return Response.json({ choices: [{ message: { content: "молочная палитра" } }] });
-      seen.push({ url: String(url), key: options.headers.Authorization, model: JSON.parse(options.body).model });
-      return Response.json({ data: [{ b64_json: "cG5n" }] });
+      if (String(url).endsWith("/chat/completions")) {
+        const body = JSON.parse(options.body);
+        if (body.model === "image") {
+          seen.push({ url: String(url), key: options.headers.Authorization, model: body.model });
+          return Response.json({ choices: [{ message: { content: "Готово:\n\n![image](https://cdn.example/generated.png)" } }] });
+        }
+        return Response.json({ choices: [{ message: { content: "молочная палитра" } }] });
+      }
+      return new Response(Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]), { status: 200 });
     };
     const request = new Request("https://api.example/me/generations", {
       method: "POST",
@@ -161,13 +188,47 @@ describe("website generations", () => {
     const response = await worker.fetch(request, { DB: db, TELEGRAM_BOT_TOKEN: "telegram-token", AI_API_KEY: "vision-key", AI_BASE_URL: "https://api.example/v1", AI_MODEL: "vision", IMAGE_AI_API_KEY: "image-key", IMAGE_AI_BASE_URL: "https://api.example/v1", IMAGE_AI_MODEL: "image", IMAGE_AI_API_KEY_2: "second-key", IMAGE_AI_BASE_URL_2: "https://second.example/v1", IMAGE_AI_MODEL_2: "image-2", FETCH: fetcher });
 
     expect(response.status).toBe(200);
-    expect(seen.map(entry => entry.url)).toEqual([
-      "https://api.example/v1/images/generations",
-      "https://second.example/v1/images/generations",
-      "https://api.example/v1/images/generations",
-    ]);
-    expect(seen.map(entry => entry.key)).toEqual(["Bearer image-key", "Bearer second-key", "Bearer image-key"]);
-    expect(seen.map(entry => entry.model)).toEqual(["image", "image-2", "image"]);
+    expect(seen).toHaveLength(3);
+    // Замороженные *_2 переменные игнорируются: все три запроса — на один шлюз одним ключом.
+    expect(seen.every(entry => entry.url === "https://api.example/v1/chat/completions")).toBe(true);
+    expect(seen.every(entry => entry.key === "Bearer image-key")).toBe(true);
+    expect(seen.every(entry => entry.model === "image")).toBe(true);
+  });
+
+  it("retries a broken image download and finishes the generation", async () => {
+    const db = dbMock();
+    db.prepare = (sql) => ({
+      bind(...args) { db.calls.push({ sql, args }); return this; },
+      async first() { return String(sql).includes("FROM entitlements") || String(sql).includes("SELECT id,telegram_id,role FROM users") ? { id: "user_1", telegram_id: "42", role: "user" } : null; },
+      async run() { return { success: true, meta: { changes: 1 } }; },
+    });
+    const pixels = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]);
+    let downloadAttempts = 0;
+    const fetcher = async (url, options) => {
+      if (String(url).endsWith("/chat/completions")) {
+        const body = JSON.parse(options.body);
+        if (body.model === "image") return Response.json({ choices: [{ message: { content: "Готово:\n\n![image](https://cdn.example/generated.png)" } }] });
+        return Response.json({ choices: [{ message: { content: "молочная палитра" } }] });
+      }
+      // Первая попытка скачивания обрывается посреди тела (CF "Network
+      // connection lost", 26.10.2026) — вторая доезжает.
+      downloadAttempts += 1;
+      if (downloadAttempts === 1) throw new TypeError("Network connection lost.");
+      return new Response(pixels, { status: 200 });
+    };
+    const request = new Request("https://api.example/me/generations", {
+      method: "POST",
+      headers: { "content-type": "application/json", "X-Telegram-Init-Data": signedInitData(42, "telegram-token") },
+      body: JSON.stringify({ references: [{ ...validReference() }] }),
+    });
+
+    const response = await worker.fetch(request, { DB: db, TELEGRAM_BOT_TOKEN: "telegram-token", AI_API_KEY: "vision-key", AI_BASE_URL: "https://api.example/v1", AI_MODEL: "vision", IMAGE_AI_API_KEY: "image-key", IMAGE_AI_BASE_URL: "https://api.example/v1", IMAGE_AI_MODEL: "image", FETCH: fetcher });
+
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body.images).toHaveLength(3);
+    expect(body.images[0]).toBe(`data:image/png;base64,${Buffer.from(pixels).toString("base64")}`);
+    expect(downloadAttempts).toBe(4);
   });
 
   it("retries a temporary vision gateway timeout before generating ideas", async () => {
@@ -179,11 +240,11 @@ describe("website generations", () => {
     });
     let visionAttempts = 0;
     const fetcher = async (_url, options) => {
-      if (options.body.includes('"model":"vision"')) {
+      if (options.body?.includes('"model":"vision"')) {
         visionAttempts += 1;
         return visionAttempts === 1 ? new Response("gateway timeout", { status: 504 }) : Response.json({ choices: [{ message: { content: "молочная палитра" } }] });
       }
-      return Response.json({ data: [{ b64_json: "cG5n" }] });
+      return Response.json({ choices: [{ message: { content: "Готово:\n\n![image](https://cdn.example/generated.png)" } }] });
     };
     const request = new Request("https://api.example/me/generations", {
       method: "POST",
@@ -206,12 +267,12 @@ describe("website generations", () => {
     });
     let visionAttempts = 0;
     const fetcher = async (_url, options) => {
-      if (options.body.includes('"model":"vision"')) {
+      if (options.body?.includes('"model":"vision"')) {
         visionAttempts += 1;
         if (visionAttempts === 1) throw new TypeError("network connection lost");
         return Response.json({ choices: [{ message: { content: "молочная палитра" } }] });
       }
-      return Response.json({ data: [{ b64_json: "cG5n" }] });
+      return Response.json({ choices: [{ message: { content: "Готово:\n\n![image](https://cdn.example/generated.png)" } }] });
     };
     const request = new Request("https://api.example/me/generations", {
       method: "POST",
@@ -264,9 +325,10 @@ describe("website generations", () => {
       },
       async run() { return String(sql).startsWith("UPDATE entitlements") ? { success: true, meta: { changes: 1 } } : { success: true }; },
     });
-    const fetcher = async (_url, options) => {
-      if (options.body.includes('"model":"vision"')) return Response.json({ choices: [{ message: { content: "молочная палитра, тонкий блеск" } }] });
-      return Response.json({ data: [{ b64_json: "cG5n" }] });
+    const fetcher = async (url, options) => {
+      if (options.body?.includes('"model":"vision"')) return Response.json({ choices: [{ message: { content: "молочная палитра, тонкий блеск" } }] });
+      if (String(url).endsWith("/generated.png")) return new Response(Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]), { status: 200 });
+      return Response.json({ choices: [{ message: { content: "Готово:\n\n![image](https://cdn.example/generated.png)" } }] });
     };
     const request = new Request("https://api.example/me/generations", {
       method: "POST",
@@ -276,7 +338,8 @@ describe("website generations", () => {
     const response = await worker.fetch(request, { DB: db, TELEGRAM_BOT_TOKEN: "telegram-token", AI_API_KEY: "vision-key", AI_BASE_URL: "https://api.example/v1", AI_MODEL: "vision", IMAGE_AI_API_KEY: "image-key", IMAGE_AI_BASE_URL: "https://api.example/v1", IMAGE_AI_MODEL: "image", FETCH: fetcher });
 
     expect(response.status).toBe(200);
-    await expect(response.json()).resolves.toMatchObject({ images: ["data:image/png;base64,cG5n", "data:image/png;base64,cG5n", "data:image/png;base64,cG5n"] });
+    // Картинки идут по ссылке (tokify-формат) и скачиваются тем же фетчером.
+    await expect(response.json()).resolves.toMatchObject({ images: ["data:image/png;base64,iVBORw0KGgoBAgME", "data:image/png;base64,iVBORw0KGgoBAgME", "data:image/png;base64,iVBORw0KGgoBAgME"] });
     expect(db.calls.some(call => String(call.sql).includes("status='succeeded'"))).toBe(true);
   });
 

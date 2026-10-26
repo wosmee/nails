@@ -111,7 +111,11 @@ export async function generationRequest(db, user, references) {
 }
 
 async function fetchWithTransientRetries(fetcher, url, options, attempts = 3) {
+  // 26.10.2026: токифи отдаёт флапающий апстрим и как 400 "Upstream error:
+  // the request could not be completed. Please retry." — это транзиентная
+  // ошибка провайдера, поэтому текст 400-х ответов тоже участвует в ретраях.
   let response;
+  let lastText = "";
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     try {
       response = await fetcher(url, options);
@@ -120,24 +124,57 @@ async function fetchWithTransientRetries(fetcher, url, options, attempts = 3) {
       await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)));
       continue;
     }
-    if (response.ok || (response.status !== 429 && response.status < 500) || attempt === attempts - 1) return response;
+    if (response.ok) return response;
+    lastText = await response.clone?.().text?.().catch(() => "") || "";
+    const transient = response.status === 429 || response.status >= 500 || (response.status === 400 && /upstream|retry/i.test(lastText));
+    if (!transient || attempt === attempts - 1) return response;
     await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)));
   }
   return response;
 }
 
-async function imageToDataUrl(fetcher, item) {
-  const encoded = typeof item?.b64_json === "string" ? item.b64_json : "";
-  if (encoded && /^[A-Za-z0-9+/=]+$/.test(encoded)) return `data:image/png;base64,${encoded}`;
-  // Some gateways (ofox) ignore response_format and only return a temporary URL.
-  const url = typeof item?.url === "string" ? item.url.trim() : "";
-  if (!url) throw new Error("Image API returned no image");
-  const response = await fetchWithTransientRetries(fetcher, url, { headers: { "User-Agent": "nailmood-generator" } });
-  if (!response.ok) throw new Error(`Image download failed: ${response.status}`);
-  const bytes = new Uint8Array(await response.arrayBuffer());
-  let binary = "";
-  for (let offset = 0; offset < bytes.length; offset += 0x8000) binary += String.fromCharCode.apply(null, bytes.subarray(offset, offset + 0x8000));
-  return `data:image/png;base64,${btoa(binary)}`;
+// tokify отвечает текстом вида "Готово (2048x2048px):\n\n![image](http://…/media/x.png)".
+function extractImageUrl(content) {
+  const text = typeof content === "string" ? content : "";
+  const match = /!\[[^\]]*\]\(\s*(https?:\/\/[^\s)]+)\s*\)/.exec(text) || /(https?:\/\/[^\s)"'<>]+\.(?:png|jpe?g|webp)(?:\?[^\s)"'<>]*)?)/i.exec(text);
+  return match ? match[1].trim() : "";
+}
+
+// Медиа-хост токифи отдаёт картинки с голого IP (http://185.x.x.x:4100), но из
+// CF-воркера прямой IP режется Cloudflare "error 1003: direct IP access" (403).
+// Тот же контент доступен по домену https://tokify.sale/<path> — подменяем хост.
+// (Снаружи CF прямой IP работает, изнутри — нет; живая проба 26.10.2026.)
+function toDomainMediaUrl(url) {
+  try {
+    const parsed = new URL(url);
+    if (parsed.port === "4100") {
+      return `https://tokify.sale${parsed.pathname}${parsed.search}`;
+    }
+    return url;
+  } catch {
+    return url;
+  }
+}
+
+// Ссылка на картинку временная — скачиваем сразу. Большие тела из CF обрываются
+// "Network connection lost" (жёстче при параллельных загрузках), поэтому ретраи
+// стоят вокруг ЧТЕНИЯ тела: обрыв на середине — заново с начала, до 6 попыток.
+async function downloadImageAsDataUrl(fetcher, url, attempts = 6) {
+  let lastError = null;
+  for (let attempt = 0; attempt < attempts; attempt += 1) {
+    try {
+      const response = await fetcher(toDomainMediaUrl(url), { headers: { "User-Agent": "nailmood-generator" } });
+      if (!response.ok) throw new Error(`Image download failed: ${response.status}`);
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      let binary = "";
+      for (let offset = 0; offset < bytes.length; offset += 0x8000) binary += String.fromCharCode.apply(null, bytes.subarray(offset, offset + 0x8000));
+      return `data:image/png;base64,${btoa(binary)}`;
+    } catch (error) {
+      lastError = error;
+      await new Promise(resolve => setTimeout(resolve, 1500));
+    }
+  }
+  throw lastError;
 }
 
 export async function generateImages(env, references, preferences) {
@@ -146,13 +183,14 @@ export async function generateImages(env, references, preferences) {
   const visionKey = secret(env.AI_API_KEY);
   const visionBaseUrl = secret(env.AI_BASE_URL);
   const visionModel = secret(env.AI_MODEL);
+  // 26.10.2026: единственный генератор — tokify qwen-image-3.0-pro. Прежние
+  // два (ofox IMAGE_AI_* и tooken IMAGE_AI_*_2, ротация по ключу) заморожены:
+  // старые переменные больше не читаются, конфиг — IMAGE_AI_API_KEY/BASE_URL/MODEL.
+  // У tokify нет /images/generations — картинка генерится через chat/completions
+  // и возвращается markdown-ссылкой на временный PNG.
   const imageKey = secret(env.IMAGE_AI_API_KEY);
-  const imageKey2 = secret(env.IMAGE_AI_API_KEY_2);
   const imageBaseUrl = secret(env.IMAGE_AI_BASE_URL);
   const imageModel = secret(env.IMAGE_AI_MODEL);
-  // The second key may live on another gateway: *_2 overrides keep it untouched.
-  const imageBaseUrl2 = secret(env.IMAGE_AI_BASE_URL_2) || imageBaseUrl;
-  const imageModel2 = secret(env.IMAGE_AI_MODEL_2) || imageModel;
   if (![visionKey, visionBaseUrl, visionModel, imageKey, imageBaseUrl, imageModel].every(Boolean)) throw new Error("AI generation is not configured");
   const vision = await fetchWithTransientRetries(fetcher, `${visionBaseUrl.replace(/\/$/, "")}/chat/completions`, {
     method: "POST",
@@ -167,21 +205,27 @@ export async function generateImages(env, references, preferences) {
   const mood = (await vision.json()).choices?.[0]?.message?.content?.trim();
   if (!mood) throw new Error("Vision API returned no moodboard analysis");
   const prompt = `Create an original, realistic manicure concept image. Use this moodboard interpretation only as high-level inspiration: ${mood}. User preferences: ${typeof preferences === "string" && preferences.trim() ? preferences.trim() : "balanced original interpretation"}. Do not copy exact designs, logos, text, or identifiable artwork. Show a clean close-up of one hand with well-formed nails, natural anatomy and coherent lighting. No text, watermark, collage, or multiple hands.`;
-  const requests = [1, 2, 3].map(async index => {
-    const second = index % 2 === 0 && imageKey2;
-    const apiKey = second ? imageKey2 : imageKey;
-    const baseUrl = second ? imageBaseUrl2 : imageBaseUrl;
-    const model = second ? imageModel2 : imageModel;
-    const response = await fetchWithTransientRetries(fetcher, `${baseUrl.replace(/\/$/, "")}/images/generations`, {
+  // 26.10.2026: вариации генерируются ПОСЛЕДОВАТЕЛЬНО. Параллельные 5-МБ
+  // скачивания из CF обрывает "Network connection lost" чаще, чем ретраи
+  // успевают спасти, и генерация падает целиком. Последовательный режим
+  // медленнее (3 × ~60 с), но живой приёмкой подтверждено: по одной — доезжает.
+  const images = [];
+  for (let index = 1; index <= 3; index += 1) {
+    const response = await fetchWithTransientRetries(fetcher, `${imageBaseUrl.replace(/\/$/, "")}/chat/completions`, {
       method: "POST",
-      headers: { Authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
-      body: JSON.stringify({ model, prompt: `${prompt} Variation ${index}: make it clearly distinct from the other two.`, n: 1, size: "1024x1024" }),
+      headers: { Authorization: `Bearer ${imageKey}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        model: imageModel,
+        messages: [{ role: "user", content: `${prompt} Variation ${index}: make it clearly distinct from the other two.` }],
+      }),
     });
     if (!response.ok) throw new Error(`Image API request failed: ${response.status} ${(await response.text()).slice(0, 500)}`);
-    const payload = await response.json();
-    return imageToDataUrl(fetcher, payload?.data?.[0]);
-  });
-  return Promise.all(requests);
+    const content = (await response.json())?.choices?.[0]?.message?.content;
+    const url = extractImageUrl(content);
+    if (!url) throw new Error("Image API returned no image");
+    images.push(await downloadImageAsDataUrl(fetcher, url));
+  }
+  return images;
 }
 
 export async function refundGeneration(db, generation) {

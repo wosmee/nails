@@ -85,12 +85,18 @@ beforeAll(async () => {
         return res.end(JSON.stringify({ error: "broken" }));
       }
       if (req.url.endsWith("/chat/completions")) {
+        // Vision-модель — текст мудборда; image-модель — tokify-формат
+        // (markdown-ссылка на PNG в content, сам файл отдаём ниже).
+        if (String(payload.model || "") === "image") {
+          res.setHeader("content-type", "application/json");
+          return res.end(JSON.stringify({ choices: [{ message: { content: `Готово (2048x2048px):\n\n![image](${apiRoot}/media/generated.png)` } }] }));
+        }
         res.setHeader("content-type", "application/json");
         return res.end(JSON.stringify({ choices: [{ message: { content: "нежный молочный вайб" } }] }));
       }
-      if (req.url.endsWith("/images/generations")) {
-        res.setHeader("content-type", "application/json");
-        return res.end(JSON.stringify({ data: [{ b64_json: Buffer.from(PNG_BYTES).toString("base64") }] }));
+      if (req.url.endsWith("/media/generated.png")) {
+        res.setHeader("content-type", "image/png");
+        return res.end(Buffer.from(PNG_BYTES));
       }
       return reply(true);
     });
@@ -521,8 +527,8 @@ describe("клиентский бот (фаза 3)", () => {
   it("генерация: сбой провайдера возвращает кредит (refund)", async () => {
     const db = createDb();
     await seedEntitlement(db);
-    // Ломный image-эндпоинт: отдельный сервер не поднимаем — 404 на images/generations
-    // через несуществующий путь в AI_BASE_URL.
+    // Ломный image-провайдер: отдельный сервер не поднимаем — 500 из /broken
+    // на IMAGE_AI_BASE_URL/AI_BASE_URL (обе модели ходят в chat/completions).
     const env = envFor(db, { IMAGE_AI_BASE_URL: `${apiRoot}/broken`, AI_BASE_URL: `${apiRoot}/broken` });
     await post(db, callbackUpdate(1190, USER, "generate:start"), env);
     await post(db, photoUpdate(1191, USER, "ph1"), env);
