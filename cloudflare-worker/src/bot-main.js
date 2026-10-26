@@ -493,6 +493,7 @@ export async function analyzeWithPool(env, { bytes, mimeType, userId, count }) {
   let lastError = null;
   for (const candidate of order) {
     try {
+      console.log(`AI-разметка: фото ${position}, модель ${candidate.model}`);
       return await analyzeImage(env, {
         bytes, mimeType,
         model: candidate.model, baseUrl: candidate.baseUrl, apiKey: candidate.apiKey,
