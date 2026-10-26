@@ -208,12 +208,24 @@ async function showCatalog(ctx, deps, page, catalogKind, { freshSeed = false } =
   // Сид обновляется ТОЛЬКО по явному входу в каталог (/catalog, catalog:0) —
   // как catalog_random_seed в bot.py. Иначе favorite-toggle на странице 0
   // перетасовывал колоду, и пользователь «терял» карточку (баг приёмки 20.10).
-  if (freshSeed || state.catalogSeeds[catalogKind] === undefined) state.catalogSeeds[catalogKind] = newSeed();
-  await saveState(db, BOT, userId, state);
+  let seedChanged = false;
+  if (freshSeed || state.catalogSeeds[catalogKind] === undefined) {
+    state.catalogSeeds[catalogKind] = newSeed();
+    seedChanged = true;
+  }
+  // Запись состояния только при реальном изменении сида: листание страниц
+  // больше не пишет в D1 (перк 26.10 — stateless-запросы дешевле).
+  const stateWork = seedChanged ? saveState(db, BOT, userId, state) : null;
 
-  const { items, total } = await designPage(db, {
-    catalogKind, page, filters: state.filters || {}, seed: state.catalogSeeds[catalogKind],
-  });
+  const [pageResult, userPk, role] = await Promise.all([
+    designPage(db, {
+      catalogKind, page, filters: state.filters || {}, seed: state.catalogSeeds[catalogKind],
+    }),
+    ensureWebsiteUser(db, userId).then(u => u.id),
+    userRole(db, env, userId),
+  ]);
+  if (stateWork) await stateWork;
+  const { items, total } = pageResult;
   if (!items.length) {
     await replaceWithText(ctx, "По этим фильтрам пока ничего не найдено.", {
       inline_keyboard: [
@@ -227,9 +239,7 @@ async function showCatalog(ctx, deps, page, catalogKind, { freshSeed = false } =
   const suffix = `\n\n_${page + 1} из ${total}_`;
   const design = formatDesign(item);
   const caption = truncateCaption(design, CAPTION_LIMIT - suffix.length) + suffix;
-  const userPk = (await ensureWebsiteUser(db, userId)).id;
   const favorite = await isFavorite(db, userPk, item.id);
-  const role = await userRole(db, env, userId);
   const keyboard = catalogKeyboard({
     page, total, hasFilters: Object.keys(state.filters || {}).length > 0,
     designId: item.id, favorite, catalogKind, role,
@@ -808,7 +818,17 @@ export function registerMainHandlers(bot, deps) {
         sent += 1;
       } catch (error) {
         failed += 1;
-        console.error(`Не удалось отправить новостной канал пользователю ${row.user_id}`, error?.message || error);
+        // Заблокировавшие бота не получат рассылку никогда — фиксируем их
+        // в news_deliveries, чтобы /news не долбил Telegram 403-ми при каждом
+        // вызове (живая приёмка 26.10: 5 мёртвых юзеров из августа ретраились
+        // бесконечно).
+        if (String(error?.message || error).includes("bot was blocked by the user")) {
+          await db.prepare("INSERT OR IGNORE INTO news_deliveries (user_id) VALUES (?)").bind(row.user_id).run();
+          failed -= 1;
+          console.log(`news: пользователь ${row.user_id} заблокировал бота — исключён из рассылки`);
+        } else {
+          console.error(`Не удалось отправить новостной канал пользователю ${row.user_id}`, error?.message || error);
+        }
       }
     }
     await ctx.reply(`📰 Приглашение в новостной канал: отправлено ${sent}, не доставлено ${failed}.`);
@@ -860,32 +880,34 @@ export function registerMainHandlers(bot, deps) {
     const state = await stateOf(ctx);
     delete state.supportCategory;
     exitPhotoModes(state); // «🏠 Меню»/«🏠 Отмена» — выход из режимов фото
-    await saveState(db, BOT, ctx.from.id, state);
-    await ctx.answerCallbackQuery();
-    const role = await userRole(db, env, ctx.from.id);
-    await replaceWithText(ctx, menuText(), menuKeyboard(role), { parseMode: "Markdown" });
+    const role = userRole(db, env, ctx.from.id);
+    const [, saved] = await Promise.all([saveState(db, BOT, ctx.from.id, state), role]);
+    const work = replaceWithText(ctx, menuText(), menuKeyboard(saved), { parseMode: "Markdown" });
+    await Promise.all([ctx.answerCallbackQuery(), work]);
   });
 
   bot.callbackQuery(/^catalog:(\d+)$/, async ctx => {
-    await ctx.answerCallbackQuery();
     const page = Number(ctx.match[1]);
-    await showCatalog(ctx, deps, page, "общий", { freshSeed: page === 0 });
+    // answerCallbackQuery не зависит от показа карточки — гоняем параллельно:
+    // спиннер кнопки гаснет сразу, карточка рендерится по готовности (перк 26.10).
+    const work = showCatalog(ctx, deps, page, "общий", { freshSeed: page === 0 });
+    await Promise.all([ctx.answerCallbackQuery(), work]);
   });
 
   bot.callbackQuery(/^masters:(\d+)$/, async ctx => {
-    await ctx.answerCallbackQuery();
     const page = Number(ctx.match[1]);
-    await showCatalog(ctx, deps, page, "мастера", { freshSeed: page === 0 });
+    const work = showCatalog(ctx, deps, page, "мастера", { freshSeed: page === 0 });
+    await Promise.all([ctx.answerCallbackQuery(), work]);
   });
 
   bot.callbackQuery("favorites", async ctx => {
-    await ctx.answerCallbackQuery();
-    await showFavorites(ctx, deps, 0);
+    const work = showFavorites(ctx, deps, 0);
+    await Promise.all([ctx.answerCallbackQuery(), work]);
   });
 
   bot.callbackQuery(/^favorites:(\d+)$/, async ctx => {
-    await ctx.answerCallbackQuery();
-    await showFavorites(ctx, deps, Number(ctx.match[1]));
+    const work = showFavorites(ctx, deps, Number(ctx.match[1]));
+    await Promise.all([ctx.answerCallbackQuery(), work]);
   });
 
   bot.callbackQuery(/^favorite:(\d+):(-?\d+)$/, async ctx => {

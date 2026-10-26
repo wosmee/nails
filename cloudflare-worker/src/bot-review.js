@@ -218,7 +218,7 @@ async function closeSupportRequest(deps, requestId, replyText, reviewerId) {
   if (!text) throw new Error("Нужен текст ответа");
   const request = await db.prepare("SELECT * FROM bot_support_requests WHERE id=?").bind(requestId).first();
   if (!request) throw new Error("Обращение не найдено");
-  if (request.status === "закрыто") throw new Error("Обращение уже обработано");
+  if (request.status === "закрыто") throw new Error("Обращение уже закрыто");
   if (Number(request.taken_by) !== Number(reviewerId)) {
     throw new Error("Ответить на обращение может только взявший его в работу модератор");
   }
@@ -266,6 +266,20 @@ export function registerSupportHandlers(bot, deps) {
       return;
     }
     // reply: состояние активного ответа — запись ДО приглашения (урок §38).
+    // Статус обращения проверяется ДО постановки состояния: «Ответить» на
+    // старом сообщении уже закрытого обращения не должен ставить тупиковый
+    // supportReplyId (живая приёмка 26.10: закрытая #26 перекрыла живую #27).
+    // Проверка taken_by остаётся в closeSupportRequest — при ошибке текстом
+    // состояние сбрасывается (см. обработчик message:text).
+    const request = await db.prepare("SELECT * FROM bot_support_requests WHERE id=?").bind(requestId).first();
+    if (!request) {
+      await ctx.answerCallbackQuery({ text: "Обращение не найдено.", show_alert: true });
+      return;
+    }
+    if (request.status === "закрыто") {
+      await ctx.answerCallbackQuery({ text: `Обращение #${requestId} уже закрыто.`, show_alert: true });
+      return;
+    }
     const state = await stateOf(ctx);
     if (state.supportReplyId && Number(state.supportReplyId) !== requestId) {
       await ctx.answerCallbackQuery({
@@ -291,7 +305,11 @@ export function registerSupportHandlers(bot, deps) {
     try {
       row = await closeSupportRequest(deps, requestId, ctx.message.text || "", ctx.from.id);
     } catch (error) {
-      await ctx.reply(String(error?.message || error));
+      // Тупиковое состояние (обращение закрыто/не наше) сбрасываем, чтобы оно
+      // не блокировало работу с другими обращениями; текст ошибки — в ответ.
+      delete state.supportReplyId;
+      await saveState(db, "support", ctx.from.id, state);
+      await ctx.reply(String(error?.message || error) + "\nАктивный ответ сброшен — начни заново кнопкой на обращении.");
       return;
     }
     delete state.supportReplyId;

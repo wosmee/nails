@@ -140,10 +140,10 @@ async function seedMasterRequest(db, { id, userId = USER_ID, status = "ожид�
   return db.prepare("SELECT * FROM master_requests WHERE id=?").bind(id).first();
 }
 
-async function seedSupportRequest(db, { id, userId = USER_ID, status = "ожидает", text = "не работает фильтр", category = "catalog", attachmentPath = "" } = {}) {
+async function seedSupportRequest(db, { id, userId = USER_ID, status = "ожидает", text = "не работает фильтр", category = "catalog", attachmentPath = "", takenBy = null } = {}) {
   await db.prepare(
-    "INSERT INTO bot_support_requests (id,user_id,username,display_name,text,category,status,attachment_path) VALUES (?,?,?,'Тест',?,?,?,?)"
-  ).bind(id, userId, "tester", text, category, status, attachmentPath).run();
+    "INSERT INTO bot_support_requests (id,user_id,username,display_name,text,category,status,attachment_path,taken_by) VALUES (?,?,?,'Тест',?,?,?,?,?)"
+  ).bind(id, userId, "tester", text, category, status, attachmentPath, takenBy).run();
   return db.prepare("SELECT * FROM bot_support_requests WHERE id=?").bind(id).first();
 }
 
@@ -407,5 +407,44 @@ describe("сапорт-ревью бот (фаза 4)", () => {
     expect(sendsTo("sendMessage", "3000:TESTSUPPORT").some(c => String(c.payload.text).includes("Нужен текст ответа"))).toBe(true);
     const row = await db.prepare("SELECT status FROM bot_support_requests WHERE id=22").first();
     expect(row.status).toBe("в работе");
+  });
+
+  // Регрессия живой приёмки 26.10 (баг 1): «Ответить и закрыть» на старом
+  // сообщении УЖЕ закрытого обращения не должен ставить тупиковый
+  // supportReplyId, который затем блокирует ответ на живое обращение.
+  it("reply на уже закрытое обращение: alert, состояние не ставится, другое обращение доступно", async () => {
+    const db = createDb();
+    await seedSupportRequest(db, { id: 26, status: "закрыто", takenBy: OWNER_ID });
+    await seedSupportRequest(db, { id: 27, status: "в работе", takenBy: OWNER_ID });
+    const env = envFor(db);
+    // Нажатие «Ответить и закрыть» на старом сообщении закрытой #26.
+    await post(db, "support", callbackUpdate(3090, OWNER, "support:reply:26"), env);
+    const answer = sends("answerCallbackQuery").find(c => c.payload.show_alert);
+    expect(answer?.payload.text).toContain("уже закрыто");
+    // Состоя НЕ перезаписано — ответ на живую #27 доступен сразу.
+    await post(db, "support", callbackUpdate(3091, OWNER, "support:reply:27"), env);
+    await post(db, "support", textUpdate(3092, OWNER, "ответ на 27"), env);
+    expect(sendsTo("sendMessage", "3000:TESTSUPPORT").some(c => String(c.payload.text).includes("обращение #27 закрыто"))).toBe(true);
+    expect((await db.prepare("SELECT status FROM bot_support_requests WHERE id=27").first()).status).toBe("закрыто");
+  });
+
+  // Регрессия бага 1, вторая половина: тупиковое состояние (если всё же
+  // случилось) сбрасывается при ошибке закрытия и не блокирует работу.
+  it("текст в тупиковое закрытое обращение: ошибка + сброс состояния, живое обращение после этого доступно", async () => {
+    const db = createDb();
+    await seedSupportRequest(db, { id: 30, status: "закрыто", takenBy: OWNER_ID });
+    await seedSupportRequest(db, { id: 31, status: "в работе", takenBy: OWNER_ID });
+    const env = envFor(db);
+    // Сымитированное тупиковое состояние (мог поставить старый код).
+    await db.prepare(
+      "INSERT INTO bot_states (bot,user_id,state_json) VALUES ('support',?,'{\"supportReplyId\":30}') ON CONFLICT(bot,user_id) DO UPDATE SET state_json=excluded.state_json"
+    ).bind(OWNER_ID).run();
+    await post(db, "support", textUpdate(3100, OWNER, "запоздалый ответ"), env);
+    expect(sendsTo("sendMessage", "3000:TESTSUPPORT").some(c => String(c.payload.text).includes("уже закрыто"))).toBe(true);
+    expect(sendsTo("sendMessage", "3000:TESTSUPPORT").some(c => String(c.payload.text).includes("сброшен"))).toBe(true);
+    // Состояние сброшено — берём живую #31 и отвечаем без /cancel.
+    await post(db, "support", callbackUpdate(3101, OWNER, "support:reply:31"), env);
+    await post(db, "support", textUpdate(3102, OWNER, "ответ на 31"), env);
+    expect((await db.prepare("SELECT status FROM bot_support_requests WHERE id=31").first()).status).toBe("закрыто");
   });
 });

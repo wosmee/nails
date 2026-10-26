@@ -36,8 +36,16 @@ const BOT_LABELS = {
 // Кэш botInfo уровня isolate: getMe зовётся один раз на инстанс, а не на апдейт.
 const botInfoCache = new Map();
 
+// Кэш собранных ботов уровня isolate (перк 26.10): registerMainHandlers на
+// каждый апдейт — это перевешивание ~20 обработчиков в свежие Map'ы grammY;
+// на горячем пути (листание каталога) это лишние миллисекунды + мусор.
+// deps меняются только между деплоями, внутри isolate они стабильны
+// (env/executionCtx прокинуты через ctx.middleware — см. makeBot).
+const botInstanceCache = new Map();
+
 export function resetBotInfoCache() {
   botInfoCache.clear();
+  botInstanceCache.clear();
 }
 
 const isTestMode = env => String(env?.TG_TEST_MODE || "") === "true";
@@ -76,12 +84,28 @@ function registerSkeletonHandlers(bot, kind) {
 }
 
 export function makeBot(kind, env, executionCtx = null) {
+  const token = tokenFor(kind, env);
+  const apiRoot = String(env?.TG_API_ROOT || "");
+  // Ключ кэша: kind+token+apiRoot — при смене тест/prod режима (cutover)
+  // секреты меняются, изолят после деплоя новый; но от TG_TEST_MODE в рамках
+  // одного isolate (тесты гоняют оба режима) ключ обязан различаться.
+  const cacheKey = `${kind}|${token}|${apiRoot}`;
+  const cached = botInstanceCache.get(cacheKey);
+  if (cached && !executionCtx) return cached;
+  if (cached && cached.executionCtx === executionCtx) return cached;
+  if (cached) {
+    // Смена executionCtx (новый запрос) — переустанавливаем middleware-контекст,
+    // не пересобирая обработчиков.
+    cached.executionCtx = executionCtx;
+    return cached;
+  }
   const botInfo = botInfoCache.get(kind);
   const options = {};
   if (botInfo) options.botInfo = botInfo;
   // TG_API_ROOT: точка перенаправления Bot API (тесты / нестандартный прокси).
-  if (env?.TG_API_ROOT) options.client = { apiRoot: String(env.TG_API_ROOT) };
-  const bot = new Bot(tokenFor(kind, env), Object.keys(options).length ? options : undefined);
+  if (apiRoot) options.client = { apiRoot };
+  const bot = new Bot(token, Object.keys(options).length ? options : undefined);
+  bot.executionCtx = executionCtx;
   bot.catch(err => {
     const message = err?.error instanceof Error ? err.error.message : String(err);
     console.error(`tg ${kind} handler error:`, message.slice(0, 300));
@@ -89,7 +113,7 @@ export function makeBot(kind, env, executionCtx = null) {
   // executionCtx даёт обработчикам waitUntil для длинных операций (AI-генерация):
   // вебхук отвечает Telegram сразу, задача доживает после ответа.
   bot.use((ctx, next) => {
-    ctx.executionCtx = executionCtx;
+    ctx.executionCtx = bot.executionCtx;
     ctx.botEnv = env;
     return next();
   });
@@ -99,6 +123,7 @@ export function makeBot(kind, env, executionCtx = null) {
   else if (kind === "support") registerSupportHandlers(bot, deps);
   else if (kind === "receipt") registerReceiptHandlers(bot, deps);
   else registerSkeletonHandlers(bot, kind);
+  botInstanceCache.set(cacheKey, bot);
   return bot;
 }
 
