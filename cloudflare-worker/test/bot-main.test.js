@@ -628,6 +628,22 @@ describe("клиентский бот (фаза 3)", () => {
     expect(await db.prepare("SELECT 1 FROM news_deliveries WHERE user_id=888").first()).toBeTruthy();
   });
 
+  it("owner: /news с текстом — broadcast всем пользователям, приглашения не трогает", async () => {
+    const db = createDb();
+    const env = envFor(db);
+    await db.prepare("INSERT INTO user_starts (user_id,username,display_name) VALUES (?,?,?)").bind(USER_ID, "tester", "Тест").run();
+    await db.prepare("INSERT INTO user_starts (user_id,username,display_name) VALUES (?,?,?)").bind(888, "", "Второй").run();
+    // 888 уже получил приглашение — но broadcast идёт ВСЕМ, независимо от news_deliveries.
+    await db.prepare("INSERT INTO news_deliveries (user_id) VALUES (?)").bind(888).run();
+    await post(db, textUpdate(1275, OWNER, "/news Скидка 20% на выходные"), env);
+    const broadcasts = sends("sendMessage").filter(c => c.payload.chat_id === USER_ID || c.payload.chat_id === 888);
+    expect(broadcasts.length).toBe(2);
+    for (const b of broadcasts) expect(b.payload.text).toBe("📢 Скидка 20% на выходные");
+    expect(lastSend("sendMessage").payload.text).toContain("доставлено 2, не доставлено 0");
+    // news_deliveries не изменился broadcast'ом (888 был и остался, USER_ID НЕ добавлен).
+    expect(await db.prepare("SELECT COUNT(*) AS n FROM news_deliveries").first()).toEqual({ n: 1 });
+  });
+
   it("owner: /starts — журнал первых запусков в московском времени", async () => {
     const db = createDb();
     const env = envFor(db);

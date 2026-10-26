@@ -806,6 +806,33 @@ export function registerMainHandlers(bot, deps) {
 
   bot.command("news", async ctx => {
     if (!await ownerOnly(ctx)) return;
+    // /news <текст> — broadcast владельца всем АКТИВНЫМ пользователям
+    // (решение Ильи 26.10: он считал /news рассылкой инфы от админа — так оно
+    // и станет). Без текста — прежняя семантика: одноразовое приглашение в
+    // новостной канал тем, кто его ещё не получал (send_news_once из bot.py).
+    const broadcastText = String(ctx.message.text || "").split(/\s+/).slice(1).join(" ").trim();
+    if (broadcastText) {
+      const { results } = await db.prepare("SELECT user_id FROM user_starts ORDER BY user_id").all();
+      let sent = 0;
+      let failed = 0;
+      let blocked = 0;
+      for (const row of results || []) {
+        try {
+          await bot.api.sendMessage(row.user_id, `📢 ${broadcastText}`);
+          sent += 1;
+        } catch (error) {
+          const message = String(error?.message || error);
+          if (message.includes("bot was blocked by the user")) {
+            blocked += 1;
+          } else {
+            failed += 1;
+            console.error(`Не удалось разослать новость пользователю ${row.user_id}`, message);
+          }
+        }
+      }
+      await ctx.reply(`📢 Рассылка: доставлено ${sent}, не доставлено ${failed}, заблокировали бота ${blocked}.`);
+      return;
+    }
     const { results } = await db.prepare(
       "SELECT user_id FROM user_starts WHERE user_id NOT IN (SELECT user_id FROM news_deliveries) ORDER BY user_id"
     ).all();
