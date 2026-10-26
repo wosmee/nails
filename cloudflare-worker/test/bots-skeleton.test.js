@@ -42,6 +42,7 @@ beforeAll(async () => {
       if (method === "getMe") return reply(TEST_BOT_INFO);
       if (method === "sendMessage") return reply({ message_id: sent.length, chat: payload.chat_id, text: payload.text });
       if (method === "setWebhook") return reply(true);
+      if (method === "deleteWebhook") return reply(true);
       if (method === "getWebhookInfo") return reply({ url: "", has_custom_certificate: false, pending_update_count: 3 });
       return reply(true);
     });
@@ -180,6 +181,53 @@ describe("скелет вебхуков ботов (фаза 2)", () => {
     }
     expect(body.bots.main.username).toBe("nailmood_test_bot");
     expect(body.bots.main.pending_update_count).toBe(3);
+  });
+
+  it("teardown без админ-ключа → 403 (fail-closed)", async () => {
+    const db = createDb();
+    const res = await worker.fetch(post("/tg/teardown", {}, { "X-Admin-Key": "wrong-key" }), envFor(db));
+    expect(res.status).toBe(403);
+  });
+
+  it("teardown mode=test снимает вебхуки тестовых ботов, prod-токены не трогает", async () => {
+    const db = createDb();
+    const env = envFor(db, { TELEGRAM_BOT_TOKEN: "9000:PRODMAIN" });
+    const res = await worker.fetch(post("/tg/teardown", { mode: "test" }, { "X-Admin-Key": "admin-key" }), env);
+    const body = await res.json();
+    expect(res.status).toBe(200);
+    expect(body.ok).toBe(true);
+    expect(body.mode).toBe("test");
+    const deletes = sent.filter(c => c.method === "deleteWebhook");
+    expect(deletes.length).toBe(BOT_KINDS.length);
+    // Каждый вызов — с TEST-токеном (url содержит bot<token>), прод-токен не использован.
+    for (const call of deletes) {
+      expect(call.url).toMatch(/bot\d+:TEST/);
+      expect(call.url).not.toContain("9000:PRODMAIN");
+    }
+    expect(body.bots.main.deleted).toBe(true);
+  });
+
+  it("teardown mode=prod снимает вебхуки прод-ботов (механизм отката)", async () => {
+    const db = createDb();
+    const env = envFor(db, {
+      TELEGRAM_BOT_TOKEN: "9000:PRODMAIN",
+      MASTER_REVIEW_BOT_TOKEN: "9001:PRODMASTER",
+      SUPPORT_REVIEW_BOT_TOKEN: "9002:PRODSUPPORT",
+      RECEIPT_BOT_TOKEN: "9003:PRODRECEIPT",
+    });
+    const res = await worker.fetch(post("/tg/teardown", { mode: "prod" }, { "X-Admin-Key": "admin-key" }), env);
+    const body = await res.json();
+    expect(body.mode).toBe("prod");
+    const deletes = sent.filter(c => c.method === "deleteWebhook");
+    expect(deletes.length).toBe(BOT_KINDS.length);
+    for (const call of deletes) expect(call.url).toMatch(/bot900\d:PROD/);
+  });
+
+  it("teardown по умолчанию (пустое тело) — режим test", async () => {
+    const db = createDb();
+    const res = await worker.fetch(post("/tg/teardown", "", { "X-Admin-Key": "admin-key" }), envFor(db));
+    const body = await res.json();
+    expect(body.mode).toBe("test");
   });
 
   it("bootstrap пропускает ботов без токена", async () => {

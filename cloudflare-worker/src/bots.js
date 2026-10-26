@@ -143,9 +143,38 @@ async function bootstrap(request, env, url) {
   return jsonResponse({ ok: true, mode: isTestMode(env) ? "test" : "prod", bots: results });
 }
 
+// Фаза 6 (cutover): снятие вебхуков. Перед переключением TG_TEST_MODE нужно
+// убрать вебхуки тестовых ботов: апдейт тест-бота, обработанный прод-токеном,
+// не только отвечает не от того бота, но и делит с продом ключ идемпотентности
+// tg:<kind>:<update_id> — коллизия update_id проглотила бы легитимный апдейт.
+// Тот же роут — механизм отката (mode:"prod" + deleteWebhook прод-ботов).
+async function teardown(request, env) {
+  const adminKey = request.headers.get("X-Admin-Key");
+  if (!env?.TG_ADMIN_KEY || adminKey !== String(env.TG_ADMIN_KEY)) return textResponse("forbidden", 403);
+  let mode = "test";
+  try { mode = (await request.clone().json())?.mode || "test"; } catch { /* пустое тело = test */ }
+  if (mode !== "test" && mode !== "prod") return jsonResponse({ error: "mode должен быть test или prod" }, 400);
+  const modeEnv = { ...env, TG_TEST_MODE: mode === "test" ? "true" : "false" };
+  const results = {};
+  for (const kind of BOT_KINDS) {
+    const token = tokenFor(kind, modeEnv);
+    if (!token) { results[kind] = { skipped: "нет токена" }; continue; }
+    try {
+      // Чистый Bot без обработчиков: deleteWebhook не требует getMe/botInfo.
+      const bot = new Bot(token, env?.TG_API_ROOT ? { client: { apiRoot: String(env.TG_API_ROOT) } } : undefined);
+      await bot.api.deleteWebhook({ drop_pending_updates: false });
+      results[kind] = { deleted: true };
+    } catch (error) {
+      results[kind] = { error: (error instanceof Error ? error.message : String(error)).slice(0, 200) };
+    }
+  }
+  return jsonResponse({ ok: true, mode, bots: results });
+}
+
 export async function handleBotRoute(request, env, url, executionCtx = null) {
   if (request.method !== "POST") return textResponse("method not allowed", 405);
   if (url.pathname === "/tg/bootstrap") return bootstrap(request, env, url);
+  if (url.pathname === "/tg/teardown") return teardown(request, env);
 
   const kind = url.pathname.slice("/tg/".length);
   if (!BOT_KINDS.includes(kind)) return jsonResponse({ error: "not found" }, 404);
