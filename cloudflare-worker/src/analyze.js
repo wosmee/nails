@@ -258,18 +258,24 @@ async function chatCompletion(fetcher, baseUrl, apiKey, model, { prompt, dataUrl
 
 // VisionAnalyzer.analyze из importer.py: два запроса (analysis + verification),
 // merge, порог релевантности. Возвращает объект со всеми ключами разметки.
+// options.model/baseUrl/apiKey переопределяют env на один вызов (пул моделей
+// Tokify); maxTokens/verifMaxTokens — бюджет ответа: reasoning-модели тратят
+// часть бюджета на внутренние рассуждения, боевые 700/350 им мало (finish=length
+// с пустым content), им нужен больший запас.
 export async function analyzeImage(env, options) {
   const { bytes, mimeType = "image/jpeg", shapeHint = UNKNOWN, lengthHint = UNKNOWN } = options || {};
   const fetcher = options?.fetcher || env?.FETCH || fetch;
-  const baseUrl = String(env?.AI_BASE_URL || "").trim();
-  const apiKey = String(env?.AI_API_KEY || "").trim();
-  const model = String(env?.AI_ANALYZER_MODEL || env?.AI_MODEL || "").trim();
+  const baseUrl = String(options?.baseUrl || env?.AI_BASE_URL || "").trim();
+  const apiKey = String(options?.apiKey || env?.AI_API_KEY || "").trim();
+  const model = String(options?.model || env?.AI_ANALYZER_MODEL || env?.AI_MODEL || "").trim();
+  const maxTokens = Number(options?.maxTokens || env?.AI_ANALYZER_MAX_TOKENS || 700) || 700;
+  const verifMaxTokens = Number(options?.verifMaxTokens || env?.AI_ANALYZER_VERIF_TOKENS || 350) || 350;
   if (!baseUrl || !apiKey || !model) throw new Error("Для AI-разметки нужны AI_API_KEY, AI_BASE_URL и AI_ANALYZER_MODEL (или AI_MODEL)");
   if (!bytes || !bytes.length) throw new Error("Пустое изображение");
 
   const dataUrl = bytesToDataUrl(bytes, mimeType);
   const raw = await chatCompletion(fetcher, baseUrl, apiKey, model, {
-    prompt: analysisPrompt(shapeHint, lengthHint), dataUrl, maxTokens: 700,
+    prompt: analysisPrompt(shapeHint, lengthHint), dataUrl, maxTokens,
   });
   const analysis = validateAnalysis(raw);
 
@@ -277,7 +283,7 @@ export async function analyzeImage(env, options) {
   let verification = { visible: {}, confidence: {} };
   try {
     const parsed = await chatCompletion(fetcher, baseUrl, apiKey, model, {
-      prompt: verificationPrompt(analysis), dataUrl, maxTokens: 350,
+      prompt: verificationPrompt(analysis), dataUrl, maxTokens: verifMaxTokens,
     });
     if (parsed && typeof parsed === "object") verification = parsed;
   } catch {

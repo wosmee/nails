@@ -443,6 +443,70 @@ async function insertUploadedDesign(db, { analysis, imageHash, imagePath, catalo
 // AI-разметка и создание карточки — фон (waitUntil): вебхук отвечает Telegram
 // сразу, прогресс-сообщение редактируется по результату. Провал разметки или
 // «не маникюр» — blob удаляется, карточка не создаётся (как unlink в Python).
+
+// Пул моделей AI-разметки (распределение анализа по фото, 26.10.2026):
+// каждое фото размечает ровно одна модель — детерминированное назначение
+// (userId + номер фото в пакете) % размер пула, дубли исключены конструкцией
+// и дедупом по ai_image_hash. Размер пула растёт с числом фото пакета.
+// Бенчмарк боевым промптом 26.10 (E:/nails/tmp/tokify-bench*.json):
+// - reasoning-модели tokify (sol/luna) на боевом бюджете 700/350 сжигают его
+//   на внутренние рассуждения и возвращают пустой content (finish=length) —
+//   им нужен maxTokens 4000/1000;
+// - tooken terra (текущий прод) быстрее всех на боевом промпте (~26 с/фото),
+//   tokify sol ~28 с, luna ~45 с; opus-5.5/astra 131–151 с — в пул не берём;
+// - апстримы tokify нестабильны (серия 502 во время прогона) — поэтому
+//   фолбэк-цепочка и tooken в середине пула как второй провайдер.
+const TOKIFY_AI_BASE_URL = "https://tokify.sale/v1";
+
+function analyzerPool(env) {
+  const pool = [];
+  const tokifyKey = String(env?.TOKIFY_AI_API_KEY || "").trim();
+  if (tokifyKey) {
+    pool.push({ model: "gpt-5.6-sol", baseUrl: TOKIFY_AI_BASE_URL, apiKey: tokifyKey, maxTokens: 4000, verifMaxTokens: 1000 });
+    pool.push({ model: "gpt-5.6-luna", baseUrl: TOKIFY_AI_BASE_URL, apiKey: tokifyKey, maxTokens: 4000, verifMaxTokens: 1000 });
+  }
+  // Текущий прод-анализатор (tooken) — всегда в пуле и всегда замыкает
+  // фолбэк-цепочку: второй провайдер, рабочая скорость, боевой бюджет 700/350.
+  const fallbackModel = String(env?.AI_ANALYZER_MODEL || env?.AI_MODEL || "").trim();
+  if (fallbackModel && String(env?.AI_API_KEY || "").trim()) {
+    pool.push({ model: fallbackModel, baseUrl: String(env?.AI_BASE_URL || "").trim(), apiKey: String(env?.AI_API_KEY || "").trim() });
+  }
+  return pool;
+}
+
+// Фото 1–4 → 1 модель, 5–14 → 2, 15–30 → 3 (position — 1-based номер фото в пакете).
+export function analyzerPoolSize(position) {
+  const n = Number(position) || 1;
+  return n < 5 ? 1 : n < 15 ? 2 : 3;
+}
+
+// Разметка с распределением по пулу: назначение (userId + count) % size,
+// фолбэк — остальные модели пула по порядку, начиная с назначенной.
+// IrrelevantImageError — окончательный ответ («не маникюр»), не фолбэчим.
+export async function analyzeWithPool(env, { bytes, mimeType, userId, count }) {
+  const pool = analyzerPool(env);
+  if (!pool.length) throw new Error("Для AI-разметки нужны AI_API_KEY, AI_BASE_URL и AI_ANALYZER_MODEL (или AI_MODEL)");
+  const position = (Number(count) || 0) + 1;
+  const size = Math.min(analyzerPoolSize(position), pool.length);
+  const start = Math.abs((Number(userId) || 0) + (Number(count) || 0)) % size;
+  const order = [...pool.slice(start, size), ...pool.slice(0, start), ...pool.slice(size)];
+  let lastError = null;
+  for (const candidate of order) {
+    try {
+      return await analyzeImage(env, {
+        bytes, mimeType,
+        model: candidate.model, baseUrl: candidate.baseUrl, apiKey: candidate.apiKey,
+        maxTokens: candidate.maxTokens, verifMaxTokens: candidate.verifMaxTokens,
+      });
+    } catch (error) {
+      if (error instanceof IrrelevantImageError) throw error;
+      lastError = error;
+      console.error(`AI-разметка: модель ${candidate.model} не ответила, пробуем следующую`, error?.message || error);
+    }
+  }
+  throw lastError || new Error("Пул AI-разметки пуст");
+}
+
 async function runUploadMarkup(bot, deps, info) {
   const { db, env } = deps;
   const { chatId, messageId, userId, bytes, mimeType, blobId, catalogKind, count } = info;
@@ -459,7 +523,7 @@ async function runUploadMarkup(bot, deps, info) {
   try {
     let analysis;
     try {
-      analysis = await analyzeImage(env, { bytes, mimeType });
+      analysis = await analyzeWithPool(env, { bytes, mimeType, userId, count });
     } catch (error) {
       await discardBlob();
       if (error instanceof IrrelevantImageError) {
