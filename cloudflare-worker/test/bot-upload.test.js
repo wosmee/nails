@@ -451,3 +451,86 @@ async function hashOf(bytes) {
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   return [...new Uint8Array(digest)].map(b => b.toString(16).padStart(2, "0")).join("");
 }
+
+describe("фоторежимы взаимоисключающие (баг 26.10.2026: любое фото → референс)", () => {
+  async function seedOwnerEntitlement(db) {
+    await db.prepare("INSERT OR IGNORE INTO users (id,telegram_id) VALUES ('u-111','111')").run();
+    await db.prepare(
+      "INSERT INTO entitlements (id,user_id,product_type,product_name,generations_total,generations_remaining,source) VALUES ('ent-owner','u-111','package','Старт',5,5,'manual')"
+    ).run();
+  }
+
+  it("легаси-залипание (generationActive И uploadActive): фото уходит в загрузку, состояние лечится", async () => {
+    const db = createDb();
+    const env = envFor(db);
+    await db.prepare("INSERT INTO bot_states (bot,user_id,state_json,updated_at) VALUES ('main',?,?,'2026-10-26 08:24:53')")
+      .bind(OWNER_ID, JSON.stringify({ generationActive: true, uploadActive: true, uploadKind: "общий", uploadCount: 0 })).run();
+    await post(db, photoUpdate(6001, OWNER, "ph-stuck"), env);
+    // Фото ушло в загрузку каталога, а не в референсы генерации.
+    expect(await db.prepare("SELECT COUNT(*) AS n FROM bot_media WHERE kind='generation_ref'").first()).toEqual({ n: 0 });
+    expect(await db.prepare("SELECT COUNT(*) AS n FROM designs").first()).toEqual({ n: 1 });
+    // Состояние вылечено: generationActive погашен, uploadActive остался.
+    const state = await stateOf(db, OWNER_ID);
+    expect(state.generationActive).toBe(false);
+    expect(state.uploadActive).toBe(true);
+  });
+
+  it("/upload после generate:start гасит generationActive, фото — в каталог", async () => {
+    const db = createDb();
+    await seedOwnerEntitlement(db);
+    const env = envFor(db);
+    await post(db, callbackUpdate(6010, OWNER, "generate:start"), env);
+    expect((await stateOf(db, OWNER_ID)).generationActive).toBe(true);
+    await post(db, textUpdate(6011, OWNER, "/upload"), env);
+    const state = await stateOf(db, OWNER_ID);
+    expect(state.generationActive).toBe(false);
+    expect(state.uploadActive).toBe(true);
+    sent = [];
+    await post(db, photoUpdate(6012, OWNER, "ph-after-upload"), env);
+    expect(await db.prepare("SELECT COUNT(*) AS n FROM bot_media WHERE kind='generation_ref'").first()).toEqual({ n: 0 });
+    expect(await db.prepare("SELECT COUNT(*) AS n FROM designs").first()).toEqual({ n: 1 });
+  });
+
+  it("generate:start после /upload гасит загрузку, фото — в референсы", async () => {
+    const db = createDb();
+    await seedOwnerEntitlement(db);
+    const env = envFor(db);
+    await post(db, textUpdate(6020, OWNER, "/upload"), env);
+    await post(db, callbackUpdate(6021, OWNER, "generate:start"), env);
+    const state = await stateOf(db, OWNER_ID);
+    expect(state.uploadActive).toBeUndefined();
+    expect(state.generationActive).toBe(true);
+    sent = [];
+    await post(db, photoUpdate(6022, OWNER, "ph-after-gen"), env);
+    expect(await db.prepare("SELECT COUNT(*) AS n FROM bot_media WHERE kind='generation_ref'").first()).toEqual({ n: 1 });
+    expect(await db.prepare("SELECT COUNT(*) AS n FROM designs").first()).toEqual({ n: 0 });
+    expect(sends("sendMessage").some(c => String(c.payload.text).includes("Референс 1/6"))).toBe(true);
+  });
+
+  it("«🏠 Меню» гасит оба режима: следующее фото игнорируется", async () => {
+    const db = createDb();
+    await seedOwnerEntitlement(db);
+    const env = envFor(db);
+    await post(db, callbackUpdate(6030, OWNER, "generate:start"), env);
+    await post(db, callbackUpdate(6031, OWNER, "menu"), env);
+    const state = await stateOf(db, OWNER_ID);
+    expect(state.generationActive).toBe(false);
+    sent = [];
+    await post(db, photoUpdate(6032, OWNER, "ph-idle-2"), env);
+    expect(await db.prepare("SELECT COUNT(*) AS n FROM bot_media WHERE kind='generation_ref'").first()).toEqual({ n: 0 });
+    expect(await db.prepare("SELECT COUNT(*) AS n FROM designs").first()).toEqual({ n: 0 });
+    expect(sends("sendMessage").length).toBe(0);
+  });
+
+  it("/start гасит залипшую генерацию", async () => {
+    const db = createDb();
+    const env = envFor(db);
+    await db.prepare("INSERT INTO bot_states (bot,user_id,state_json,updated_at) VALUES ('main',?,?,'2026-10-26 08:24:53')")
+      .bind(USER_ID, JSON.stringify({ generationActive: true })).run();
+    await post(db, textUpdate(6040, USER, "/start"), env);
+    expect((await stateOf(db, USER_ID)).generationActive).toBe(false);
+    sent = [];
+    await post(db, photoUpdate(6041, USER, "ph-after-start"), env);
+    expect(await db.prepare("SELECT COUNT(*) AS n FROM bot_media WHERE kind='generation_ref'").first()).toEqual({ n: 0 });
+  });
+});

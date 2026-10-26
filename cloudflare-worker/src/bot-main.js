@@ -629,6 +629,17 @@ export function registerMainHandlers(bot, deps) {
 
   const stateOf = ctx => loadState(db, BOT, ctx.from.id);
 
+  // Фоторежимы (генерация мудборда и загрузка каталога) взаимоисключающие.
+  // Баг 26.10.2026: generationActive гасился только после generate:run, а
+  // состояние в D1 персистентное — залипший флаг перехватывал ВСЕ фото в
+  // референсы, даже при активном /upload (ветка генерации проверяется раньше).
+  // В Python-версии user_data обнулялась перезапуском бота и баг не всплывал.
+  const exitPhotoModes = state => {
+    state.generationActive = false;
+    delete state.uploadActive; delete state.uploadKind; delete state.uploadCount;
+    return state;
+  };
+
   // ----- команды -----
 
   bot.command("start", async ctx => {
@@ -637,6 +648,10 @@ export function registerMainHandlers(bot, deps) {
       "INSERT OR IGNORE INTO user_starts (user_id,username,display_name) VALUES (?,?,?)"
     ).bind(user.id, user.username || "", displayName(user)).run();
     const isNew = Number(inserted.meta?.changes || 0) > 0;
+    // /start возвращает в главное меню — залипшие фоторежимы гасим.
+    const startState = await stateOf(ctx);
+    exitPhotoModes(startState);
+    await saveState(db, BOT, user.id, startState);
     const role = await userRole(db, env, user.id);
     const menu = await ctx.reply(welcomeText(), { parse_mode: "Markdown", reply_markup: menuKeyboard(role) });
     await recordMenuMessage(db, user.id, menu.chat.id, menu.message_id);
@@ -656,6 +671,9 @@ export function registerMainHandlers(bot, deps) {
   });
 
   bot.command("menu", async ctx => {
+    const state = await stateOf(ctx);
+    exitPhotoModes(state);
+    await saveState(db, BOT, ctx.from.id, state);
     const role = await userRole(db, env, ctx.from.id);
     const menu = await ctx.reply(menuText(), { parse_mode: "Markdown", reply_markup: menuKeyboard(role) });
     await recordMenuMessage(db, ctx.from.id, menu.chat.id, menu.message_id);
@@ -672,6 +690,7 @@ export function registerMainHandlers(bot, deps) {
       return;
     }
     const state = await stateOf(ctx);
+    state.generationActive = false; // фоторежимы взаимоисключающие
     state.uploadActive = true;
     state.uploadKind = "общий";
     state.uploadCount = 0;
@@ -698,6 +717,7 @@ export function registerMainHandlers(bot, deps) {
       return;
     }
     const state = await stateOf(ctx);
+    exitPhotoModes(state);
     state.generationActive = true;
     state.generationPreferences = "";
     await db.prepare("DELETE FROM bot_media WHERE bot=? AND user_id=? AND kind='generation_ref'").bind(BOT, userId).run();
@@ -839,6 +859,7 @@ export function registerMainHandlers(bot, deps) {
   bot.callbackQuery("menu", async ctx => {
     const state = await stateOf(ctx);
     delete state.supportCategory;
+    exitPhotoModes(state); // «🏠 Меню»/«🏠 Отмена» — выход из режимов фото
     await saveState(db, BOT, ctx.from.id, state);
     await ctx.answerCallbackQuery();
     const role = await userRole(db, env, ctx.from.id);
@@ -991,6 +1012,7 @@ export function registerMainHandlers(bot, deps) {
       return;
     }
     const state = await stateOf(ctx);
+    exitPhotoModes(state);
     state.generationActive = true;
     state.generationPreferences = "";
     await db.prepare("DELETE FROM bot_media WHERE bot=? AND user_id=? AND kind='generation_ref'").bind(BOT, userId).run();
@@ -1080,6 +1102,7 @@ export function registerMainHandlers(bot, deps) {
       return;
     }
     const state = await stateOf(ctx);
+    state.generationActive = false; // фоторежимы взаимоисключающие
     state.uploadActive = true;
     state.uploadKind = catalogKind;
     state.uploadCount = 0;
@@ -1298,6 +1321,13 @@ export function registerMainHandlers(bot, deps) {
       return;
     }
 
+    if (state.generationActive && state.uploadActive) {
+      // Легаси-залипание (баг до 26.10.2026: режимы не были взаимоисключающими,
+      // generationActive гасился только после generate:run) — приоритет у
+      // загрузки каталога, состояние лечится на месте.
+      state.generationActive = false;
+      await saveState(db, BOT, userId, state);
+    }
     if (!state.generationActive) {
       // Фаза 3.5: активная загрузка каталога — порт receive_photo из bot.py
       // (порядок веток тот же: поддержка → генерация → загрузка).
