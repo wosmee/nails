@@ -4,7 +4,7 @@ import { createServer } from "node:http";
 import { describe, expect, it, beforeAll, afterAll, beforeEach } from "vitest";
 import {
   analyzeImage, validateAnalysis, mergeVerification, normalizeLength,
-  normalizeMetadataTags, IrrelevantImageError, AIQuotaError,
+  normalizeMetadataTags, normalizeStyle, IrrelevantImageError, AIQuotaError,
 } from "../src/analyze.js";
 
 const BYTES = Uint8Array.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]);
@@ -78,6 +78,7 @@ describe("analyzeImage", () => {
     // Нормализация из catalog.py/importer.py.
     expect(result.shape).toBe("миндаль");
     expect(result.length).toBe("средние");
+    expect(result.style).toBe("романтический"); // алиас «нежный» → канон
     expect(result.decor).toEqual(["блёстки"]);
     expect(result.technique).toEqual(["френч"]);
     expect(result.ai_review_status).toBe("проверено AI");
@@ -217,5 +218,119 @@ describe("нормализаторы (catalog.py)", () => {
     expect(normalizeMetadataTags("colors", ["черный", "неизвестно", ""])).toEqual(["чёрный"]);
     expect(normalizeMetadataTags("technique", ["французский маникюр"])).toEqual(["френч"]);
     expect(normalizeMetadataTags("colors", [1, null])).toEqual([]);
+  });
+});
+
+describe("закрытые каноны списковых полей", () => {
+  it("decor: хвосты из прода мапятся в канон", () => {
+    expect(normalizeMetadataTags("decor", ["чёрные точки", "жемчужины", "цветок"])).toEqual(["точки", "жемчуг", "цветы"]);
+  });
+
+  it("decor: значение мимо канона дропается", () => {
+    expect(normalizeMetadataTags("decor", ["стразы", "чужое значение"])).toEqual(["стразы"]);
+  });
+
+  it("decor: алиас «объемные цветы» → объёмные элементы (обратная совместимость)", () => {
+    expect(normalizeMetadataTags("decor", ["объемные цветы"])).toEqual(["объёмные элементы"]);
+  });
+
+  it("design_types: горошек → маникюр в горошек", () => {
+    expect(normalizeMetadataTags("design_types", ["горошек"])).toEqual(["маникюр в горошек"]);
+  });
+
+  it("technique: «глянцевое покрытие» дропается, «рисунок кистью» → ручная роспись", () => {
+    expect(normalizeMetadataTags("technique", ["глянцевое покрытие", "рисунок кистью"])).toEqual(["ручная роспись"]);
+  });
+
+  it("materials: покрытие гель-лаком → гель-лак, гелевое наращивание дропается", () => {
+    expect(normalizeMetadataTags("materials", ["покрытие гель-лаком", "гелевое наращивание"])).toEqual(["гель-лак"]);
+  });
+
+  it("design_types: значение вне канона дропается (готический маникюр)", () => {
+    expect(normalizeMetadataTags("design_types", ["френч", "готический маникюр"])).toEqual(["френч"]);
+  });
+});
+
+describe("цветовая иерархия (COLOR_BASE)", () => {
+  it("оттенок дополняется базовым цветом после него", () => {
+    expect(normalizeMetadataTags("colors", ["нежно-розовый", "белый"])).toEqual(["нежно-розовый", "розовый", "белый"]);
+  });
+
+  it("базовый цвет не дублируется", () => {
+    expect(normalizeMetadataTags("colors", ["нежно-розовый", "розовый"])).toEqual(["нежно-розовый", "розовый"]);
+  });
+
+  it("молочный — сам базовый, не расширяется", () => {
+    expect(normalizeMetadataTags("colors", ["молочный"])).toEqual(["молочный"]);
+  });
+
+  it("телесный → + нюдовый", () => {
+    expect(normalizeMetadataTags("colors", ["телесный"])).toEqual(["телесный", "нюдовый"]);
+  });
+});
+
+describe("normalizeStyle", () => {
+  it("алиас → канон", () => {
+    expect(normalizeStyle("минималистичный")).toBe("минимализм");
+    expect(normalizeStyle("нежный")).toBe("романтический");
+  });
+
+  it("каноническое значение проходит как есть", () => {
+    expect(normalizeStyle("элегантный")).toBe("элегантный");
+  });
+
+  it("значение вне канона → неизвестно", () => {
+    expect(normalizeStyle("свежий стиль")).toBe("неизвестно");
+  });
+
+  it("пустое/нечестное значение → неизвестно", () => {
+    expect(normalizeStyle("")).toBe("неизвестно");
+    expect(normalizeStyle(null)).toBe("неизвестно");
+  });
+});
+
+describe("validateAnalysis: style через канон", () => {
+  it("style «нежный» → «романтический»", () => {
+    const result = validateAnalysis(BASE_ANALYSIS);
+    expect(result.style).toBe("романтический");
+  });
+
+  it("style вне канона → «неизвестно»", () => {
+    const result = validateAnalysis({ ...BASE_ANALYSIS, style: "шикарный" });
+    expect(result.style).toBe("неизвестно");
+  });
+});
+
+describe("mergeVerification: расширенная сверка", () => {
+  it("visible.style (канон) с confidence 0.9 заменяет style", () => {
+    const analysis = validateAnalysis(BASE_ANALYSIS);
+    const merged = mergeVerification(analysis, { visible: { style: "минимализм" }, confidence: { style: 0.9 } });
+    expect(merged.style).toBe("минимализм");
+  });
+
+  it("visible.style вне канона нормализуется в «неизвестно»", () => {
+    const analysis = validateAnalysis(BASE_ANALYSIS);
+    const merged = mergeVerification(analysis, { visible: { style: "строгий офисный" }, confidence: { style: 0.9 } });
+    expect(merged.style).toBe("неизвестно");
+  });
+
+  it("visible.colors заменяет список цветов", () => {
+    const analysis = validateAnalysis(BASE_ANALYSIS);
+    const merged = mergeVerification(analysis, { visible: { colors: ["чёрный"] }, confidence: { colors: 0.9 } });
+    expect(merged.colors).toContain("чёрный");
+    expect(merged.colors).toEqual(["чёрный"]);
+  });
+
+  it("visible.materials заменяет список материалов", () => {
+    const analysis = validateAnalysis(BASE_ANALYSIS);
+    const merged = mergeVerification(analysis, { visible: { materials: ["акрил"] }, confidence: { materials: 0.9 } });
+    expect(merged.materials).toEqual(["акрил"]);
+  });
+
+  it("confidence.colors=0.6 — colors очищен", () => {
+    const analysis = validateAnalysis(BASE_ANALYSIS);
+    const merged = mergeVerification(analysis, { visible: { colors: ["чёрный"] }, confidence: { colors: 0.6 } });
+    expect(merged.colors).toEqual([]);
+    expect(merged.ai_review_status).toBe("нужна проверка");
   });
 });

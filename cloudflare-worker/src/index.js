@@ -7,6 +7,7 @@ import { PRODUCTS } from "./products.js";
 import { toggleFavorite } from "./favorites.js";
 import { enforceRateLimit, INTERNAL_GENERATION_LIMITS, internalGenerationGlobalLimit } from "./ratelimit.js";
 import { reportCriticalEvent } from "./alerts.js";
+import { analyzeWithPool } from "./bot-main.js";
 
 // Authentication is carried in a request header, never a browser cookie.
 // CORS is restricted to the deployed frontends instead of a wildcard origin.
@@ -724,6 +725,44 @@ export default {
       await env.DB.prepare(`INSERT INTO entitlements (id,user_id,product_type,product_name,generations_total,generations_remaining,expires_at,daily_generations,allowance_date,source) VALUES (?,?,?,?,?,?,${expires},?,?,?)`)
         .bind(entitlementId, target.id, product.type, product.name, product.generations, product.generations, isSubscription ? product.generations : null, isSubscription ? todayUTC() : null, "manual").run();
       return json({ entitlementId, telegramId: String(targetTelegramId), productId }, 200, request);
+    }
+    // Реанализ карточки каталога (массовая переразметка 28.10.2026): владелец
+    // присылает фото (multipart, поле image) — воркер гонит его через
+    // analyzeWithPool и перезаписывает поля разметки designs. Идемпотентен по
+    // designId; IrrelevantImageError не трогает строку (карточка остаётся).
+    if (request.method === "POST" && url.pathname === "/internal/catalog/reanalyze") {
+      const actorTelegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
+      if (!actorTelegramId || actorTelegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
+      const contentType = request.headers.get("content-type") || "";
+      const multipart = contentType.includes("multipart/form-data");
+      if (!multipart) return json({ error: "multipart form with designId and image required" }, 400, request);
+      const form = await request.formData();
+      const designId = Number(form.get("designId"));
+      const image = form.get("image");
+      if (!Number.isSafeInteger(designId) || designId < 1 || !image || typeof image === "string") return json({ error: "invalid designId or image" }, 400, request);
+      const bytes = new Uint8Array(await image.arrayBuffer());
+      if (!bytes.length) return json({ error: "empty image" }, 400, request);
+      const row = await env.DB.prepare("SELECT id,image_path FROM designs WHERE id=?").bind(designId).first();
+      if (!row) return json({ error: "design not found" }, 404, request);
+      let analysis;
+      try {
+        analysis = await analyzeWithPool(env, { bytes, mimeType: image.type || "image/jpeg", userId: Number(actorTelegramId), count: 0 });
+      } catch (error) {
+        if (error && error.name === "IrrelevantImageError") return json({ error: "not a manicure photo" }, 422, request);
+        console.error("reanalyze failed", designId, error?.message || error);
+        return json({ error: "analyzer failed" }, 502, request);
+      }
+      const jsonList = value => JSON.stringify(Array.isArray(value) ? value : []);
+      await env.DB.prepare(
+        "UPDATE designs SET title=?,description=?,shape=?,length=?,colors=?,style=?,decor=?,materials=?,technique=?,design_types=?,ai_analyzed_at=?,ai_confidence=?,ai_review_status=? WHERE id=?"
+      ).bind(
+        analysis.title, analysis.description, analysis.shape, analysis.length,
+        jsonList(analysis.colors), analysis.style, jsonList(analysis.decor), jsonList(analysis.materials),
+        jsonList(analysis.technique), jsonList(analysis.design_types),
+        new Date().toISOString(), JSON.stringify(analysis.ai_confidence || {}), analysis.ai_review_status || "",
+        designId,
+      ).run();
+      return json({ ok: true, id: designId, style: analysis.style, materials: analysis.materials, technique: analysis.technique, decor: analysis.decor }, 200, request);
     }
     if (/^\/internal\/receipts\/[^/]+$/.test(url.pathname)) {
       const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
