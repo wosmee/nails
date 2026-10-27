@@ -9,9 +9,9 @@ LENGTHS = ("короткие", "средние", "длинные")
 
 TAG_ALIASES = {
     "colors": {"черный": "чёрный", "серебряный": "серебристый", "золотистый": "золотой"},
-    "decor": {"блестки": "блёстки", "глиттер": "блёстки", "звезды": "звёзды", "бантик": "банты", "бантики": "банты", "объемные цветы": "объёмные цветы"},
-    "technique": {"французский маникюр": "френч", "роспись": "ручная роспись", "художественная роспись": "ручная роспись", "объемный декор": "объёмный декор", "3d-дизайн": "объёмный декор", "3d-декор": "объёмный декор"},
-    "design_types": {"французский маникюр": "френч", "горох": "маникюр в горошек", "дизайн в горошек": "маникюр в горошек", "абстракция": "абстрактный дизайн", "объемный дизайн": "объёмный дизайн", "3d-дизайн": "объёмный дизайн"},
+    "decor": {"блестки": "блёстки", "глиттер": "блёстки", "глиттерное покрытие": "блёстки", "звезды": "звёзды", "бантик": "банты", "бантики": "банты", "объемные цветы": "объёмные цветы"},
+    "technique": {"французский маникюр": "френч", "роспись": "ручная роспись", "художественная роспись": "ручная роспись", "рисунок кистью": "ручная роспись", "омбре": "градиент", "мраморная техника": "мраморная техника", "мраморный эффект": "мраморная техника", "хромирование": "втирка", "3d-лепка": "объёмная лепка", "3d-дизайн": "объёмная лепка", "3d-декор": "объёмная лепка"},
+    "design_types": {"французский маникюр": "френч", "горох": "маникюр в горошек", "горошек": "маникюр в горошек", "дизайн в горошек": "маникюр в горошек", "абстракция": "абстрактный дизайн", "объемный дизайн": "объёмный дизайн", "3d-дизайн": "объёмный дизайн", "мраморный эффект": "мраморный дизайн", "мраморная техника": "мраморный дизайн"},
 }
 
 
@@ -111,6 +111,9 @@ class Catalog:
                 id INTEGER PRIMARY KEY AUTOINCREMENT, design_id INTEGER NOT NULL REFERENCES designs(id) ON DELETE CASCADE,
                 editor_id INTEGER, reason TEXT NOT NULL DEFAULT '', before_json TEXT NOT NULL, after_json TEXT NOT NULL,
                 created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
+            connection.execute("""CREATE TABLE IF NOT EXISTS catalog_ingest_log (
+                source_id TEXT PRIMARY KEY, kind TEXT NOT NULL DEFAULT '', design_id INTEGER,
+                added_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)""")
             columns = {row[1] for row in connection.execute("PRAGMA table_info(designs)")}
             for name, definition in (
                 ("design_types", "TEXT NOT NULL DEFAULT ''"),
@@ -122,6 +125,7 @@ class Catalog:
                 ("creator_id", "INTEGER"),
                 ("creator_username", "TEXT NOT NULL DEFAULT ''"),
                 ("catalog_kind", "TEXT NOT NULL DEFAULT 'общий'"),
+                ("image_fingerprint", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if name not in columns:
                     connection.execute(f"ALTER TABLE designs ADD COLUMN {name} {definition}")
@@ -146,6 +150,7 @@ class Catalog:
             connection.execute("CREATE INDEX IF NOT EXISTS idx_designs_catalog_status ON designs(catalog_kind, status, created_at DESC, id DESC)")
             connection.execute("CREATE INDEX IF NOT EXISTS idx_designs_image_path ON designs(image_path)")
             connection.execute("CREATE INDEX IF NOT EXISTS idx_designs_image_hash ON designs(ai_image_hash)")
+            connection.execute("CREATE INDEX IF NOT EXISTS idx_designs_image_fingerprint ON designs(image_fingerprint)")
             connection.execute("CREATE INDEX IF NOT EXISTS idx_favorites_user_created ON favorites(user_id, created_at DESC, design_id DESC)")
             if not connection.execute("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_designs_image_path_unique'").fetchone():
                 duplicates = connection.execute("SELECT image_path FROM designs GROUP BY image_path HAVING COUNT(*) > 1").fetchone()
@@ -155,17 +160,17 @@ class Catalog:
                     logging.warning("UNIQUE-индекс по designs.image_path не создан: найдены дубли (%s)", duplicates[0])
             connection.commit()
 
-    def create_design(self, title, description, shape, length, colors, style, decor, technique, image_path, source_url="", source_type="собственное фото", status="черновик", design_types=None, materials=None, ai_image_hash="", ai_analyzed_at="", ai_confidence=None, ai_review_status="", creator_id=None, creator_username="", catalog_kind="общий"):
+    def create_design(self, title, description, shape, length, colors, style, decor, technique, image_path, source_url="", source_type="собственное фото", status="черновик", design_types=None, materials=None, ai_image_hash="", ai_analyzed_at="", ai_confidence=None, ai_review_status="", creator_id=None, creator_username="", catalog_kind="общий", image_fingerprint=""):
         normalized_tags = {field: normalize_metadata_tags(field, values) for field, values in (("colors", colors), ("decor", decor), ("materials", materials or []), ("technique", technique), ("design_types", design_types or []))}
         with self._connection() as connection:
             cursor = connection.execute("""INSERT INTO designs
-                (title,description,shape,length,colors,style,decor,materials,technique,design_types,image_path,source_url,source_type,status,ai_image_hash,ai_analyzed_at,ai_confidence,ai_review_status,creator_id,creator_username,catalog_kind)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (title, description, normalize_shape(shape), normalize_length(length), json.dumps(normalized_tags["colors"], ensure_ascii=False), style, json.dumps(normalized_tags["decor"], ensure_ascii=False), json.dumps(normalized_tags["materials"], ensure_ascii=False), json.dumps(normalized_tags["technique"], ensure_ascii=False), json.dumps(normalized_tags["design_types"], ensure_ascii=False), image_path, source_url, source_type, status, ai_image_hash, ai_analyzed_at, json.dumps(ai_confidence or {}, ensure_ascii=False), ai_review_status, creator_id, creator_username or "", catalog_kind))
+                (title,description,shape,length,colors,style,decor,materials,technique,design_types,image_path,source_url,source_type,status,ai_image_hash,ai_analyzed_at,ai_confidence,ai_review_status,creator_id,creator_username,catalog_kind,image_fingerprint)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", (title, description, normalize_shape(shape), normalize_length(length), json.dumps(normalized_tags["colors"], ensure_ascii=False), style, json.dumps(normalized_tags["decor"], ensure_ascii=False), json.dumps(normalized_tags["materials"], ensure_ascii=False), json.dumps(normalized_tags["technique"], ensure_ascii=False), json.dumps(normalized_tags["design_types"], ensure_ascii=False), image_path, source_url, source_type, status, ai_image_hash, ai_analyzed_at, json.dumps(ai_confidence or {}, ensure_ascii=False), ai_review_status, creator_id, creator_username or "", catalog_kind, image_fingerprint))
             connection.commit()
             return cursor.lastrowid
 
     def update_design(self, design_id, changes, editor_id=None, reason=""):
-        allowed = {"title", "description", "shape", "length", "colors", "style", "decor", "materials", "technique", "design_types", "image_path", "source_url", "source_type", "status", "ai_image_hash", "ai_analyzed_at", "ai_confidence", "ai_review_status", "creator_id", "creator_username", "catalog_kind"}
+        allowed = {"title", "description", "shape", "length", "colors", "style", "decor", "materials", "technique", "design_types", "image_path", "source_url", "source_type", "status", "ai_image_hash", "ai_analyzed_at", "ai_confidence", "ai_review_status", "creator_id", "creator_username", "catalog_kind", "image_fingerprint"}
         updates = {key: value for key, value in changes.items() if key in allowed}
         if "ai_confidence" in updates:
             updates["ai_confidence"] = json.dumps(updates["ai_confidence"] if isinstance(updates["ai_confidence"], dict) else {}, ensure_ascii=False)
@@ -251,7 +256,7 @@ class Catalog:
 
     def image_index(self, catalog_kind=None):
         """Load image path/hash records once for a batch import."""
-        query = "SELECT id, image_path, ai_image_hash FROM designs"
+        query = "SELECT id, image_path, ai_image_hash, image_fingerprint FROM designs"
         parameters = ()
         if catalog_kind is not None:
             query += " WHERE catalog_kind = ?"
@@ -260,7 +265,33 @@ class Catalog:
             return {
                 "paths": {row["image_path"]: {"id": row["id"], "ai_image_hash": row["ai_image_hash"]} for row in connection.execute(query, parameters)},
                 "hashes": {row["ai_image_hash"]: {"id": row["id"], "image_path": row["image_path"]} for row in connection.execute(query, parameters) if row["ai_image_hash"]},
+                "fingerprints": {row["image_fingerprint"]: {"id": row["id"], "image_path": row["image_path"]} for row in connection.execute(query, parameters) if row["image_fingerprint"]},
             }
+
+    def fingerprint_index(self, catalog_kind=None):
+        """{image_fingerprint: design_id} для перцептивного дедупа по всему каталогу."""
+        query = "SELECT id, image_fingerprint FROM designs WHERE image_fingerprint != ''"
+        parameters = ()
+        if catalog_kind is not None:
+            query += " AND catalog_kind = ?"
+            parameters = (catalog_kind,)
+        with self._connection() as connection:
+            return {row["image_fingerprint"]: row["id"] for row in connection.execute(query, parameters)}
+
+    def seen_source_ids(self, kind="pinterest"):
+        """Множество source_id из журнала загрузок (память об увиденном)."""
+        with self._connection() as connection:
+            rows = connection.execute("SELECT source_id FROM catalog_ingest_log WHERE kind = ?", (kind,)).fetchall()
+            return {row["source_id"] for row in rows}
+
+    def mark_seen(self, source_id, kind="pinterest", design_id=None):
+        """Записать в журнал увиденное; INSERT OR IGNORE — идемпотентно."""
+        with self._connection() as connection:
+            connection.execute(
+                "INSERT OR IGNORE INTO catalog_ingest_log (source_id, kind, design_id) VALUES (?, ?, ?)",
+                (source_id, kind, design_id),
+            )
+            connection.commit()
 
     def publish_master_draft(self, design_id: int, creator_id: int):
         with self._connection() as connection:

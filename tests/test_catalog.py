@@ -30,7 +30,7 @@ class CatalogTests(unittest.TestCase):
     def test_tag_aliases_are_canonicalized_per_metadata_dimension(self):
         self.assertEqual(normalize_metadata_tags("colors", ["Черный", "чёрный", "серебряный", "золотистый"]), ["чёрный", "серебристый", "золотой"])
         self.assertEqual(normalize_metadata_tags("decor", ["блестки", "глиттер", "звезды", "бантик", "объемные цветы"]), ["блёстки", "звёзды", "банты", "объёмные цветы"])
-        self.assertEqual(normalize_metadata_tags("technique", ["французский маникюр", "роспись", "объемный декор", "3D-дизайн"]), ["френч", "ручная роспись", "объёмный декор"])
+        self.assertEqual(normalize_metadata_tags("technique", ["французский маникюр", "роспись", "объемный декор", "3D-дизайн"]), ["френч", "ручная роспись", "объемный декор", "объёмная лепка"])
         self.assertEqual(normalize_metadata_tags("design_types", ["французский маникюр", "горох", "абстракция", "объемный дизайн"]), ["френч", "маникюр в горошек", "абстрактный дизайн", "объёмный дизайн"])
 
     def test_create_and_edit_design(self):
@@ -203,9 +203,9 @@ class CatalogTests(unittest.TestCase):
         self.assertEqual([item["title"] for item in result], ["Подходит"])
 
     def test_filter_by_orthogonal_metadata(self):
-        self.create_design("Декор", shape="овал", length="длинные", colors=["синий"], style="вечерний", decor=["стразы"], technique=["омбре"], design_types=["френч"])
+        self.create_design("Декор", shape="овал", length="длинные", colors=["синий"], style="вечерний", decor=["стразы"], technique=["градиент"], design_types=["френч"])
         self.create_design("Другой", shape="овал", length="короткие", colors=["синий"], style="минимализм")
-        result = self.catalog.list_designs(shape="овал", length="длинные", style="вечерний", decor="стразы", technique="омбре", design_type="френч")
+        result = self.catalog.list_designs(shape="овал", length="длинные", style="вечерний", decor="стразы", technique="градиент", design_type="френч")
         self.assertEqual([item["title"] for item in result], ["Декор"])
 
     def test_list_designs_page_returns_total_and_deterministic_slice(self):
@@ -234,12 +234,12 @@ class CatalogTests(unittest.TestCase):
 
     def test_filter_options_are_unique_and_independent(self):
         self.create_design("Первый", shape="миндаль", colors=["красный", "белый"], decor=["стразы"], technique=["френч"])
-        self.create_design("Второй", shape="квадрат", colors=["белый"], decor=["глиттер"], technique=["омбре"])
+        self.create_design("Второй", shape="квадрат", colors=["белый"], decor=["глиттер"], technique=["градиент"])
         options = self.catalog.filter_options()
         self.assertEqual(options["shape"], ["квадрат", "миндаль"])
         self.assertEqual(options["colors"], ["белый", "красный"])
         self.assertEqual(options["decor"], ["блёстки", "стразы"])
-        self.assertEqual(options["technique"], ["омбре", "френч"])
+        self.assertEqual(options["technique"], ["градиент", "френч"])
 
     def test_favorites_are_per_user_and_toggle(self):
         design_id = self.create_design("Избранный")

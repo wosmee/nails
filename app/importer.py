@@ -12,10 +12,15 @@ from dotenv import load_dotenv
 from openai import OpenAI
 
 from app.catalog import Catalog, normalize_length, normalize_shape
+from app.fingerprint import dhash_path, find_similar
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".webp"}
 UNKNOWN = "неизвестно"
 ROOT = Path(__file__).resolve().parents[1]
+
+# Порог перцептивного дедупа (dHash, расстояние Хэмминга): <= порога — считаем тем же фото.
+# 5–6: то же фото в другом размере/пережатое; разные дизайны обычно > 20.
+FINGERPRINT_THRESHOLD = 5
 
 SHAPE_GUIDANCE = {
     "балерина": "ровный плоский верх, прямые углы около 90 градусов, сильное сужение боков к кончику; не квадрат и не заострённый стилет",
@@ -33,6 +38,11 @@ class ImportResult:
     analyzed: int = 0
     rejected: int = 0
     duplicates: int = 0
+    duplicates_like: list = None  # [{"path": str, "duplicate_of": design_id}] — визуальные дубли
+
+    def __post_init__(self):
+        if self.duplicates_like is None:
+            object.__setattr__(self, "duplicates_like", [])
 
 
 class IrrelevantImageError(ValueError):
@@ -89,9 +99,10 @@ class VisionAnalyzer:
             "Верни только реально видимые признаки. Не описывай материалы, технику или декор, если их нельзя уверенно увидеть. "
             "Нужны только русские значения в канонической форме: цвета — чёрный (не черный), серебристый (не серебряный), золотой (не золотистый); "
             "декор — блёстки (не блестки/глиттер), звёзды (не звезды), банты (не бантик/бантики), объёмные элементы (с ё); "
-            "техники — френч (не французский маникюр), ручная роспись (не роспись/художественная роспись), градиент, омбре, однотонное покрытие, объёмный декор; "
+            "техники (способ нанесения, а не узор и не материал) — френч (не французский маникюр), ручная роспись (не роспись/художественная роспись/рисунок кистью), градиент (не омбре, они одно и то же), однотонное покрытие, объёмная лепка (не 3d-лепка), втирка (не хромирование), стемпинг, фольгирование; глянец и мат — финиш, НЕ техника: не указывай их в technique; "
             "материалы и основы: оцени прежде всего видимый тип покрытия, а не химический состав. Учитывай толщину, характер блика, прозрачность, видимость натурального ногтя, переход у кутикулы, толщину торца, выравнивание и апекс. Не определяй материал по цвету, дизайну, форме или длине. Выбери одну категорию materials: натуральный ноготь, обычный лак, гель-лак, прозрачная база, каучуковая база, камуфлирующая база, builder gel, hard gel, акрил, полигель/акригель или неопределённо. Акрил, полигель и hard gel не утверждай по общим признакам плотного покрытия — при сомнении выбирай неопределённо. Отдельно оцени artificial_extension: есть, нет или неопределённо. Если поверх основы виден цветной гель-лак, укажи основу в materials, но не смешивай материал с technique. "
-            "виды дизайна — френч, маникюр в горошек, абстрактный дизайн, цветочный дизайн, геометрический дизайн, полосатый дизайн, объёмный дизайн или другой точный русский вид. "
+            "виды дизайна (что изображено: узор или мотив, а не способ нанесения) — френч, маникюр в горошек (не горошек), абстрактный дизайн, цветочный дизайн, геометрический дизайн (в design_types, не в technique), полосатый дизайн, объёмный дизайн, мраморный дизайн (не мраморная техника/мраморный эффект) или другой точный русский вид. "
+            "Правило-граница: техника — это как выполнено покрытие (френч, градиент, роспись, лепка), вид дизайна — что нарисовано (цветы, геометрия, горошек). Материал покрытия (гель-лак, база) — только в materials, никогда в technique. "
             "Френч можно указать и в technique, и в design_types. "
             "shape: миндаль, квадрат, мягкий квадрат, острый квадрат, овал, круг, балерина, стилет, когти или неизвестно. "
             "Эталоны форм: " + "; ".join(f"{name}: {description}" for name, description in SHAPE_GUIDANCE.items()) + ". "
@@ -180,7 +191,7 @@ def _merge_verification(analysis: dict, verification: dict) -> dict:
     return result
 
 
-def import_photo(catalog: Catalog, photos_root: Path | str, image_path: Path | str, analyzer=None, creator_id=None, creator_username="", catalog_kind="общий") -> ImportResult:
+def import_photo(catalog: Catalog, photos_root: Path | str, image_path: Path | str, analyzer=None, creator_id=None, creator_username="", catalog_kind="общий", source_url="", source_type="собственное фото") -> ImportResult:
     """Import exactly one already-stored photo, reusing the batch import rules."""
     root = Path(photos_root)
     image = Path(image_path)
@@ -217,10 +228,12 @@ def import_photo(catalog: Catalog, photos_root: Path | str, image_path: Path | s
         "description": "Новый дизайн: можно дополнить AI-разметкой или отредактировать вручную.",
         "shape": shape, "length": length, "colors": [], "style": UNKNOWN,
         "decor": [], "technique": [], "design_types": [],
+        "image_fingerprint": dhash_path(image) or "",
     }
     if analyzer:
         try:
             changes = _analysis_changes(analyzer.analyze(image, shape, length), image_hash)
+            changes["image_fingerprint"] = dhash_path(image) or ""
         except IrrelevantImageError:
             return ImportResult(rejected=1)
         analyzed = 1
@@ -234,6 +247,8 @@ def import_photo(catalog: Catalog, photos_root: Path | str, image_path: Path | s
         creator_id=creator_id,
         creator_username=creator_username,
         catalog_kind=catalog_kind,
+        source_url=source_url,
+        source_type=source_type,
     )
     return ImportResult(imported=1, analyzed=analyzed)
 
@@ -245,6 +260,7 @@ def import_photos(catalog: Catalog, photos_root: Path | str, analyzer=None, max_
         raise FileNotFoundError(f"Папка с фотографиями не найдена: {root}")
 
     imported = skipped = analyzed = rejected = duplicates = 0
+    duplicates_like = []
     if max_total is not None:
         current_total = len(catalog.list_designs(status="опубликован", catalog_kind="общий"))
         remaining = max(0, int(max_total) - current_total)
@@ -253,6 +269,8 @@ def import_photos(catalog: Catalog, photos_root: Path | str, analyzer=None, max_
     else:
         remaining = None
     image_index = catalog.image_index(catalog_kind="общий")
+    # {design_id: hex-отпечаток} для перцептивного дедупа
+    candidates = {entry["id"]: hex_fp for hex_fp, entry in image_index["fingerprints"].items()}
     for image in sorted(path for path in root.rglob("*") if path.is_file() and path.suffix.lower() in IMAGE_SUFFIXES):
         if remaining is not None and imported >= remaining:
             break
@@ -272,7 +290,9 @@ def import_photos(catalog: Catalog, photos_root: Path | str, analyzer=None, max_
         if existing:
             if analyzer:
                 try:
-                    catalog.update_design(existing["id"], _analysis_changes(analyzer.analyze(image, shape, length), image_hash))
+                    changes = _analysis_changes(analyzer.analyze(image, shape, length), image_hash)
+                    changes["image_fingerprint"] = dhash_path(image) or ""
+                    catalog.update_design(existing["id"], changes)
                 except IrrelevantImageError:
                     rejected += 1
                     continue
@@ -296,9 +316,22 @@ def import_photos(catalog: Catalog, photos_root: Path | str, analyzer=None, max_
             analyzed += 1
         else:
             changes["ai_image_hash"] = image_hash
-        catalog.create_design(**changes, image_path=relative_path, status="опубликован")
+        fingerprint = dhash_path(image) or ""
+        changes["image_fingerprint"] = fingerprint
+        design_id = None
+        if fingerprint:
+            similar_design_id = find_similar(fingerprint, candidates, threshold=FINGERPRINT_THRESHOLD)
+            if similar_design_id is not None:
+                # Похожее фото уже в каталоге: новый файл — визуальный дубликат.
+                duplicates_like.append({"path": relative_path, "duplicate_of": similar_design_id})
+                image.unlink(missing_ok=True)
+                duplicates += 1
+                continue
+        design_id = catalog.create_design(**changes, image_path=relative_path, status="опубликован")
+        if fingerprint:
+            candidates[design_id] = fingerprint
         imported += 1
-    return ImportResult(imported=imported, skipped=skipped, analyzed=analyzed, rejected=rejected, duplicates=duplicates)
+    return ImportResult(imported=imported, skipped=skipped, analyzed=analyzed, rejected=rejected, duplicates=duplicates, duplicates_like=duplicates_like)
 
 
 def _analysis_changes(analysis: dict, image_hash: str) -> dict:
