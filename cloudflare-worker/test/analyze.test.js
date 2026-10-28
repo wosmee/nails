@@ -153,14 +153,21 @@ describe("analyzeImage", () => {
 });
 
 describe("validateAnalysis (пороги уверенности)", () => {
-  it("confidence decor=0.5 — decor очищен, ai_review_status «нужна проверка»", () => {
-    const result = validateAnalysis({ ...BASE_ANALYSIS, confidence: { ...BASE_ANALYSIS.confidence, decor: 0.5 } });
+  // Порог CONFIDENCE_THRESHOLD = 0.5 (понижен с 0.75 после реанализа 29.10:
+  // модели систематически занижали уверенность, половина полей обнулялась).
+  it("confidence decor=0.4 (ниже порога 0.5) — decor очищен, ai_review_status «нужна проверка»", () => {
+    const result = validateAnalysis({ ...BASE_ANALYSIS, confidence: { ...BASE_ANALYSIS.confidence, decor: 0.4 } });
     expect(result.decor).toEqual([]);
     expect(result.ai_review_status).toBe("нужна проверка");
   });
 
-  it("confidence shape=0.6 — скалярное поле становится «неизвестно»", () => {
-    const result = validateAnalysis({ ...BASE_ANALYSIS, confidence: { ...BASE_ANALYSIS.confidence, shape: 0.6 } });
+  it("confidence decor=0.5 (ровно порог) — decor сохранён", () => {
+    const result = validateAnalysis({ ...BASE_ANALYSIS, confidence: { ...BASE_ANALYSIS.confidence, decor: 0.5 } });
+    expect(result.decor).toEqual(["блёстки"]);
+  });
+
+  it("confidence shape=0.4 — скалярное поле становится «неизвестно»", () => {
+    const result = validateAnalysis({ ...BASE_ANALYSIS, confidence: { ...BASE_ANALYSIS.confidence, shape: 0.4 } });
     expect(result.shape).toBe("неизвестно");
   });
 
@@ -183,9 +190,9 @@ describe("validateAnalysis (пороги уверенности)", () => {
 });
 
 describe("mergeVerification", () => {
-  it("verification technique confidence=0.6 — technique очищен, статус «нужна проверка»", () => {
+  it("verification technique confidence=0.4 (ниже порога) — technique очищен, статус «нужна проверка»", () => {
     const analysis = validateAnalysis(BASE_ANALYSIS);
-    const merged = mergeVerification(analysis, { visible: { technique: ["френч"] }, confidence: { technique: 0.6 } });
+    const merged = mergeVerification(analysis, { visible: { technique: ["френч"] }, confidence: { technique: 0.4 } });
     expect(merged.technique).toEqual([]);
     expect(merged.ai_review_status).toBe("нужна проверка");
   });
@@ -327,9 +334,9 @@ describe("mergeVerification: расширенная сверка", () => {
     expect(merged.materials).toEqual(["акрил"]);
   });
 
-  it("confidence.colors=0.6 — colors очищен", () => {
+  it("confidence.colors=0.4 (ниже порога) — colors очищен", () => {
     const analysis = validateAnalysis(BASE_ANALYSIS);
-    const merged = mergeVerification(analysis, { visible: { colors: ["чёрный"] }, confidence: { colors: 0.6 } });
+    const merged = mergeVerification(analysis, { visible: { colors: ["чёрный"] }, confidence: { colors: 0.4 } });
     expect(merged.colors).toEqual([]);
     expect(merged.ai_review_status).toBe("нужна проверка");
   });

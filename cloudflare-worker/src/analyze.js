@@ -12,6 +12,13 @@ import { normalizeShape } from "./bot-catalog.js";
 
 const UNKNOWN = "неизвестно";
 
+// Порог уверенности, ниже которого поле дропается/обнуляется. Был 0.75 (из
+// Python-импортёра) — массовый реанализ 29.10 показал, что модели систематически
+// занижают уверенность (materials 0/0.1 у половины карточек) и порог превращал
+// разметку в пустоту. 0.5: покрытие важнее гипер-осторожности, «неизвестно»
+// остаётся для реально неуверенных ответов.
+const CONFIDENCE_THRESHOLD = 0.5;
+
 export class IrrelevantImageError extends Error {
   constructor(message = "Фото не прошло проверку: это не уверенное фото маникюра") {
     super(message);
@@ -251,16 +258,16 @@ export function validateAnalysis(raw) {
   if (!inferred || typeof inferred !== "object" || Array.isArray(inferred)) throw new Error("AI вернул неверные предполагаемые признаки");
   for (const field of LIST_FIELDS) {
     const inferredValues = new Set(normalizeMetadataTags(field, Array.isArray(inferred[field]) ? inferred[field] : []));
-    if (confidence[field] < 0.75 || inferredValues.size) {
+    if (confidence[field] < CONFIDENCE_THRESHOLD || inferredValues.size) {
       result[field] = result[field].filter(value => !inferredValues.has(value));
     }
-    if (confidence[field] < 0.75) result[field] = [];
+    if (confidence[field] < CONFIDENCE_THRESHOLD) result[field] = [];
   }
   for (const field of SCALAR_FIELDS) {
-    if (confidence[field] < 0.75) result[field] = UNKNOWN;
+    if (confidence[field] < CONFIDENCE_THRESHOLD) result[field] = UNKNOWN;
   }
   result.ai_confidence = confidence;
-  result.ai_review_status = Object.values(confidence).some(value => value < 0.75) ? "нужна проверка" : "проверено AI";
+  result.ai_review_status = Object.values(confidence).some(value => value < CONFIDENCE_THRESHOLD) ? "нужна проверка" : "проверено AI";
   return result;
 }
 
@@ -280,9 +287,9 @@ export function mergeVerification(analysis, verification) {
       if (Number.isFinite(parsed)) result.ai_confidence[field] = Math.max(0, Math.min(1, parsed));
     }
     const current = result.ai_confidence[field] !== undefined ? result.ai_confidence[field] : 1;
-    if (current < 0.75) result[field] = field === "style" ? UNKNOWN : [];
+    if (current < CONFIDENCE_THRESHOLD) result[field] = field === "style" ? UNKNOWN : [];
   }
-  result.ai_review_status = Object.values(result.ai_confidence).some(value => value < 0.75) ? "нужна проверка" : "проверено AI";
+  result.ai_review_status = Object.values(result.ai_confidence).some(value => value < CONFIDENCE_THRESHOLD) ? "нужна проверка" : "проверено AI";
   return result;
 }
 
