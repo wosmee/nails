@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from app.catalog import Catalog
-from app.importer import AIQuotaError, IrrelevantImageError, SHAPE_GUIDANCE, _analysis_changes, _merge_verification, _validate_analysis, import_photos
+from app.importer import AIQuotaError, AIResponseError, IrrelevantImageError, SHAPE_GUIDANCE, _analysis_changes, _load_json_content, _merge_verification, _validate_analysis, import_photos
 
 
 class FakeAnalyzer:
@@ -23,6 +23,39 @@ class FakeAnalyzer:
             "technique": ["однотонное покрытие"],
             "design_types": [],
         }
+
+
+class BrokenAIResponseError(RuntimeError):
+    """Имитация AIResponseError без привязки к настоящему классу провайдера."""
+    pass
+
+
+class FlakyAnalyzer:
+    """Сначала возвращает обрезанный JSON (как в проде), потом валидную разметку."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def analyze(self, image_path, shape_hint, length_hint):
+        self.calls += 1
+        if self.calls == 1:
+            raise AIResponseError("AI вернул некорректный JSON (анализ фото): unterminated string")
+        return {
+            "title": "Нежный розовый дизайн",
+            "description": "Розовое покрытие.",
+            "shape": "миндаль",
+            "length": "средние",
+            "colors": ["розовый"],
+            "style": "нежный",
+            "decor": [],
+            "technique": [],
+            "design_types": [],
+        }
+
+
+class AlwaysBrokenAnalyzer:
+    def analyze(self, image_path, shape_hint, length_hint):
+        raise AIResponseError("AI-ответ обрезан по лимиту токенов (анализ фото)")
 
 
 class PhotoImportTests(unittest.TestCase):
@@ -118,6 +151,86 @@ class PhotoImportTests(unittest.TestCase):
 
     def test_quota_error_is_a_distinct_provider_error(self):
         self.assertTrue(issubclass(AIQuotaError, RuntimeError))
+
+    def test_broken_ai_response_does_not_abort_import_and_keeps_file(self):
+        first = self.write_photo(Path("квадрат") / "короткие" / "good.jpg", b"good")
+        broken = self.write_photo(Path("квадрат") / "короткие" / "broken.jpg", b"broken")
+        analyzer = FakeAnalyzer()
+
+        class OneShotBrokenAnalyzer:
+            def __init__(self):
+                self.calls = 0
+
+            def analyze(self, image_path, shape_hint, length_hint):
+                self.calls += 1
+                if "broken" in image_path.name:
+                    raise AIResponseError("AI вернул некорректный JSON")
+                return {
+                    "title": "Дизайн", "description": "Описание.",
+                    "shape": "квадрат", "length": "короткие", "colors": ["розовый"],
+                    "style": "нежный", "decor": [], "technique": [], "design_types": [],
+                }
+
+        result = import_photos(self.catalog, self.photos, analyzer=OneShotBrokenAnalyzer())
+
+        self.assertEqual(result.imported, 1)
+        self.assertEqual(result.failed, 1)
+        self.assertEqual(result.failed_paths, ["photos/квадрат/короткие/broken.jpg"])
+        self.assertTrue(first.exists())
+        self.assertTrue(broken.exists())
+        self.assertEqual(len(self.catalog.list_designs()), 1)
+
+    def test_flaky_ai_response_is_reported_and_import_continues(self):
+        self.write_photo(Path("квадрат") / "короткие" / "one.jpg")
+        analyzer = FlakyAnalyzer()
+
+        result = import_photos(self.catalog, self.photos, analyzer=analyzer)
+
+        self.assertEqual(result.failed, 1)
+        self.assertEqual(result.imported, 0)
+        self.assertEqual(analyzer.calls, 1)
+
+    def test_load_json_content_parses_markdown_fenced_json(self):
+        class Message:
+            content = '```json\n{"is_manicure_photo": true}\n```'
+
+        class Choice:
+            message = Message()
+            finish_reason = "stop"
+
+        class Response:
+            choices = [Choice()]
+
+        parsed = _load_json_content(Response(), label="тест")
+        self.assertEqual(parsed, {"is_manicure_photo": True})
+
+    def test_load_json_content_raises_on_truncated_response(self):
+        class Message:
+            content = '{"shape": "миндаль", "decor": ["блё'
+
+        class Choice:
+            message = Message()
+            finish_reason = "length"
+
+        class Response:
+            choices = [Choice()]
+
+        with self.assertRaises(AIResponseError):
+            _load_json_content(Response(), label="тест")
+
+    def test_load_json_content_raises_on_plain_garbage(self):
+        class Message:
+            content = "просто текст без json"
+
+        class Choice:
+            message = Message()
+            finish_reason = "stop"
+
+        class Response:
+            choices = [Choice()]
+
+        with self.assertRaises(AIResponseError):
+            _load_json_content(Response(), label="тест")
 
     def test_shape_guidance_contains_visual_contrasts_for_five_reference_shapes(self):
         for shape in ("балерина", "острый квадрат", "мягкий квадрат", "круг", "овал"):

@@ -4,6 +4,7 @@ import base64
 import hashlib
 import json
 import os
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,14 +40,27 @@ class ImportResult:
     rejected: int = 0
     duplicates: int = 0
     duplicates_like: list = None  # [{"path": str, "duplicate_of": design_id}] — визуальные дубли
+    failed: int = 0  # фото, которые AI не смог размечать (обрезанный/битый JSON и т.п.)
+    failed_paths: list = None  # относительные пути этих фото
 
     def __post_init__(self):
         if self.duplicates_like is None:
             object.__setattr__(self, "duplicates_like", [])
+        if self.failed_paths is None:
+            object.__setattr__(self, "failed_paths", [])
 
 
 class IrrelevantImageError(ValueError):
     """The vision model determined that the file is not a manicure photo."""
+
+
+class AIResponseError(RuntimeError):
+    """The AI provider returned an unparsable response (truncated JSON etc.)."""
+
+
+# Сколько раз повторять запрос при обрезанном/битом JSON; между попытками — пауза.
+AI_PARSE_RETRIES = 2
+AI_RETRY_PAUSE_SECONDS = 1.0
 
 
 class AIQuotaError(RuntimeError):
@@ -127,26 +141,36 @@ class VisionAnalyzer:
             "Верни только корректный JSON без Markdown, строго с ключами и типами этого примера: "
             + json.dumps(schema, ensure_ascii=False)
         )
-        try:
-            response = self.client.chat.completions.create(
-                model=self.model,
-                messages=[{"role": "user", "content": [
-                    {"type": "text", "text": prompt},
-                    {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{image_data}"}},
-                ]}],
-                max_tokens=700,
-                response_format={"type": "json_object"},
-            )
-        except Exception as error:
-            status = getattr(error, "status_code", None)
-            text = str(error).casefold()
-            quota_words = ("quota", "rate limit", "insufficient", "exhaust", "лимит", "баланс", "кредит")
-            if status in {401, 402, 429} or any(word in text for word in quota_words):
-                raise AIQuotaError(
-                    "Закончился лимит или доступ к AI API. Замени AI_API_KEY/баланс и перезапусти импорт."
-                ) from error
-            raise
-        return _validate_analysis(json.loads(response.choices[0].message.content))
+        last_error = None
+        for _attempt in range(1 + AI_PARSE_RETRIES):
+            try:
+                response = self.client.chat.completions.create(
+                    model=self.model,
+                    messages=[{"role": "user", "content": [
+                        {"type": "text", "text": prompt},
+                        {"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{image_data}"}},
+                    ]}],
+                    max_tokens=1200,
+                    response_format={"type": "json_object"},
+                )
+            except Exception as error:
+                status = getattr(error, "status_code", None)
+                text = str(error).casefold()
+                quota_words = ("quota", "rate limit", "insufficient", "exhaust", "лимит", "баланс", "кредит")
+                if status in {401, 402, 429} or any(word in text for word in quota_words):
+                    raise AIQuotaError(
+                        "Закончился лимит или доступ к AI API. Замени AI_API_KEY/баланс и перезапусти импорт."
+                    ) from error
+                raise
+            try:
+                return _validate_analysis(_load_json_content(response, label="анализ фото"))
+            except AIResponseError as error:
+                # Обрезанный/битый JSON — повторяем запрос; каждый ретрай дешевле
+                # падения всего импорта на одном фото.
+                last_error = error
+                if _attempt < AI_PARSE_RETRIES:
+                    time.sleep(AI_RETRY_PAUSE_SECONDS)
+        raise last_error
 
     def _request_verification(self, image_data: str, mime_type: str, analysis: dict) -> dict:
         schema = {"visible": {"decor": [], "technique": [], "design_types": []}, "confidence": {"decor": 0.0, "technique": 0.0, "design_types": 0.0}}
@@ -165,8 +189,49 @@ class VisionAnalyzer:
         except Exception:
             # Основная разметка остаётся полезной, если контрольный запрос временно недоступен.
             return {"visible": {}, "confidence": {}}
-        parsed = json.loads(response.choices[0].message.content)
+        try:
+            parsed = _load_json_content(response, label="контрольная проверка")
+        except AIResponseError:
+            # Контрольный запрос необязателен: битый JSON не должен ронять основную разметку.
+            return {"visible": {}, "confidence": {}}
         return parsed if isinstance(parsed, dict) else {"visible": {}, "confidence": {}}
+
+
+def _strip_markdown_fences(text: str) -> str:
+    """Срезает ```json ... ```-обёртку, если модель её добавила вопреки промпту."""
+    stripped = text.strip()
+    if not stripped.startswith("```"):
+        return stripped
+    lines = stripped.splitlines()
+    # Первая строка — открывающий фенс (```json), последняя — закрывающий ```.
+    if len(lines) >= 2 and lines[-1].strip().startswith("```"):
+        return "\n".join(lines[1:-1]).strip()
+    return stripped
+
+
+def _load_json_content(response, label: str) -> dict:
+    """Достаёт JSON из ответа модели: срезает Markdown, парсит и валидирует.
+
+    Пустой/обрезанный (finish_reason == "length") ответ — типовая поломка
+    провайдера; raise AIResponseError, чтобы вызывающий код мог повторить
+    запрос или честно отказаться от фото, а не упасть сырым traceback.
+    """
+    try:
+        choice = response.choices[0]
+        finish_reason = getattr(choice, "finish_reason", None)
+        content = getattr(choice.message, "content", None)
+    except (AttributeError, IndexError):
+        raise AIResponseError(f"AI вернул ответ без содержимого ({label})")
+    if not content or not content.strip():
+        raise AIResponseError(f"AI вернул пустой ответ ({label})")
+    if finish_reason == "length":
+        # Обрезанный JSON заведомо не распарсится; ретрай не повторит запрос,
+        # но оставляет вызывающему коду единый тип ошибки вместо JSONDecodeError.
+        raise AIResponseError(f"AI-ответ обрезан по лимиту токенов ({label})")
+    try:
+        return json.loads(_strip_markdown_fences(content))
+    except json.JSONDecodeError as error:
+        raise AIResponseError(f"AI вернул некорректный JSON ({label}): {error}") from error
 
 
 def _merge_verification(analysis: dict, verification: dict) -> dict:
@@ -219,6 +284,9 @@ def import_photo(catalog: Catalog, photos_root: Path | str, image_path: Path | s
                 catalog.update_design(existing["id"], _analysis_changes(analyzer.analyze(image, shape, length), image_hash))
             except IrrelevantImageError:
                 return ImportResult(rejected=1)
+            except AIResponseError:
+                # Карточка остаётся со старой разметкой; файл не трогаем.
+                return ImportResult(failed=1, failed_paths=[relative_path])
         else:
             catalog.update_design(existing["id"], {"ai_image_hash": image_hash})
         return ImportResult(analyzed=int(analyzer is not None))
@@ -236,6 +304,8 @@ def import_photo(catalog: Catalog, photos_root: Path | str, image_path: Path | s
             changes["image_fingerprint"] = dhash_path(image) or ""
         except IrrelevantImageError:
             return ImportResult(rejected=1)
+        except AIResponseError:
+            return ImportResult(failed=1, failed_paths=[relative_path])
         analyzed = 1
     else:
         changes["ai_image_hash"] = image_hash
@@ -259,7 +329,8 @@ def import_photos(catalog: Catalog, photos_root: Path | str, analyzer=None, max_
     if not root.is_dir():
         raise FileNotFoundError(f"Папка с фотографиями не найдена: {root}")
 
-    imported = skipped = analyzed = rejected = duplicates = 0
+    imported = skipped = analyzed = rejected = duplicates = failed = 0
+    failed_paths = []
     duplicates_like = []
     if max_total is not None:
         current_total = len(catalog.list_designs(status="опубликован", catalog_kind="общий"))
@@ -296,6 +367,12 @@ def import_photos(catalog: Catalog, photos_root: Path | str, analyzer=None, max_
                 except IrrelevantImageError:
                     rejected += 1
                     continue
+                except AIResponseError:
+                    # Кривой ответ провайдера — не повод терять существующую карточку
+                    # и не повод ронять импорт: фото остаётся, разметку повторим позже.
+                    failed += 1
+                    failed_paths.append(relative_path)
+                    continue
             else:
                 catalog.update_design(existing["id"], {"ai_image_hash": image_hash})
             analyzed += int(analyzer is not None)
@@ -312,6 +389,11 @@ def import_photos(catalog: Catalog, photos_root: Path | str, analyzer=None, max_
                 changes = _analysis_changes(analyzer.analyze(image, shape, length), image_hash)
             except IrrelevantImageError:
                 rejected += 1
+                continue
+            except AIResponseError:
+                # Файл сохраняем (не unlink): следующий запуск повторит разметку.
+                failed += 1
+                failed_paths.append(relative_path)
                 continue
             analyzed += 1
         else:
@@ -331,7 +413,7 @@ def import_photos(catalog: Catalog, photos_root: Path | str, analyzer=None, max_
         if fingerprint:
             candidates[design_id] = fingerprint
         imported += 1
-    return ImportResult(imported=imported, skipped=skipped, analyzed=analyzed, rejected=rejected, duplicates=duplicates, duplicates_like=duplicates_like)
+    return ImportResult(imported=imported, skipped=skipped, analyzed=analyzed, rejected=rejected, duplicates=duplicates, duplicates_like=duplicates_like, failed=failed, failed_paths=failed_paths)
 
 
 def _analysis_changes(analysis: dict, image_hash: str) -> dict:

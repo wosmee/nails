@@ -160,8 +160,13 @@ def main() -> int:
     import_result = import_photos(catalog, INBOX / "pinterest", analyzer=analyzer)
     print(
         f"   Добавлено карточек: {import_result.imported}, AI-размечено: {import_result.analyzed}, "
-        f"дублей отсеяно: {import_result.duplicates}, отклонено AI (не маникюр): {import_result.rejected}"
+        f"дублей отсеяно: {import_result.duplicates}, отклонено AI (не маникюр): {import_result.rejected}, "
+        f"сбоев разметки: {import_result.failed}"
     )
+    if import_result.failed_paths:
+        print("   Не удалось размечать (файлы сохранены, повтори запуск позже):")
+        for path in import_result.failed_paths:
+            print(f"     • {path}")
     if import_result.duplicates_like:
         print("   Визуальные дубли (похожи на существующие карточки):")
         for entry in import_result.duplicates_like:

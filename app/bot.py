@@ -1274,6 +1274,14 @@ async def receive_upload(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reply_markup=upload_keyboard(),
         )
         return
+    if result.failed:
+        # Файл сохранён (import_photo не удаляет его при сбое разметки) — можно повторить позже.
+        await update.message.reply_text(
+            "⚠️ AI сейчас ответил некорректно и разметка не получилась. Фото сохранено — "
+            "попробуй отправить его ещё раз через минуту.",
+            reply_markup=upload_keyboard(),
+        )
+        return
     context.user_data["upload_count"] = count + 1
     card = catalog().get_design_by_image_path(destination.relative_to(ROOT).as_posix())
     if context.user_data.get("upload_catalog_kind") == "мастера":
