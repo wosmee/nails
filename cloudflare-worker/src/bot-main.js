@@ -46,7 +46,7 @@ const MASTER_GESTURES = ["👍", "✌️", "👌", "🫰", "🤘"];
 const MAX_GENERATION_REFERENCES = 6;
 const SUPPORT_CATEGORIES = new Set(["generation", "catalog", "payment", "other"]);
 const SUPPORT_TEXT_LIMIT = 4096;
-const SUPPORT_CATEGORY_LABELS = { generation: "Генерация", catalog: "Каталог", payment: "Оплата", other: "Другое" };
+export const SUPPORT_CATEGORY_LABELS = { generation: "Генерация", catalog: "Каталог", payment: "Оплата", other: "Другое" };
 const AI_PROGRESS_MESSAGE = "⏳ В процессе… AI создаёт идеи. Бот не завис — это не больше пяти минут.";
 
 const newSeed = () => crypto.getRandomValues(new Uint32Array(1))[0];

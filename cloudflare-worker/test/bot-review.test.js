@@ -140,10 +140,10 @@ async function seedMasterRequest(db, { id, userId = USER_ID, status = "ожид�
   return db.prepare("SELECT * FROM master_requests WHERE id=?").bind(id).first();
 }
 
-async function seedSupportRequest(db, { id, userId = USER_ID, status = "ожидает", text = "не работает фильтр", category = "catalog", attachmentPath = "", takenBy = null } = {}) {
+async function seedSupportRequest(db, { id, userId = USER_ID, status = "ожидает", text = "не работает фильтр", category = "catalog", attachmentPath = "", takenBy = null, reviewedBy = null, reviewedAt = null, replyText = "" } = {}) {
   await db.prepare(
-    "INSERT INTO bot_support_requests (id,user_id,username,display_name,text,category,status,attachment_path,taken_by) VALUES (?,?,?,'Тест',?,?,?,?,?)"
-  ).bind(id, userId, "tester", text, category, status, attachmentPath, takenBy).run();
+    "INSERT INTO bot_support_requests (id,user_id,username,display_name,text,category,status,attachment_path,taken_by,reviewed_by,reviewed_at,reply_text) VALUES (?,?,?,'Тест',?,?,?,?,?,?,?,?)"
+  ).bind(id, userId, "tester", text, category, status, attachmentPath, takenBy, reviewedBy, reviewedAt, replyText).run();
   return db.prepare("SELECT * FROM bot_support_requests WHERE id=?").bind(id).first();
 }
 
@@ -264,24 +264,24 @@ describe("мастер-ревью бот (фаза 4)", () => {
 // ---------- сапорт-ревью ----------
 
 describe("сапорт-ревью бот (фаза 4)", () => {
-  it("/requests владельца: текст обращения + фото из tg:file_id + кнопка «Взять в работу»", async () => {
+  it("/requests владельца: страница-список с пагинацией и кнопками «Взять»", async () => {
     const db = createDb();
     await seedSupportRequest(db, { id: 11, attachmentPath: "tg:ph-abc" });
     const res = await post(db, "support", textUpdate(3001, OWNER, "/requests"));
     expect(res.status).toBe(200);
-    // Фото скачано токеном основного бота и перезалито байтами.
-    expect(sendsTo("sendPhoto", "3000:TESTSUPPORT").length).toBe(1);
     const msg = sendsTo("sendMessage", "3000:TESTSUPPORT")[0];
-    expect(msg.payload.text).toContain("Обращение #11");
-    expect(msg.payload.text).toContain("не работает фильтр");
+    expect(msg.payload.text).toContain("Открытые обращения");
+    expect(msg.payload.text).toContain("Всего: 1");
+    expect(msg.payload.text).toContain("#11");
     expect(msg.payload.reply_markup.inline_keyboard[0][0].callback_data).toBe("support:take:11");
   });
 
-  it("в работе: кнопка «Ответить и закрыть»", async () => {
+  it("в работе: /my список моих, кнопка «Ответить»", async () => {
     const db = createDb();
-    await seedSupportRequest(db, { id: 12, status: "в работе" });
-    await post(db, "support", textUpdate(3005, OWNER, "/start"));
+    await seedSupportRequest(db, { id: 12, status: "в работе", takenBy: OWNER_ID });
+    await post(db, "support", textUpdate(3005, OWNER, "/my"));
     const msg = lastSend("sendMessage");
+    expect(msg.payload.text).toContain("в работе");
     expect(msg.payload.reply_markup.inline_keyboard[0][0].callback_data).toBe("support:reply:12");
   });
 
@@ -446,5 +446,155 @@ describe("сапорт-ревью бот (фаза 4)", () => {
     await post(db, "support", callbackUpdate(3101, OWNER, "support:reply:31"), env);
     await post(db, "support", textUpdate(3102, OWNER, "ответ на 31"), env);
     expect((await db.prepare("SELECT status FROM bot_support_requests WHERE id=31").first()).status).toBe("закрыто");
+  });
+
+  // ---------- пагинация (2026-10-28) ----------
+
+  async function seedMany(db, count, extra = {}) {
+    for (let i = 1; i <= count; i++) {
+      await seedSupportRequest(db, { id: 40 + i, text: `жалоба номер ${i}`, ...extra });
+    }
+  }
+
+  function keyboardButtons(msg) {
+    return msg.payload.reply_markup.inline_keyboard.flat().map(b => b.callback_data);
+  }
+
+  it("7 обращений: 3 страницы (3+3+1), навигация и клампинг callback_data", async () => {
+    const db = createDb();
+    await seedMany(db, 7);
+    const res = await post(db, "support", textUpdate(3110, OWNER, "/requests"));
+    expect(res.status).toBe(200);
+    const first = sendsTo("sendMessage", "3000:TESTSUPPORT")[0];
+    expect(first.payload.text).toContain("стр. 1/3");
+    expect(first.payload.text).toContain("Всего: 7");
+    // Ровно 3 кнопки-действия на первой странице.
+    const firstButtons = keyboardButtons(first);
+    expect(firstButtons.filter(b => b.startsWith("support:take:")).length).toBe(3);
+    // На первой странице нет «Назад», есть «Вперед» → support:page:open:1.
+    expect(firstButtons).not.toContain("support:page:open:-1");
+    expect(firstButtons).toContain("support:page:open:1");
+    // Листание: editMessageText, страница 2/3.
+    await post(db, "support", callbackUpdate(3111, OWNER, "support:page:open:1"));
+    const second = lastSend("editMessageText");
+    expect(second.payload.text).toContain("стр. 2/3");
+    const secondButtons = keyboardButtons(second);
+    expect(secondButtons).toContain("support:page:open:0");
+    expect(secondButtons).toContain("support:page:open:2");
+    // Последняя страница: нет «Вперед» (стр. 3/3, одна аннотация).
+    await post(db, "support", callbackUpdate(3112, OWNER, "support:page:open:2"));
+    const third = lastSend("editMessageText");
+    expect(third.payload.text).toContain("стр. 3/3");
+    expect(keyboardButtons(third)).not.toContain("support:page:open:3");
+    expect(sends("answerCallbackQuery").length).toBe(2);
+  });
+
+  it("клампинг: страница опустела — откат к последней непустой", async () => {
+    const db = createDb();
+    // 4 обращения → 2 страницы; после взятия одного на стр. 2 (одна жалоба)
+    // список ужимается до 1 страницы — откат к стр. 1.
+    await seedMany(db, 4);
+    const env = envFor(db);
+    await post(db, "support", textUpdate(3115, OWNER, "/requests"), env);
+    await post(db, "support", callbackUpdate(3116, OWNER, "support:page:open:1"), env);
+    await post(db, "support", callbackUpdate(3117, OWNER, "support:take:44", {
+      text: "🆘 Открытые обращения · стр. 2/2\nВсего: 4\n\n#44 · Каталог",
+    }), env);
+    const row = await db.prepare("SELECT status,taken_by FROM bot_support_requests WHERE id=44").first();
+    expect(row.status).toBe("в работе");
+    expect(row.taken_by).toBe(OWNER_ID);
+    // Страница после take перерендерена с клампингом (3 осталось → 1 страница).
+    const edits = sends("editMessageText");
+    const pageEdit = edits[edits.length - 1];
+    expect(pageEdit.payload.text).toContain("стр. 1/1");
+    expect(pageEdit.payload.text).not.toContain("#44");
+  });
+
+  it("take со страницы: фото + полная карточка новым сообщением, страница перерендерена", async () => {
+    const db = createDb();
+    await seedSupportRequest(db, { id: 45, attachmentPath: "tg:ph-xyz" });
+    const env = envFor(db);
+    await post(db, "support", textUpdate(3120, OWNER, "/requests"), env);
+    const pageText = lastSend("sendMessage").payload.text;
+    sent = [];
+    await post(db, "support", callbackUpdate(3121, OWNER, "support:take:45", { text: pageText }), env);
+    // Фото перезалито байтами через токен сапорт-бота.
+    expect(sendsTo("sendPhoto", "3000:TESTSUPPORT").length).toBe(1);
+    // Полная карточка — новым сообщением с кнопкой «Ответить и закрыть».
+    const card = sendsTo("sendMessage", "3000:TESTSUPPORT")[0];
+    expect(card.payload.text).toContain("Обращение #45");
+    expect(card.payload.reply_markup.inline_keyboard[0][0].callback_data).toBe("support:reply:45");
+    // Страница перерендерена: обращение уходит из «открытых».
+    const edit = lastSend("editMessageText");
+    expect(edit.payload.text).toContain("Нет обращений, ожидающих ответа");
+  });
+
+  it("старый take с одиночной карточки (регресс): edit карточки, как раньше", async () => {
+    const db = createDb();
+    await seedSupportRequest(db, { id: 46 });
+    await post(db, "support", callbackUpdate(3125, OWNER, "support:take:46"));
+    const row = await db.prepare("SELECT status,taken_by,taken_at FROM bot_support_requests WHERE id=46").first();
+    expect(row.status).toBe("в работе");
+    expect(row.taken_by).toBe(OWNER_ID);
+    expect(row.taken_at).toBeTruthy();
+    const edit = lastSend("editMessageText");
+    expect(edit.payload.text).toContain("Статус: в работе");
+    expect(edit.payload.reply_markup.inline_keyboard[0][0].callback_data).toBe("support:reply:46");
+  });
+
+  it("/closed: только мои закрытые (reviewed_by), карточка view с ответом", async () => {
+    const db = createDb();
+    // Моя закрытая с ответом; чужая закрытая (ADMIN2) не видна.
+    await seedSupportRequest(db, {
+      id: 50, text: "не пришёл платёж", category: "payment", status: "закрыто",
+      takenBy: OWNER_ID, reviewedBy: OWNER_ID, reviewedAt: "2026-10-20 10:00:00", replyText: "Вернули деньги, проверь",
+    });
+    await seedSupportRequest(db, {
+      id: 51, text: "вторая", status: "закрыто",
+      takenBy: ADMIN2_ID, reviewedBy: ADMIN2_ID, reviewedAt: "2026-10-21 10:00:00", replyText: "чужой ответ",
+    });
+    const env = envFor(db);
+    await post(db, "support", textUpdate(3130, OWNER, "/closed"), env);
+    const msg = lastSend("sendMessage");
+    expect(msg.payload.text).toContain("Всего: 1");
+    expect(msg.payload.text).toContain("#50");
+    expect(msg.payload.text).not.toContain("#51");
+    // Открыть закрытую: полная карточка + ответ поддержки.
+    await post(db, "support", callbackUpdate(3131, OWNER, "support:view:50"), env);
+    const card = sendsTo("sendMessage", "3000:TESTSUPPORT").slice(-1)[0];
+    expect(card.payload.text).toContain("не пришёл платёж");
+    expect(card.payload.text).toContain("Вернули деньги");
+    expect(sends("answerCallbackQuery").length).toBe(1);
+  });
+
+  it("/my: только мои взятые в работу, кнопка «Ответить»", async () => {
+    const db = createDb();
+    await seedSupportRequest(db, { id: 52, status: "в работе", takenBy: OWNER_ID });
+    await seedSupportRequest(db, { id: 53, status: "в работе", takenBy: ADMIN2_ID });
+    const env = envFor(db);
+    await post(db, "support", textUpdate(3135, OWNER, "/my"), env);
+    const msg = lastSend("sendMessage");
+    expect(msg.payload.text).toContain("Всего: 1");
+    expect(msg.payload.text).toContain("#52");
+    expect(msg.payload.text).not.toContain("#53");
+    expect(keyboardButtons(msg)).toContain("support:reply:52");
+  });
+
+  it("пустой список /my: текст без клавиатуры", async () => {
+    const db = createDb();
+    await seedSupportRequest(db, { id: 54 });
+    await post(db, "support", textUpdate(3140, OWNER, "/my"));
+    const msg = lastSend("sendMessage");
+    expect(msg.payload.text).toContain("Нет обращений, взятых тобой в работу");
+    expect(msg.payload.reply_markup).toBeUndefined();
+  });
+
+  it("view без фото: только текст карточки", async () => {
+    const db = createDb();
+    await seedSupportRequest(db, { id: 55, status: "закрыто", takenBy: OWNER_ID });
+    await post(db, "support", callbackUpdate(3145, OWNER, "support:view:55"));
+    expect(sends("sendPhoto").length).toBe(0);
+    const card = lastSend("sendMessage");
+    expect(card.payload.text).toContain("Обращение #55");
   });
 });

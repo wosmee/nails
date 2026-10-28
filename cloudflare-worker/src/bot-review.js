@@ -19,7 +19,7 @@ import { randomUUID } from "node:crypto";
 import { InputFile } from "grammy";
 import { loadState, saveState } from "./bot-state.js";
 import { userRole, hasPermission, ownerIdFromEnv, ROLE_MASTER } from "./bot-roles.js";
-import { supportIdentity, supportRequestText, supportKeyboard, downloadTelegramFile } from "./bot-main.js";
+import { supportIdentity, supportRequestText, supportKeyboard, downloadTelegramFile, SUPPORT_CATEGORY_LABELS } from "./bot-main.js";
 
 // ---------- общие хелперы ----------
 
@@ -168,26 +168,80 @@ export function registerMasterHandlers(bot, deps) {
 
 // ---------- сапорт-ревью ----------
 
+// Пагинация списка обращений (как ViTuCoin §43: тип списка и номер страницы
+// живут в callback_data support:page:<kind>:<page>, бот-стейт не используется —
+// статусы меняются между тапами, при каждом листании данные читаются заново).
+const SUPPORT_PAGE_SIZE = 3;
+
+const SUPPORT_KINDS = {
+  open: {
+    title: "🆘 Открытые обращения",
+    empty: "✅ Нет обращений, ожидающих ответа.",
+    // Только «ожидает»: кнопка каждой строки берёт обращение в работу, взятое
+    // уходит из списка (свои «в работе» — команда /my).
+    sql: "SELECT * FROM bot_support_requests WHERE status='ожидает' ORDER BY created_at, id",
+  },
+  closed: {
+    title: "📁 Мои закрытые обращения",
+    empty: "✅ У тебя нет закрытых обращений.",
+    sql: "SELECT * FROM bot_support_requests WHERE status='закрыто' AND reviewed_by=? ORDER BY reviewed_at DESC, id DESC",
+  },
+  my: {
+    title: "📝 Взятые мной в работу",
+    empty: "✅ Нет обращений, взятых тобой в работу.",
+    sql: "SELECT * FROM bot_support_requests WHERE status='в работе' AND taken_by=? ORDER BY created_at, id",
+  },
+};
+
+function supportAnnotation(row) {
+  const category = SUPPORT_CATEGORY_LABELS[row.category] || "Другое";
+  const preview = String(row.text || "").slice(0, 100);
+  return `#${row.id} · ${category} · ${row.created_at} · ${row.status}\nот ${row.display_name || row.username || row.user_id}\n${preview}`;
+}
+
+// Кнопки-действия на жалобу страницы (open — взять, my — ответить, closed — открыть).
+function supportRowButton(kind, row) {
+  if (kind === "closed") return { text: `👁 #${row.id} · Открыть`, callback_data: `support:view:${row.id}` };
+  if (kind === "my") return { text: `✍️ #${row.id} · Ответить`, callback_data: `support:reply:${row.id}` };
+  return { text: `🟡 #${row.id} · Взять`, callback_data: `support:take:${row.id}` };
+}
+
+// Общая страница списка: права → свежий SELECT → срез → текст + клавиатура.
+// edit=true — editMessageText (листание), иначе — reply (команда).
+async function renderSupportPage(ctx, deps, kind, page, { edit = false } = {}) {
+  const { db } = deps;
+  const def = SUPPORT_KINDS[kind];
+  const { results } = await (def.sql.includes("?")
+    ? db.prepare(def.sql).bind(Number(ctx.from.id))
+    : db.prepare(def.sql)).all();
+  const requests = results || [];
+  if (!requests.length) {
+    if (edit) await ctx.editMessageText(def.empty);
+    else await ctx.reply(def.empty);
+    return;
+  }
+  const pageCount = Math.ceil(requests.length / SUPPORT_PAGE_SIZE);
+  const safePage = Math.min(Math.max(0, Number(page) || 0), pageCount - 1);
+  const items = requests.slice(safePage * SUPPORT_PAGE_SIZE, safePage * SUPPORT_PAGE_SIZE + SUPPORT_PAGE_SIZE);
+  const text = `${def.title} · стр. ${safePage + 1}/${pageCount}\nВсего: ${requests.length}\n\n${items.map(supportAnnotation).join("\n\n")}`;
+  const keyboard = { inline_keyboard: [
+    ...items.map(row => [supportRowButton(kind, row)]),
+    ...(safePage > 0 || safePage < pageCount - 1 ? [[
+      ...(safePage > 0 ? [{ text: "⬅️ Назад", callback_data: `support:page:${kind}:${safePage - 1}` }] : []),
+      ...(safePage < pageCount - 1 ? [{ text: "Вперед ➡️", callback_data: `support:page:${kind}:${safePage + 1}` }] : []),
+    ]] : []),
+  ] };
+  if (edit) await ctx.editMessageText(text, { reply_markup: keyboard });
+  else await ctx.reply(text, { reply_markup: keyboard });
+}
+
 async function listSupportRequests(ctx, deps) {
-  const { db, env } = deps;
-  const role = await userRole(db, env, ctx.from.id);
+  const role = await userRole(deps.db, deps.env, ctx.from.id);
   if (!hasPermission(role, "moderate_support")) {
     await ctx.reply("У тебя нет доступа к обращениям поддержки.");
     return;
   }
-  const { results } = await db.prepare(
-    "SELECT * FROM bot_support_requests WHERE status IN ('ожидает','в работе') ORDER BY created_at, id"
-  ).all();
-  const requests = results || [];
-  if (!requests.length) {
-    await ctx.reply("✅ Нет обращений, ожидающих ответа.");
-    return;
-  }
-  for (const row of requests) {
-    const fileId = attachmentFileId(row.attachment_path);
-    if (fileId) await sendAttachment(deps, ctx, { fileId, method: "photo" });
-    await ctx.reply(supportRequestText(row), { reply_markup: supportKeyboard(row.id, row.status) });
-  }
+  await renderSupportPage(ctx, deps, "open", 0);
 }
 
 // take_support_request из access.py.
@@ -234,6 +288,22 @@ export function registerSupportHandlers(bot, deps) {
 
   bot.command("start", ctx => listSupportRequests(ctx, deps));
   bot.command("requests", ctx => listSupportRequests(ctx, deps));
+  bot.command("closed", async ctx => {
+    const role = await userRole(db, deps.env, ctx.from.id);
+    if (!hasPermission(role, "moderate_support")) {
+      await ctx.reply("У тебя нет доступа к обращениям поддержки.");
+      return;
+    }
+    await renderSupportPage(ctx, deps, "closed", 0);
+  });
+  bot.command("my", async ctx => {
+    const role = await userRole(db, deps.env, ctx.from.id);
+    if (!hasPermission(role, "moderate_support")) {
+      await ctx.reply("У тебя нет доступа к обращениям поддержки.");
+      return;
+    }
+    await renderSupportPage(ctx, deps, "my", 0);
+  });
 
   bot.command("cancel", async ctx => {
     const state = await stateOf(ctx);
@@ -243,6 +313,46 @@ export function registerSupportHandlers(bot, deps) {
     await ctx.reply(requestId
       ? `Ответ на обращение #${requestId} отменён. Обращение осталось в работе.`
       : "Нет активного ответа на обращение.");
+  });
+
+  bot.callbackQuery(/^support:(page):(open|closed|my):(\d+)$/, async ctx => {
+    const kind = ctx.callbackQuery.data.split(":")[2];
+    const page = Number(ctx.callbackQuery.data.split(":")[3]);
+    const role = await userRole(db, deps.env, ctx.from.id);
+    if (!hasPermission(role, "moderate_support")) {
+      await ctx.answerCallbackQuery({ text: "Нет доступа.", show_alert: true });
+      return;
+    }
+    // Свежий рендер: клампинг страницы внутри renderSupportPage — если список
+    // опустел, откат к последней непустой странице. answerCallbackQuery до
+    // editMessageText, чтобы спиннер кнопки не висел при ошибке edit.
+    await ctx.answerCallbackQuery();
+    await renderSupportPage(ctx, deps, kind, page, { edit: true });
+    return;
+  });
+
+  bot.callbackQuery(/^support:view:(\d+)$/, async ctx => {
+    const requestId = Number(ctx.callbackQuery.data.split(":")[2]);
+    const role = await userRole(db, deps.env, ctx.from.id);
+    if (!hasPermission(role, "moderate_support")) {
+      await ctx.answerCallbackQuery({ text: "Нет доступа.", show_alert: true });
+      return;
+    }
+    const request = await db.prepare("SELECT * FROM bot_support_requests WHERE id=?").bind(requestId).first();
+    if (!request) {
+      await ctx.answerCallbackQuery({ text: "Обращение не найдено.", show_alert: true });
+      return;
+    }
+    // Полная карточка новым сообщением; для закрытых — с ответом поддержки.
+    const fileId = attachmentFileId(request.attachment_path);
+    if (fileId) await sendAttachment(deps, ctx, { fileId, method: "photo" });
+    let text = supportRequestText(request);
+    if (request.status === "закрыто" && request.reply_text) {
+      text += `\n\n💬 Ответ поддержки:\n${request.reply_text}`;
+    }
+    await ctx.answerCallbackQuery();
+    await ctx.reply(text);
+    return;
   });
 
   bot.callbackQuery(/^support:(take|reply):(\d+)$/, async ctx => {
@@ -261,7 +371,21 @@ export function registerSupportHandlers(bot, deps) {
         await ctx.answerCallbackQuery({ text: String(error?.message || error), show_alert: true });
         return;
       }
-      await ctx.answerCallbackQuery();
+      await ctx.answerCallbackQuery({ text: "Взято в работу" });
+      // Кнопка могла прийти со страницы-списка или со старой одиночной карточки
+      // (сообщения, висящие в чатах модераторов до пагинации). Старую карточку
+      // правим как раньше; страницу — перерендериваем: взятое обращение уходит
+      // из списка «открытых», а полная карточка с фото приходит новым сообщением.
+      const sourceText = String(ctx.callbackQuery.message?.text || "");
+      if (sourceText.includes("· стр.")) {
+        const parsed = sourceText.match(/стр\. (\d+)\//);
+        const page = parsed ? Number(parsed[1]) - 1 : 0;
+        const fileId = attachmentFileId(row.attachment_path);
+        if (fileId) await sendAttachment(deps, ctx, { fileId, method: "photo" });
+        await ctx.reply(supportRequestText(row), { reply_markup: supportKeyboard(row.id, row.status) });
+        await renderSupportPage(ctx, deps, "open", page, { edit: true });
+        return;
+      }
       await ctx.editMessageText(supportRequestText(row), { reply_markup: supportKeyboard(row.id, row.status) });
       return;
     }
