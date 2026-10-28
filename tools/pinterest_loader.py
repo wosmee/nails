@@ -109,7 +109,7 @@ def _confirm_publish() -> bool:
 
 def main() -> int:
     from app.catalog import Catalog
-    from app.importer import import_photos
+    from app.importer import AIQuotaError, import_photos
     from tools.pinterest_fetch import fetch
 
     print("=" * 64)
@@ -157,7 +157,12 @@ def main() -> int:
 
     print(f"\n⏳ Размечаю AI ({model})…")
     analyzer = TokifyVisionAnalyzer(model, TOKIFY_BASE_URL, key)
-    import_result = import_photos(catalog, INBOX / "pinterest", analyzer=analyzer)
+    try:
+        import_result = import_photos(catalog, INBOX / "pinterest", analyzer=analyzer)
+    except AIQuotaError:
+        print("❌ Закончился лимит/баланс Tokify. Скачанные фото сохранены в inbox/pinterest — "
+              "разметку можно продолжить этим же запуском после пополнения.")
+        return 1
     print(
         f"   Добавлено карточек: {import_result.imported}, AI-размечено: {import_result.analyzed}, "
         f"дублей отсеяно: {import_result.duplicates}, отклонено AI (не маникюр): {import_result.rejected}, "

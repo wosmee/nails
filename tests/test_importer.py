@@ -190,6 +190,18 @@ class PhotoImportTests(unittest.TestCase):
         self.assertEqual(result.imported, 0)
         self.assertEqual(analyzer.calls, 1)
 
+    def test_failed_photo_is_retried_on_next_import_run(self):
+        photo = self.write_photo(Path("квадрат") / "короткие" / "one.jpg")
+
+        first = import_photos(self.catalog, self.photos, analyzer=AlwaysBrokenAnalyzer())
+        second = import_photos(self.catalog, self.photos, analyzer=FakeAnalyzer())
+
+        self.assertEqual(first.failed, 1)
+        self.assertEqual(second.failed, 0)
+        self.assertEqual(second.imported, 1)
+        self.assertTrue(photo.exists())
+        self.assertEqual(len(self.catalog.list_designs()), 1)
+
     def test_load_json_content_parses_markdown_fenced_json(self):
         class Message:
             content = '```json\n{"is_manicure_photo": true}\n```'
