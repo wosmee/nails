@@ -52,6 +52,7 @@ def main() -> None:
     ).fetchall()
 
     catalogs = {"общий": [], "мастера": []}
+    missing_images = []
     for row in rows:
         original = ROOT / row["image_path"]
         image_url = ""
@@ -76,6 +77,9 @@ def main() -> None:
                 f"{thumbnail_320.relative_to(out).as_posix()} 320w",
                 f"{thumbnail_url} 480w",
             ))
+        else:
+            # F2-010: карточка без файла ушла бы на витрину с image:"" молча.
+            missing_images.append(row["id"])
         catalogs[row["catalog_kind"]].append({
             "id": row["id"], "title": row["title"], "description": row["description"],
             "shape": row["shape"], "length": row["length"], "colors": as_list(row["colors"]),
@@ -93,6 +97,12 @@ def main() -> None:
             # остаётся (используется витриной как статический список мастеров).
             continue
         (out / filename).write_text(json.dumps(catalogs[kind], ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
+    if missing_images:
+        # F2-010: fail loudly — карточки без картинки попадают в выдачу с image:"".
+        raise SystemExit(
+            f"❌ {len(missing_images)} карточек без файла картинки: {missing_images}. "
+            "Публикация остановлена — карточки уйдут на витрину с пустыми картинками."
+        )
     print(f"Готово: {len(catalogs['общий'])} идей и {len(catalogs['мастера'])} работ мастеров → {out}".encode("utf-8", errors="replace").decode(sys.stdout.encoding or "utf-8", errors="replace"))
 
 

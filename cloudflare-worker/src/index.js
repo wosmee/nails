@@ -8,6 +8,7 @@ import { toggleFavorite } from "./favorites.js";
 import { enforceRateLimit, INTERNAL_GENERATION_LIMITS, internalGenerationGlobalLimit } from "./ratelimit.js";
 import { reportCriticalEvent } from "./alerts.js";
 import { analyzeWithPool } from "./bot-main.js";
+import { scanPins, downloadPinImage, markSeen } from "./pinterest.js";
 
 // Authentication is carried in a request header, never a browser cookie.
 // CORS is restricted to the deployed frontends instead of a wildcard origin.
@@ -66,6 +67,12 @@ async function sha256(value) {
   const bytes = new TextEncoder().encode(value);
   const digest = await crypto.subtle.digest("SHA-256", bytes);
   return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, "0")).join("").toUpperCase();
+}
+
+// SHA-256 от бинарных данных (media_blobs дедуп Pinterest-импорта).
+async function sha256Bytes(bytes) {
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return [...new Uint8Array(digest)].map(byte => byte.toString(16).padStart(2, "0")).join("");
 }
 
 async function productForUser(db, telegramId, productId) {
@@ -767,6 +774,140 @@ export default {
         designId,
       ).run();
       return json({ ok: true, id: designId, style: analysis.style, materials: analysis.materials, technique: analysis.technique, decor: analysis.decor }, 200, request);
+    }
+    // T1-A (аудит 30.10, вариант A): Pinterest-контур каталога живёт на воркере.
+    // Два owner-роута: scan (какие пины по ссылке новые) и import (скачать,
+    // AI-разметка через analyzeWithPool, media_blobs + designs + журнал
+    // увиденного). Локальный Python-контур заморожен — один источник истины.
+    if (url.pathname === "/internal/catalog/pinterest/scan") {
+      const actorTelegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
+      if (!actorTelegramId || actorTelegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
+      if (request.method !== "GET") return json({ error: "method not allowed" }, 405, request);
+      const limit = Number(url.searchParams.get("limit") || 25);
+      let scan;
+      try {
+        scan = await scanPins(env, { url: url.searchParams.get("url") || "", limit });
+      } catch (error) {
+        return json({ error: "scan failed", detail: String(error?.message || error).slice(0, 300) }, 502, request);
+      }
+      return json({ found: scan.found, skippedSeen: scan.skippedSeen, fresh: scan.fresh }, 200, request);
+    }
+    if (request.method === "POST" && url.pathname === "/internal/catalog/pinterest/import") {
+      const actorTelegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
+      if (!actorTelegramId || actorTelegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
+      if (!await enforceRateLimit(env.DB, "pinterest-import", `owner:${actorTelegramId}`, 60, 3600)) return json({ error: "Слишком много импортов. Попробуйте позже." }, 429, request);
+      const { ok: bodyOk, data: { pins = [] } = {} } = await safeJson(request);
+      if (!bodyOk || !Array.isArray(pins) || !pins.length || pins.length > 30) return json({ error: "pins: массив 1–30 элементов из scan-ответа" }, 400, request);
+      const results = [];
+      for (const pin of pins) {
+        if (!pin || typeof pin !== "object" || !pin.image_url || !pin.image_key) {
+          results.push({ image_key: String(pin?.image_key || ""), status: "skipped", reason: "битый элемент пина" });
+          continue;
+        }
+        const pinKey = pin.pin_id ? `pin:${pin.pin_id}` : `img:${pin.image_key}`;
+        try {
+          const { bytes, mimeType } = await downloadPinImage(env, pin.image_url);
+          // Дедуп по содержимому (до дорогого AI-запроса, как import_photo).
+          const imageHash = await sha256Bytes(bytes);
+          const duplicate = await env.DB.prepare("SELECT id FROM designs WHERE ai_image_hash=?").bind(imageHash).first();
+          if (duplicate) {
+            await markSeen(env.DB, pinKey, "pinterest");
+            results.push({ image_key: pin.image_key, status: "duplicate", design_id: duplicate.id });
+            continue;
+          }
+          const inserted = await env.DB.prepare(
+            "INSERT INTO media_blobs (mime_type,data,size_bytes,file_name) VALUES (?,?,?,?)"
+          ).bind(mimeType, bytes, bytes.length, `pinterest_${pin.image_key}`).run();
+          const blobId = Number(inserted.meta?.last_row_id || 0);
+          if (!blobId) throw new Error("media_blobs insert failed");
+          try {
+            const analysis = await analyzeWithPool(env, { bytes, mimeType, userId: Number(actorTelegramId), count: results.length });
+            const jsonList = value => JSON.stringify(Array.isArray(value) ? value : []);
+            await env.DB.prepare(
+              `INSERT INTO designs (title,description,shape,length,colors,style,decor,materials,technique,design_types,
+                 image_path,source_type,status,ai_image_hash,ai_analyzed_at,ai_confidence,ai_review_status,catalog_kind)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+            ).bind(
+              analysis.title, analysis.description, analysis.shape, analysis.length,
+              jsonList(analysis.colors), analysis.style, jsonList(analysis.decor), jsonList(analysis.materials),
+              jsonList(analysis.technique), jsonList(analysis.design_types),
+              `blob:${blobId}`, "Pinterest", "опубликован",
+              imageHash, new Date().toISOString(), JSON.stringify(analysis.ai_confidence || {}), analysis.ai_review_status || "", "общий",
+            ).run();
+            const design = await env.DB.prepare("SELECT id FROM designs WHERE image_path=?").bind(`blob:${blobId}`).first();
+            await markSeen(env.DB, pinKey, "pinterest", design?.id || null);
+            results.push({ image_key: pin.image_key, status: "imported", design_id: design?.id });
+          } catch (error) {
+            // Разметка не удалась / «не маникюр» — blob чистим, как unlink в Python.
+            try { await env.DB.prepare("DELETE FROM media_blobs WHERE id=?").bind(blobId).run(); } catch { /* уже удалён */ }
+            if (error && error.name === "IrrelevantImageError") {
+              await markSeen(env.DB, pinKey, "pinterest");
+              results.push({ image_key: pin.image_key, status: "not_manicure" });
+            } else {
+              results.push({ image_key: pin.image_key, status: "failed", reason: String(error?.message || error).slice(0, 200) });
+            }
+          }
+        } catch (error) {
+          results.push({ image_key: pin.image_key, status: "failed", reason: String(error?.message || error).slice(0, 200) });
+        }
+      }
+      const summary = results.reduce((acc, item) => { acc[item.status] = (acc[item.status] || 0) + 1; return acc; }, {});
+      return json({ ok: true, summary, results }, 200, request);
+    }
+    // Разовый синк карточек из локальной SQLite в D1 (F2-001, T1-A): владелец
+    // присылает { cards: [{design_id, mime_type, data_base64}] } — воркер
+    // проходит тот же путь, что Pinterest-импорт (дедуп, разметка, blob).
+    if (request.method === "POST" && url.pathname === "/internal/catalog/pinterest/sync") {
+      const actorTelegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
+      if (!actorTelegramId || actorTelegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
+      if (!await enforceRateLimit(env.DB, "pinterest-sync", `owner:${actorTelegramId}`, 30, 3600)) return json({ error: "Слишком много запросов синка. Попробуйте позже." }, 429, request);
+      const { ok: bodyOk, data: { cards = [] } = {} } = await safeJson(request);
+      if (!bodyOk || !Array.isArray(cards) || !cards.length || cards.length > 10) return json({ error: "cards: массив 1–10 элементов" }, 400, request);
+      const results = [];
+      for (const card of cards) {
+        if (!card || !Number.isSafeInteger(card.design_id) || typeof card.data_base64 !== "string" || !card.data_base64) {
+          results.push({ design_id: card?.design_id, status: "skipped", reason: "битый элемент" });
+          continue;
+        }
+        try {
+          const bytes = Uint8Array.from(atob(card.data_base64), char => char.charCodeAt(0));
+          const imageHash = await sha256Bytes(bytes);
+          const duplicate = await env.DB.prepare("SELECT id FROM designs WHERE ai_image_hash=?").bind(imageHash).first();
+          if (duplicate) {
+            results.push({ design_id: card.design_id, status: "duplicate", new_id: duplicate.id });
+            continue;
+          }
+          const inserted = await env.DB.prepare(
+            "INSERT INTO media_blobs (mime_type,data,size_bytes,file_name) VALUES (?,?,?,?)"
+          ).bind(card.mime_type || "image/jpeg", bytes, bytes.length, `sync_${card.design_id}`).run();
+          const blobId = Number(inserted.meta?.last_row_id || 0);
+          if (!blobId) throw new Error("media_blobs insert failed");
+          try {
+            const analysis = await analyzeWithPool(env, { bytes, mimeType: card.mime_type || "image/jpeg", userId: Number(actorTelegramId), count: results.length });
+            const jsonList = value => JSON.stringify(Array.isArray(value) ? value : []);
+            await env.DB.prepare(
+              `INSERT INTO designs (title,description,shape,length,colors,style,decor,materials,technique,design_types,
+                 image_path,source_type,status,ai_image_hash,ai_analyzed_at,ai_confidence,ai_review_status,catalog_kind)
+               VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+            ).bind(
+              analysis.title, analysis.description, analysis.shape, analysis.length,
+              jsonList(analysis.colors), analysis.style, jsonList(analysis.decor), jsonList(analysis.materials),
+              jsonList(analysis.technique), jsonList(analysis.design_types),
+              `blob:${blobId}`, "Pinterest", "опубликован",
+              imageHash, new Date().toISOString(), JSON.stringify(analysis.ai_confidence || {}), analysis.ai_review_status || "", "общий",
+            ).run();
+            const design = await env.DB.prepare("SELECT id FROM designs WHERE image_path=?").bind(`blob:${blobId}`).first();
+            results.push({ design_id: card.design_id, status: "imported", new_id: design?.id });
+          } catch (error) {
+            try { await env.DB.prepare("DELETE FROM media_blobs WHERE id=?").bind(blobId).run(); } catch { /* уже удалён */ }
+            results.push({ design_id: card.design_id, status: String(error?.name === "IrrelevantImageError" ? "not_manicure" : "failed"), reason: String(error?.message || error).slice(0, 200) });
+          }
+        } catch (error) {
+          results.push({ design_id: card.design_id, status: "failed", reason: String(error?.message || error).slice(0, 200) });
+        }
+      }
+      const summary = results.reduce((acc, item) => { acc[item.status] = (acc[item.status] || 0) + 1; return acc; }, {});
+      return json({ ok: true, summary, results }, 200, request);
     }
     if (/^\/internal\/receipts\/[^/]+$/.test(url.pathname)) {
       const telegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);

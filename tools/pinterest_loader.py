@@ -113,7 +113,11 @@ def main() -> int:
     from tools.pinterest_fetch import fetch
 
     print("=" * 64)
-    print("Загрузка фото из Pinterest в каталог NailMood")
+    print("⚠⚠⚠  ЭТОТ КОНТУР ЗАМОРОЖЕН (T1-A, аудит 30.10)  ⚠⚠⚠")
+    print("Pinterest-импорт теперь живёт на прод-воркере, разметка не разъезжается.")
+    print("Запускай: python -m tools.pinterest_worker_client")
+    print("Ниже — легас-режим в локальную SQLite: карточки НЕ попадают на витрину,")
+    print("разметка расходится с прод-канонами. Только для истории/экспериментов.")
     print("=" * 64)
 
     url = _input("\nСсылка на Pinterest (поиск или доска)")
