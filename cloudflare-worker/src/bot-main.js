@@ -290,10 +290,13 @@ export function supportKeyboard(requestId, status = "ожидает") {
 }
 
 async function insertSupportRequest(db, user, text, category, attachmentPath = "") {
-  await db.prepare(
+  const result = await db.prepare(
     "INSERT INTO bot_support_requests (user_id,username,display_name,text,category,attachment_path) VALUES (?,?,?,?,?,?)"
   ).bind(user.id, user.username || "", displayName(user), text, category, attachmentPath).run();
-  // last_row_id харнес не отдаёт — берём последний id пользователя.
+  // F2-015: «последняя строка пользователя» проигрывает гонку двух быстрых
+  // обращений — last_row_id точен всегда; фолбэк оставлен для моков без meta.
+  const rowId = Number(result?.meta?.last_row_id || 0);
+  if (rowId > 0) return db.prepare("SELECT * FROM bot_support_requests WHERE id=?").bind(rowId).first();
   const row = await db.prepare("SELECT * FROM bot_support_requests WHERE user_id=? ORDER BY id DESC LIMIT 1")
     .bind(user.id).first();
   return row;

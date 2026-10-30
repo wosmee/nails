@@ -220,4 +220,12 @@ describe("scheduled maintenance", () => {
     expect(sqls.some(sql => sql.includes("DELETE FROM analytics_events") && sql.includes("-90 days"))).toBe(true);
     expect(sqls.some(sql => sql.includes("DELETE FROM critical_event_alerts") && sql.includes("-90 days"))).toBe(true);
   });
+
+  it("prunes webhook events older than 90 days and expires stale pending orders (F2-016/F2-017)", async () => {
+    const db = dbMock();
+    await worker.scheduled({}, env(db), { waitUntil() {} });
+    const sqls = db.calls.flatMap(call => call.batch || []).map(s => String(s.sql));
+    expect(sqls.some(sql => sql.includes("DELETE FROM webhook_events") && sql.includes("-90 days"))).toBe(true);
+    expect(sqls.some(sql => sql.includes("UPDATE orders SET status='cancelled'") && sql.includes("status='pending'") && sql.includes("-30 days"))).toBe(true);
+  });
 });

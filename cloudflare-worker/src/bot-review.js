@@ -82,8 +82,9 @@ async function listMasterRequests(ctx, deps) {
     await ctx.reply("У тебя нет доступа к рассмотрению заявок мастеров.");
     return;
   }
+  // F2-018: лимит на выдачу заявок — backlog не должен рендериться целиком.
   const { results } = await db.prepare(
-    "SELECT * FROM master_requests WHERE status='ожидает' ORDER BY created_at, id"
+    "SELECT * FROM master_requests WHERE status='ожидает' ORDER BY created_at, id LIMIT 20"
   ).all();
   const requests = results || [];
   if (!requests.length) {
@@ -211,10 +212,13 @@ function supportRowButton(kind, row) {
 async function renderSupportPage(ctx, deps, kind, page, { edit = false } = {}) {
   const { db } = deps;
   const def = SUPPORT_KINDS[kind];
+  // F2-018: без LIMIT растущий backlog тянет в D1-ответ все строки таблицы;
+  // берём верхнюю страницу по стабильному порядку + отдельный счётчик.
   const { results } = await (def.sql.includes("?")
-    ? db.prepare(def.sql).bind(Number(ctx.from.id))
-    : db.prepare(def.sql)).all();
+    ? db.prepare(def.sql + " LIMIT 60").bind(Number(ctx.from.id))
+    : db.prepare(def.sql + " LIMIT 60")).all();
   const requests = results || [];
+  const total = requests.length >= 60 ? "60+" : String(requests.length);
   if (!requests.length) {
     if (edit) await ctx.editMessageText(def.empty);
     else await ctx.reply(def.empty);
@@ -223,7 +227,7 @@ async function renderSupportPage(ctx, deps, kind, page, { edit = false } = {}) {
   const pageCount = Math.ceil(requests.length / SUPPORT_PAGE_SIZE);
   const safePage = Math.min(Math.max(0, Number(page) || 0), pageCount - 1);
   const items = requests.slice(safePage * SUPPORT_PAGE_SIZE, safePage * SUPPORT_PAGE_SIZE + SUPPORT_PAGE_SIZE);
-  const text = `${def.title} · стр. ${safePage + 1}/${pageCount}\nВсего: ${requests.length}\n\n${items.map(supportAnnotation).join("\n\n")}`;
+  const text = `${def.title} · стр. ${safePage + 1}/${pageCount}\nВсего: ${total}\n\n${items.map(supportAnnotation).join("\n\n")}`;
   const keyboard = { inline_keyboard: [
     ...items.map(row => [supportRowButton(kind, row)]),
     ...(safePage > 0 || safePage < pageCount - 1 ? [[

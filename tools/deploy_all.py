@@ -84,6 +84,15 @@ def deploy_all(
                 "worker-тесты (vitest run)",
             )
         )
+        # F2-031: tsc-гейт — SQL и типы не видит vitest; strict-чек JS через JSDoc-типы.
+        outputs.append(
+            _run_gate(
+                runner,
+                ["node", "node_modules/typescript/bin/tsc", "--noEmit"],
+                root / "cloudflare-worker",
+                "worker-типы (tsc --noEmit)",
+            )
+        )
     outputs.append(_run(runner, [str(python), "web-catalog/build_catalog.py"], root, "сборка каталога"))
     outputs.append(
         _run(

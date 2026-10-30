@@ -733,6 +733,9 @@ export default {
     if (request.method === "POST" && url.pathname === "/internal/catalog/reanalyze") {
       const actorTelegramId = await verifiedTelegramId(request, env.BOT_AUTH_SECRET);
       if (!actorTelegramId || actorTelegramId !== configuredOwnerId) return json({ error: "unauthorized" }, 401, request);
+      // F2-007: роут гонит картинку в base64 к AI-провайдеру — без лимита размера
+      // и rate-limit это биллинг-дыра (владелец или компрометированный HMAC-ключ).
+      if (!await enforceRateLimit(env.DB, "reanalyze", `owner:${actorTelegramId}`, 10, 3600)) return json({ error: "Слишком много реанализов. Попробуйте позже." }, 429, request);
       const contentType = request.headers.get("content-type") || "";
       const multipart = contentType.includes("multipart/form-data");
       if (!multipart) return json({ error: "multipart form with designId and image required" }, 400, request);
@@ -742,6 +745,7 @@ export default {
       if (!Number.isSafeInteger(designId) || designId < 1 || !image || typeof image === "string") return json({ error: "invalid designId or image" }, 400, request);
       const bytes = new Uint8Array(await image.arrayBuffer());
       if (!bytes.length) return json({ error: "empty image" }, 400, request);
+      if (bytes.length > 2 * 1024 * 1024) return json({ error: "image exceeds 2 MB" }, 413, request);
       const row = await env.DB.prepare("SELECT id,image_path FROM designs WHERE id=?").bind(designId).first();
       if (!row) return json({ error: "design not found" }, 404, request);
       let analysis;
@@ -814,6 +818,11 @@ export default {
       env.DB.prepare("UPDATE generations SET status='expired',completed_at=datetime('now') WHERE status IN ('running','queued') AND created_at < datetime('now','-30 minutes') AND refunded=0"),
       env.DB.prepare("UPDATE entitlements SET generations_remaining=generations_remaining+1 WHERE id IN (SELECT entitlement_id FROM generations WHERE status='expired' AND refunded=0 AND entitlement_id IS NOT NULL)"),
       env.DB.prepare("UPDATE generations SET refunded=1 WHERE status='expired' AND refunded=0"),
+      // F2-016: дедупликация вебхуков копится вечно (238 строк на 30.10, монотонный рост).
+      env.DB.prepare("DELETE FROM webhook_events WHERE ts < datetime('now','-90 days')"),
+      // F2-017: pending-заказы, не оплаченные за 30 дней, экспирируются —
+      // статистика/человекочитаемые списки перестают тащить мёртвый август.
+      env.DB.prepare("UPDATE orders SET status='cancelled' WHERE status='pending' AND created_at < datetime('now','-30 days')"),
     ]);
   },
 };

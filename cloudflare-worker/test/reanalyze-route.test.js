@@ -2,7 +2,7 @@
 // владельца (HMAC-токен), multipart с designId+image, перезапись designs
 // канонической разметкой. IrrelevantImageError → 422 без записи.
 import { createHmac } from "node:crypto";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import worker from "../src/index.js";
 
 const SECRET = "bot-secret";
@@ -117,5 +117,51 @@ describe("POST /internal/catalog/reanalyze", () => {
     expect(update.args[5]).toBe("романтический");
     expect(JSON.parse(update.args[9])).toEqual(["маникюр в горошек"]);
     expect(typeof update.args[10]).toBe("string"); // ai_analyzed_at ISO
+  });
+
+  // F2-007: без лимита размера и rate-limit роут гонит произвольные байты
+  // в base64 к AI-провайдеру — биллинг-дыра даже при owner-HMAC.
+  it("картинка больше 2 МБ → 413, провайдер не вызывается", async () => {
+    const db = dbMock({ designRow: { id: 7, image_path: "photos/x.jpg" } });
+    const fetcher = vi.fn();
+    const big = new Uint8Array(2 * 1024 * 1024 + 1);
+    const form = new FormData();
+    form.append("designId", "7");
+    form.append("image", new Blob([big], { type: "image/jpeg" }), "big.jpg");
+    const response = await worker.fetch(new Request("https://api.example/internal/catalog/reanalyze", {
+      method: "POST", headers: ownerAuth, body: form,
+    }), envFor(db, { FETCH: fetcher }));
+    expect(response.status).toBe(413);
+    expect(fetcher).not.toHaveBeenCalled();
+    expect(db.calls.filter(c => c.sql.includes("UPDATE designs")).length).toBe(0);
+  });
+
+  it("rate-limit reanalyze 10/час: 11-й запрос в окне → 429", async () => {
+    // rate-limit живёт в отдельном dbMock: batches для request_rate_limits
+    // возвращают changes по счётчику вызовов — 10 пропусков, дальше 0.
+    let counter = 0;
+    const db = dbMock({ designRow: { id: 7, image_path: "photos/x.jpg" } });
+    db.batch = async (statements) => {
+      counter += 1;
+      return statements.map(() => ({ success: true, meta: { changes: counter > 10 ? 0 : 1 } }));
+    };
+    let lastStatus = 200;
+    let servedCount = 0;
+    for (let attempt = 0; attempt < 11; attempt += 1) {
+      const response = await worker.fetch(new Request("https://api.example/internal/catalog/reanalyze", {
+        method: "POST", headers: ownerAuth, body: multipartBody(7),
+      }), envFor(db));
+      lastStatus = response.status;
+      if (lastStatus === 429) break;
+      servedCount += 1;
+    }
+    expect(lastStatus).toBe(429);
+    expect(servedCount).toBe(10);
+    expect(db.calls.filter(c => c.sql.includes("UPDATE designs")).length).toBe(10);
+    const limitBatches = db.calls.flatMap(c => Array.isArray(c.batch) ? c.batch : [c])
+      .filter(s => String(s.sql).includes("INSERT INTO request_rate_limits"));
+    expect(limitBatches.length).toBe(11);
+    expect(limitBatches.every(s => s.args.includes("reanalyze"))).toBe(true);
+    expect(limitBatches.every(s => s.args.at(-1) === 10)).toBe(true);
   });
 });

@@ -83,13 +83,17 @@ function registerSkeletonHandlers(bot, kind) {
   bot.on("message:text", ctx => ctx.reply(`эхо: ${String(ctx.message.text).slice(0, 3500)}`));
 }
 
+function botInfoCacheKey(kind, token, env) {
+  return `${kind}|${token}|${String(env?.TG_API_ROOT || "")}`;
+}
+
 export function makeBot(kind, env, executionCtx = null) {
   const token = tokenFor(kind, env);
   const apiRoot = String(env?.TG_API_ROOT || "");
-  // Ключ кэша: kind+token+apiRoot — при смене тест/prod режима (cutover)
-  // секреты меняются, изолят после деплоя новый; но от TG_TEST_MODE в рамках
-  // одного isolate (тесты гоняют оба режима) ключ обязан различаться.
-  const cacheKey = `${kind}|${token}|${apiRoot}`;
+  // Ключ кэшей: kind+token+apiRoot (F2-014) — при смене токена того же kind
+  // в одном isolate (тесты гоняют test/prod режимы) подставился бы чужой
+  // botInfo/инстанс, если ключировать только kind.
+  const cacheKey = botInfoCacheKey(kind, token, env);
   const cached = botInstanceCache.get(cacheKey);
   if (cached && !executionCtx) return cached;
   if (cached && cached.executionCtx === executionCtx) return cached;
@@ -99,7 +103,7 @@ export function makeBot(kind, env, executionCtx = null) {
     cached.executionCtx = executionCtx;
     return cached;
   }
-  const botInfo = botInfoCache.get(kind);
+  const botInfo = botInfoCache.get(cacheKey);
   const options = {};
   if (botInfo) options.botInfo = botInfo;
   // TG_API_ROOT: точка перенаправления Bot API (тесты / нестандартный прокси).
@@ -151,7 +155,7 @@ async function bootstrap(request, env, url) {
     try {
       const bot = makeBot(kind, env);
       await bot.init();
-      botInfoCache.set(kind, bot.botInfo);
+      botInfoCache.set(botInfoCacheKey(kind, token, env), bot.botInfo);
       const webhookUrl = `https://${url.hostname}/tg/${kind}`;
       await bot.api.setWebhook(webhookUrl, { secret_token: secret, drop_pending_updates: false });
       const info = await bot.api.getWebhookInfo();

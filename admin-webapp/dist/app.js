@@ -46,7 +46,15 @@ async function loadOverview() {
 }
 
 async function loadPayments() {
-  const data = await api("/admin/payments");
+  // F2-021: без catch — unhandled rejection и вечное «Загружаем…» на сбое API.
+  let data;
+  try {
+    data = await api("/admin/payments");
+  } catch (error) {
+    if (error.message === "Доступ запрещён") return showDenied();
+    setStatus(`Платежи не загрузились: ${error.message}`, true);
+    return;
+  }
   document.querySelector("#paymentSummary").textContent = `Платежей в журнале: ${data.payments.length}. Чеков: ${data.receipts.length}.`;
   const tbody = document.querySelector("#receipts");
   tbody.replaceChildren(...data.receipts.map(item => {
@@ -80,8 +88,12 @@ function renderUsers(users) {
     row.innerHTML = `<td>${displayName || profile || "—"}${profile && displayName ? `<br><small>${profile}</small>` : ""}</td><td>${escapeHtml(user.telegram_id)}</td><td></td><td></td>`;
     const select = document.createElement("select");
     // M-02: подписка — не роль (entitlements в D1); четыре роли модели.
+    // F2-008: легас-роли («пользователь с/без подписки») сервер нормализует в
+    // «пользователь» — select обязан выбрать его, иначе «Сохранить» без правки
+    // тихо повышает до администратора (первый option по умолчанию).
+    const serverRole = ["администратор", "мастер", "пользователь"].includes(user.role) ? user.role : "пользователь";
     ["администратор", "мастер", "пользователь"].forEach(role => {
-      const option = new Option(role, role, false, user.role === role);
+      const option = new Option(role, role, false, serverRole === role);
       select.add(option);
     });
     row.children[2].append(select);
@@ -114,7 +126,15 @@ function updateUserSearch() {
 }
 
 async function loadUsers() {
-  const data = await api("/admin/users");
+  // F2-021: тот же гейт, что у loadPayments.
+  let data;
+  try {
+    data = await api("/admin/users");
+  } catch (error) {
+    if (error.message === "Доступ запрещён") return showDenied();
+    setStatus(`Пользователи не загрузились: ${error.message}`, true);
+    return;
+  }
   knownUsers = data.users || [];
   document.querySelector("#usersSummary").textContent = `Всего известных пользователей: ${knownUsers.length}.`;
   updateUserSearch();
@@ -139,8 +159,8 @@ async function refresh() {
 function csv(value) { return String(value || "").split(",").map(item => item.trim()).filter(Boolean); }
 function fillCard(card) { currentCardId = card.id; const form = document.querySelector("#cardForm"); for (const field of form.elements) { if (!field.name) continue; field.value = Array.isArray(card[field.name]) ? card[field.name].join(", ") : (card[field.name] || ""); } form.hidden = false; }
 async function findCard(event) { event.preventDefault(); const id = Number(document.querySelector("#cardNumber").value); const note = document.querySelector("#cardSearchStatus"); try { note.textContent = "Ищем…"; fillCard((await api(`/admin/catalog/${id}`)).card); note.textContent = `Карточка №${id}`; } catch { document.querySelector("#cardForm").hidden = true; note.textContent = "Карточка не найдена."; } }
-async function saveCard(event) { event.preventDefault(); if (!currentCardId) return; const form = event.currentTarget; const payload = Object.fromEntries(new FormData(form)); for (const key of ["colors", "decor", "technique", "design_types"]) payload[key] = csv(payload[key]); await api(`/admin/catalog/${currentCardId}`, { method: "PATCH", body: JSON.stringify(payload) }); document.querySelector("#cardSearchStatus").textContent = "Изменение сохранено — карточка сразу видна на витрине и в боте."; }
-async function deleteCard() { if (!currentCardId || !confirm(`Удалить карточку №${currentCardId}? Это необратимо.`)) return; await api(`/admin/catalog/${currentCardId}`, { method: "DELETE" }); document.querySelector("#cardForm").hidden = true; document.querySelector("#cardSearchStatus").textContent = "Карточка удалена из каталога."; }
+async function saveCard(event) { event.preventDefault(); if (!currentCardId) return; const form = event.currentTarget; const payload = Object.fromEntries(new FormData(form)); for (const key of ["colors", "decor", "technique", "design_types"]) payload[key] = csv(payload[key]); try { await api(`/admin/catalog/${currentCardId}`, { method: "PATCH", body: JSON.stringify(payload) }); document.querySelector("#cardSearchStatus").textContent = "Изменение сохранено — карточка сразу видна на витрине и в боте."; } catch (error) { setStatus(`Не удалось сохранить карточку: ${error.message}`, true); } }
+async function deleteCard() { if (!currentCardId || !confirm(`Удалить карточку №${currentCardId}? Это необратимо.`)) return; try { await api(`/admin/catalog/${currentCardId}`, { method: "DELETE" }); document.querySelector("#cardForm").hidden = true; document.querySelector("#cardSearchStatus").textContent = "Карточка удалена из каталога."; } catch (error) { setStatus(`Не удалось удалить карточку: ${error.message}`, true); } }
 document.querySelectorAll(".nav-link").forEach(button => button.addEventListener("click", () => openSection(button.dataset.section)));
 document.querySelector("#cardSearch").addEventListener("submit", findCard);
 document.querySelector("#cardForm").addEventListener("submit", saveCard);
@@ -152,13 +172,25 @@ function bootstrap() {
   if (bootstrapped) return;
   bootstrapped = true;
   const telegram = getTelegram();
-  if (!telegram?.initData) { showDenied(); return; }
+  // F2-023: 10-с таймаут зовёт bootstrap и при НЕзагруженном telegram.js —
+  // getTelegram() === undefined, initData нет, экран навсегда «Доступ запрещён»,
+  // хотя SDK мог догрузиться чуть позже. Подождём с повторами вместо отказа.
+  if (!telegram?.initData) {
+    if (!bootRetries) setStatus("Ждём Telegram WebApp…", false);
+    bootRetries += 1;
+    bootstrapped = false;
+    if (bootRetries <= 6) { setTimeout(bootstrap, 2000); return; }
+    setStatus("Telegram WebApp не загрузился. Обнови страницу.", true);
+    showDenied();
+    return;
+  }
   telegram.ready();
   telegram.expand();
   telegram.disableVerticalSwipes?.();
   app.hidden = false;
   refresh();
 }
+let bootRetries = 0;
 const tgScript = document.querySelector('script[src*="telegram-web-app.js"]');
 if (tgScript && !getTelegram()) {
   tgScript.addEventListener("load", bootstrap, { once: true });
