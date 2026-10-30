@@ -26,7 +26,16 @@ function closeDialog(dialog) {
 function api(path, options = {}) {
   if (!state.authenticated) return Promise.reject(new Error("Открой каталог через Telegram"));
   return fetch(API + path, { ...options, headers: { "content-type": "application/json", "X-Telegram-Init-Data": getTelegram().initData, ...(options.headers || {}) } })
-    .then(async response => { if (!response.ok) throw new Error((await response.json()).error || "Ошибка сохранения"); return response.json(); });
+    // F2-019: тело ошибки может быть HTML (WAF/502) — .json() падал с
+    // «Unexpected token... SyntaxError», который уходил в UI вместо причины.
+    .then(async response => {
+      if (!response.ok) {
+        let message = "";
+        try { message = (await response.json()).error || ""; } catch { /* не JSON — нейтральный текст ниже */ }
+        throw new Error(message || "Сервис временно недоступен");
+      }
+      return response.json();
+    });
 }
 function track(eventType) {
   if (!state.authenticated) return;

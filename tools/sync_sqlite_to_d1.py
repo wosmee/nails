@@ -72,11 +72,27 @@ def main() -> int:
 
     pins = []
     for row in rows:
-        image_path = ROOT / row["image_path"]
+        # image_path в SQLite хранится относительно inbox/ (importer.py):
+        # "pinterest/<key>.jpg".
+        image_path = ROOT / "inbox" / row["image_path"]
+        if not image_path.is_file():
+            image_path = ROOT / row["image_path"]
         if not image_path.is_file():
             continue
         pins.append({"id": row["id"], "path": str(image_path), "name": image_path.name})
     print(f"Локальных карточек с файлами: {len(pins)}")
+
+    # Сверка с прод-D1: у всех карточек с webp (images/<id>.webp на Pages) хэш
+    # уже есть в D1 — синк нужен только карточкам БЕЗ локального webp (249-253,
+    # загруженные после последнего экспорта 19.10). Их в D1 нет по построению
+    # (F2-001), поэтому фильтр простой: без файла webp в web-catalog/dist/images.
+    webp_dir = ROOT / "web-catalog" / "dist" / "images"
+    to_sync = [pin for pin in pins if not (webp_dir / f"{pin['id']}.webp").is_file()]
+    print(f"Карточек без webp (нет на проде): {len(to_sync)}")
+    if not to_sync:
+        print("Синк не нужен — всё уже в D1.")
+        return 0
+    pins = to_sync
 
     imported = 0
     failures = []
@@ -93,19 +109,38 @@ def main() -> int:
                     "data_base64": base64.b64encode(data).decode("ascii"),
                 })
             print(f"⏳ Отправляю {offset + 1}..{offset + len(batch)}…")
+            for attempt in range(1, 4):
+                try:
+                    response = client.post(f"{API}/internal/catalog/pinterest/sync", headers=headers, content=json.dumps(payload))
+                    response.raise_for_status()
+                    break
+                except httpx.HTTPError as error:
+                    if isinstance(error, httpx.ConnectError) and attempt < 3:
+                        import time
+                        time.sleep(2)
+                        continue
+                    if isinstance(error, httpx.ConnectError) and attempt == 3:
+                        failures.append(f"batch@{offset}: connect error (3 попытки)")
+                        response = None
+                        break
+                    detail = ""
+                    response = getattr(error, "response", None)
+                    if response is not None:
+                        detail = f" {response.status_code}: {response.text[:200]}"
+                    failures.append(f"batch@{offset}:{detail or error}")
+                    response = None
+                    break
+            if response is None:
+                continue
             try:
-                response = client.post(f"{API}/internal/catalog/pinterest/sync", headers=headers, content=json.dumps(payload))
-                response.raise_for_status()
                 body = response.json()
-                imported += int(body.get("imported", 0))
-                for item in body.get("results", []):
-                    if item.get("status") not in ("imported", "duplicate"):
-                        failures.append(f"{item.get('design_id')}: {item.get('status')} {item.get('reason', '')}")
-            except httpx.HTTPError as error:
-                detail = ""
-                if error.response is not None:
-                    detail = f" {error.response.status_code}: {error.response.text[:200]}"
-                failures.append(f"batch@{offset}:{detail or error}")
+            except ValueError:
+                failures.append(f"batch@{offset}: не-JSON ответ")
+                continue
+            imported += int(body.get("summary", {}).get("imported", 0))
+            for item in body.get("results", []):
+                if item.get("status") not in ("imported", "duplicate"):
+                    failures.append(f"{item.get('design_id')}: {item.get('status')} {item.get('reason', '')}")
 
     print(f"\nИтог: импортировано {imported}, сбоев {len(failures)}")
     for failure in failures:
@@ -114,4 +149,7 @@ def main() -> int:
 
 
 if __name__ == "__main__":
+    import os
+    import io
+    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
     sys.exit(main())
