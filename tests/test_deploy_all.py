@@ -25,6 +25,7 @@ class DeployAllOrderTests(unittest.TestCase):
                 [
                     [python, "-m", "unittest", "discover", "-s", "tests"],
                     ["node", "node_modules/vitest/vitest.mjs", "run"],
+                    ["node", "node_modules/typescript/bin/tsc", "--noEmit"],
                     [python, "web-catalog/build_catalog.py"],
                     ["npx.cmd", "wrangler", "deploy", "--config", "wrangler.toml"],
                     ["npx.cmd", "wrangler", "deploy", "--config", "wrangler-site.toml"],
@@ -45,6 +46,7 @@ class DeployAllOrderTests(unittest.TestCase):
                 [call.kwargs["cwd"] for call in runner.call_args_list],
                 [
                     tmp_path,
+                    tmp_path / "cloudflare-worker",
                     tmp_path / "cloudflare-worker",
                     tmp_path,
                     tmp_path / "cloudflare-worker",
@@ -71,14 +73,14 @@ class DeployAllOrderTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             tmp_path = Path(directory)
             failure = CalledProcessError(1, ["wrangler"], output="out", stderr="err")
-            runner = Mock(side_effect=[Mock(stdout="ok"), Mock(stdout="ok"), Mock(stdout="built"), failure])
+            runner = Mock(side_effect=[Mock(stdout="ok"), Mock(stdout="ok"), Mock(stdout="typed"), Mock(stdout="built"), failure])
 
             with self.assertRaises(RuntimeError) as raised:
                 deploy_all(tmp_path, runner=runner)
 
             self.assertIn("cloudflare-worker", str(raised.exception))
             self.assertIn("err", str(raised.exception))
-            self.assertEqual(runner.call_count, 4)
+            self.assertEqual(runner.call_count, 5)
 
 
 class GateFailureTests(unittest.TestCase):
