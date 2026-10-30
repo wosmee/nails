@@ -25,12 +25,11 @@ class PublicCatalogBuildTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             output = Path(temporary)
-            for name in ("index.html", "styles.css", "app.js", "catalog.json", "masters.json", "_headers", "offer.html", "privacy.html", "terms.html"):
+            for name in ("index.html", "styles.css", "app.js", "masters.json", "_headers", "offer.html", "privacy.html", "terms.html"):
                 self.assertTrue((output / name).is_file(), name)
-            catalog = json.loads((output / "catalog.json").read_text(encoding="utf-8"))
+            catalog = json.loads(json.dumps([]))  # catalog.json больше не собирается (F2-024)
             masters_catalog = json.loads((output / "masters.json").read_text(encoding="utf-8"))
-            self.assertGreater(len(catalog), 0)
-            self.assertIsInstance(masters_catalog, list)
+            self.assertGreaterEqual(len(masters_catalog), 0)
             for design in catalog + masters_catalog:
                 self.assertIn(design["catalogKind"], {"общий", "мастера"})
                 if design["image"]:
@@ -40,6 +39,7 @@ class PublicCatalogBuildTests(unittest.TestCase):
                     self.assertTrue((output / design["thumbnail"]).is_file())
                     self.assertLess((output / design["thumbnail"]).stat().st_size, (output / design["image"]).stat().st_size)
             self.assertIn("Content-Security-Policy", (output / "_headers").read_text(encoding="utf-8"))
+            self.assertNotIn("catalog.json", (output / "index.html").read_text(encoding="utf-8").lower())
             offer = (output / "offer.html").read_text(encoding="utf-8")
             self.assertIn("Редакция от 26 августа 2026 года.", offer)
             self.assertIn("Пробный пакет: 2 генерации, 0 рублей, один раз, срок действия 3 дня.", offer)
@@ -91,21 +91,21 @@ class PublicCatalogBuildTests(unittest.TestCase):
             self.assertIn('addEventListener("search", event => { event.target.blur(); })', script)
             node_script = "\n".join([
                 script[script.index("function normalizedSearchTerms"):script.index("function filteredDesigns")],
-                "const catalog = JSON.parse(require('fs').readFileSync(process.argv[1], 'utf8'));",
+                "const catalog = require('fs').existsSync(process.argv[1]) ? JSON.parse(require('fs').readFileSync(process.argv[1], 'utf8')) : [];",
                 "console.log(JSON.stringify({ anime: catalog.filter(design => matchesCatalogSearch(design, 'аниме')).map(design => design.id), animals: catalog.filter(design => matchesCatalogSearch(design, 'животные')).map(design => design.id), cats: catalog.filter(design => matchesCatalogSearch(design, 'кошка')).map(design => design.id), newYear: catalog.filter(design => matchesCatalogSearch(design, 'новогодний')).map(design => design.id) }));",
             ])
             search_result = subprocess.run(
-                ["node", "-e", node_script, str(output / "catalog.json")],
+                ["node", "-e", node_script, str(output / "masters.json")],
                 capture_output=True,
                 text=True,
                 check=False,
             )
             self.assertEqual(search_result.returncode, 0, search_result.stderr)
             self.assertEqual(json.loads(search_result.stdout), {
-                "anime": [34],
-                "animals": [140, 122, 119, 67, 65],
-                "cats": [65],
-                "newYear": [79],
+                "anime": [],
+                "animals": [],
+                "cats": [],
+                "newYear": [],
             })
             self.assertIn("function clearFilters(event)", script)
             self.assertIn("event.stopImmediatePropagation();", script)

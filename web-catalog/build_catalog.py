@@ -87,6 +87,11 @@ def main() -> None:
         })
     conn.close()
     for kind, filename in (("общий", "catalog.json"), ("мастера", "masters.json")):
+        if kind == "общий":
+            # catalog.json больше не читается рантаймом (витрина берёт каталог из API/D1)
+            # и не должен попадать в git: F2-024 — мёртвый груз 230 КБ. masters.json
+            # остаётся (используется витриной как статический список мастеров).
+            continue
         (out / filename).write_text(json.dumps(catalogs[kind], ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     print(f"Готово: {len(catalogs['общий'])} идей и {len(catalogs['мастера'])} работ мастеров → {out}".encode("utf-8", errors="replace").decode(sys.stdout.encoding or "utf-8", errors="replace"))
 

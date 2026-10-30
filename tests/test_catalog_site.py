@@ -156,7 +156,7 @@ class MasterWorkSiteSyncTests(unittest.TestCase):
         update = SimpleNamespace(effective_user=SimpleNamespace(id=42, username="owner"), message=message)
         context = SimpleNamespace(user_data={"upload_active": True, "upload_catalog_kind": "общий", "upload_count": 0})
         card = {"id": 9, "title": "Тест", "description": "Описание"}
-        result = SimpleNamespace(duplicates=0, rejected=0)
+        result = SimpleNamespace(duplicates=0, rejected=0, failed=0)
 
         with (
             patch("app.bot.is_admin", return_value=True),
@@ -184,7 +184,7 @@ class MasterWorkSiteSyncTests(unittest.TestCase):
         message = SimpleNamespace(photo=[photo], reply_text=AsyncMock(), reply_photo=AsyncMock())
         update = SimpleNamespace(effective_user=SimpleNamespace(id=42, username="owner"), message=message)
         context = SimpleNamespace(user_data={"upload_active": True, "upload_catalog_kind": "общий", "upload_count": 3})
-        result = SimpleNamespace(duplicates=0, rejected=1)
+        result = SimpleNamespace(duplicates=0, rejected=1, failed=0)
 
         with tempfile.TemporaryDirectory() as uploads:
             with (

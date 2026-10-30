@@ -119,7 +119,12 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="аварийный обход тестовых гейтов (только при горящем проде)",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.skip_tests and os.environ.get("NAILMOOD_ALLOW_SKIP_TESTS") != "1":
+        parser.error(
+            "--skip-tests требует явного согласия: NAILMOOD_ALLOW_SKIP_TESTS=1 в окружении"
+        )
+    return args
 
 
 if __name__ == "__main__":
