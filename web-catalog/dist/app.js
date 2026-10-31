@@ -5,8 +5,9 @@ const state = {
   designs: [], catalogs: { ideas: [], masters: [] }, activeCatalog: "ideas", filters: {}, catalogSearch: "", favorites: loadFavorites(),
   generationToggle: null, favoritesOnly: false, openDesign: null, get authenticated() { return Boolean(getTelegram()?.initData); }, generationAccess: false, trialUsed: false,
 };
+const LENGTHS = ['короткие', 'средние', 'длинные'];
 const groups = [
-  ['shape', 'Форма', design => design.shape ? [design.shape] : []], ['length', 'Длина', design => design.length ? [design.length] : []],
+  ['shape', 'Форма', design => design.shape ? [design.shape] : []], ['length', 'Длина', design => LENGTHS.includes(design.length) ? [design.length] : []],
   ['colors', 'Цвет', design => design.colors], ['style', 'Стиль', design => design.style ? [design.style] : []],
   ['decor', 'Декор', design => design.decor], ['materials', 'Материал / основа', design => design.materials], ['technique', 'Техника', design => design.technique], ['designTypes', 'Дизайн', design => design.designTypes],
 ];

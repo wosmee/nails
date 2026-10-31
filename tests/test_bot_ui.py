@@ -37,12 +37,12 @@ class CatalogKeyboardTests(unittest.TestCase):
         self.assertIn("NailMood", welcome_text())
         self.assertIn("🌸", menu_text())
 
-    def test_users_see_bot_hours_and_round_the_clock_website_access(self):
+    def test_bot_copy_does_not_mention_working_hours(self):
+        # Бот работает круглосуточно — строк про расписание быть не должно.
         for text in (welcome_text(), menu_text()):
-            self.assertIn("Telegram-бот", text)
-            self.assertIn("с 14:30 до 00:00", text)
-            self.assertIn("по Москве", text)
-            self.assertIn("Сайт доступен круглосуточно", text)
+            self.assertNotIn("14:30", text)
+            self.assertNotIn("по Москве", text)
+            self.assertNotIn("рабочее", text)
 
     def test_ai_progress_messages_cover_markup_and_generation(self):
         self.assertIn("размечает", AI_PROGRESS_MESSAGES["markup"])
