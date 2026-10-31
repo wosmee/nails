@@ -1,6 +1,7 @@
 """Unittest-гейт для tools/deploy_all.py: порядок слоёв, тестовые гейты, обход."""
 from __future__ import annotations
 
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -20,28 +21,30 @@ class DeployAllOrderTests(unittest.TestCase):
 
             calls = [call.args[0] for call in runner.call_args_list]
             python = str(tmp_path / ".venv311" / "Scripts" / "python.exe")
-            self.assertEqual(
-                calls,
+            expected = [
+                [python, "-m", "unittest", "discover", "-s", "tests"],
+                ["node", "node_modules/vitest/vitest.mjs", "run"],
+                ["node", "node_modules/typescript/bin/tsc", "--noEmit"],
+                [python, "web-catalog/build_catalog.py"],
+                ["npx", "wrangler", "deploy", "--config", "wrangler.toml"],
+                ["npx", "wrangler", "deploy", "--config", "wrangler-site.toml"],
                 [
-                    [python, "-m", "unittest", "discover", "-s", "tests"],
-                    ["node", "node_modules/vitest/vitest.mjs", "run"],
-                    ["node", "node_modules/typescript/bin/tsc", "--noEmit"],
-                    [python, "web-catalog/build_catalog.py"],
-                    ["npx.cmd", "wrangler", "deploy", "--config", "wrangler.toml"],
-                    ["npx.cmd", "wrangler", "deploy", "--config", "wrangler-site.toml"],
-                    [
-                        "npx.cmd",
-                        "wrangler",
-                        "pages",
-                        "deploy",
-                        "dist",
-                        "--project-name",
-                        "nailmood",
-                        "--branch",
-                        "main",
-                    ],
+                    "npx",
+                    "wrangler",
+                    "pages",
+                    "deploy",
+                    "dist",
+                    "--project-name",
+                    "nailmood",
+                    "--branch",
+                    "main",
                 ],
-            )
+            ]
+            if os.name == "nt":
+                expected[4][0] = "npx.cmd"
+                expected[5][0] = "npx.cmd"
+                expected[6][0] = "npx.cmd"
+            self.assertEqual(calls, expected)
             self.assertEqual(
                 [call.kwargs["cwd"] for call in runner.call_args_list],
                 [

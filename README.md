@@ -1,22 +1,107 @@
-# Проект «Ногти»
+<div align="center">
 
-Первый прототип каталога дизайнов ногтей с массовым импортом фотографий и AI-разметкой.
+# 💅 NailMood
 
-## Статус
-- Каталог SQLite
-- Русские поля и значения
-- Ручное редактирование AI-описаний предусмотрено API
-- AI-провайдер подключается через переменные окружения, ключи не хранятся в коде
-- Фотографии будут добавляться в `photos/<форма>/<длина>/`; папки формы и длины используются как предварительные подсказки для AI
+**Каталог дизайнов маникюра с AI-подбором: Telegram-боты + витрина + генерация изображений**
 
-## Запуск тестов
-```bash
-python -m unittest discover -s tests -v
+[![tests](https://github.com/wosmee/nails/actions/workflows/tests.yml/badge.svg)](https://github.com/wosmee/nails/actions/workflows/tests.yml)
+[![Python](https://img.shields.io/badge/python-3.11-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-F38020?logo=cloudflare&logoColor=white)](https://workers.cloudflare.com/)
+[![D1](https://img.shields.io/badge/Cloudflare-D1-222?logo=cloudflare&logoColor=F38020)](https://developers.cloudflare.com/d1/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-4DA35B)](LICENSE)
+
+[Прод-витрина](https://nailmood.pages.dev/) · [Архитектура](docs/deployment/cloud-architecture.md) · [Аудит](docs/AUDIT-2026-10-30.md)
+
+</div>
+
+## Что это
+
+NailMood — сервис для мастеров маникюра и их клиентов:
+
+- **Каталог дизайнов** с AI-разметкой фотографий (форма, длина, цвет, стиль, покрытия)
+- **Четыре Telegram-бота**: клиентский каталог, ревью мастера, ревью саппорта, чеки
+- **Витрина-сайт** с фильтрами и избранным
+- **AI-генерация изображений** дизайна по описанию
+- **Биллинг**: пакеты генераций через ЮKassa + выдача доступов
+
+## Архитектура
+
+```
+┌─────────────┐     ┌──────────────────┐     ┌──────────────────┐
+│  Telegram    │────▶│  nailmood-api     │────▶│  D1  nailmood    │
+│  4 bots      │     │  CF Worker        │     │  (SQLite edge)   │
+└─────────────┘     └────────┬─────────┘     └──────────────────┘
+                             │
+              ┌──────────────┼──────────────┐
+              ▼              ▼              ▼
+      ┌──────────────┐ ┌───────────┐ ┌──────────────┐
+      │ ЮKassa        │ │ AI-провайдер│ │ Workers      │
+      │ (вебхуки)     │ │ (разметка/  │ │ Assets site  │
+      │               │ │  генерация) │ │ + Pages      │
+      └──────────────┘ └───────────┘ └──────────────┘
 ```
 
-## AI
-Провайдер пока не включается автоматически: текущий Hermes использует Tooken, а отдельное приложение не получает внутренний токен текущего чата. Проверка Hermes показала: Nous Portal сейчас не авторизован, активный провайдер — Tooken.
+| Слой | Технологии | Что делает |
+|---|---|---|
+| `app/` | Python 3.11, python-telegram-bot | Клиентский бот, ревью-боты, бот чеков; импорт фото и AI-разметка |
+| `cloudflare-worker/` | TypeScript, CF Workers, D1, KV | API витрины, вебхуки ЮKassa, Telegram-вебхуки (cutover фазы 6), выдача доступов |
+| `web-catalog/` | HTML/CSS/JS, Workers Assets + Pages | Публичная витрина: фильтры, карточки, избранное |
+| `admin-webapp/` | HTML/CSS/JS | Админ-панель каталога |
+| `tests/` | unittest (229) | Гейт для Python-слоя |
+| `cloudflare-worker/test/` | vitest | Гейт для воркера |
 
-Для подключения Nous Portal понадобится отдельный API-ключ Portal или отдельная авторизация Nous. Внутренний токен текущего чата нельзя безопасно или корректно передать приложению автоматически. Перед подключением нужно проверить, что выбранная модель умеет анализировать изображения и генерировать изображения.
+## Быстрый старт
 
-При ответах AI API с ошибкой лимита/баланса импорт останавливается, пишет причину в `data/ai_alert.txt` и выводит понятное сообщение: нужно заменить `AI_API_KEY` или пополнить баланс, затем перезапустить импорт.
+```bash
+# 1. Зависимости
+python -m venv .venv311
+.venv311/Scripts/pip install -r requirements.txt
+
+# 2. Токены и секреты — в .env (см. .env.example)
+
+# 3. Тесты
+.venv311/Scripts/python -m unittest discover -s tests -v
+
+# 4. Локальный запуск ботов (супервизор)
+.venv311/Scripts/python tools/start_four_bots.py
+
+# 5. Деплой публичных слоёв (гейты → сборка → воркер → сайт → Pages)
+.venv311/Scripts/python tools/deploy_all.py
+```
+
+## Деплой
+
+Порядок и гейты зашиты в `tools/deploy_all.py`:
+
+1. Гейты: unittest + vitest + `tsc --noEmit`
+2. `build_catalog.py` — сборка витрины
+3. `wrangler deploy` — воркер `nailmood-api` (D1-каталог)
+4. Workers Assets — витрина `nailmood-site`
+5. Pages — прод `nailmood.pages.dev` (ветка `main`)
+
+## Структура
+
+```
+app/                 # боты и доменная логика (Python)
+cloudflare-worker/   # API-воркер, миграции D1, тесты vitest
+web-catalog/         # витрина: сборка, dist, wrangler-site.toml
+admin-webapp/        # админка
+docs/                # архитектура, планы миграции, аудиты
+photos/              # исходники каталога: <материал>/<цвет>/
+tests/               # unittest-гейты
+tools/               # супервизор ботов, deploy_all.py
+data/                # локальная SQLite (nails.db, не в git)
+```
+
+## AI-разметка
+
+Фотографии проходят автоматическую разметку (форма/длина/цвет/стиль) через
+vision-модель провайдера. Промпты и пороги — в `app/importer.py` (Python-контур)
+и `src/analyze.js` (воркер). При ошибках лимита/баланса импорт останавливается
+с понятной причиной в `data/ai_alert.txt`.
+
+Ключи провайдера — только через переменные окружения, никогда в коде и git.
+
+## Лицензия
+
+[MIT](LICENSE)
