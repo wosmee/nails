@@ -11,6 +11,10 @@ __pycache__/
 photos/*
 !photos/.gitkeep
 outputs/
+# Сгенерированный каталог витрины собирается из data/nails.db (build_catalog.py),
+# в git хранятся только исходники (index.html, app.js, styles.css, юрдоки).
+web-catalog/dist/images/
+web-catalog/dist/catalog.json
 # Local Python environments and generated runtime data
 .venv/
 .venv*/
@@ -39,3 +43,5 @@ logs_four_bots.err
 logs_four_bots.log.before-*
 proc_dump.txt
 proc_times.txt
+# Внутренние правила агента — не публикуются
+AGENTS.md

@@ -84,10 +84,11 @@ python -m venv .venv311
 ```
 app/                 # боты и доменная логика (Python)
 cloudflare-worker/   # API-воркер, миграции D1, тесты vitest
-web-catalog/         # витрина: сборка, dist, wrangler-site.toml
+web-catalog/         # витрина: сборка, wrangler-site.toml (dist/images генерируется, не в git)
 admin-webapp/        # админка
 docs/                # архитектура, планы миграции, аудиты
-photos/              # исходники каталога: <материал>/<цвет>/
+photos/              # исходники каталога: <материал>/<цвет>/ (не в git)
+scripts/             # отчёты по разметке, оценка анализатора
 tests/               # unittest-гейты
 tools/               # супервизор ботов, deploy_all.py
 data/                # локальная SQLite (nails.db, не в git)
