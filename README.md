@@ -10,7 +10,7 @@
 [![D1](https://img.shields.io/badge/Cloudflare-D1-222?logo=cloudflare&logoColor=F38020)](https://developers.cloudflare.com/d1/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-4DA35B)](LICENSE)
 
-[Прод-витрина](https://nailmood.pages.dev/) · [Архитектура](docs/deployment/cloud-architecture.md) · [Аудит](docs/AUDIT-2026-10-30.md)
+[Прод-витрина](https://nailmood.pages.dev/) · [Архитектура](docs/deployment/cloud-architecture.md) · [v2026.11.0](https://github.com/wosmee/nails/releases/tag/v2026.11.0)
 
 </div>
 
