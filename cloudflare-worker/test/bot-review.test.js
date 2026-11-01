@@ -580,13 +580,85 @@ describe("сапорт-ревью бот (фаза 4)", () => {
     expect(keyboardButtons(msg)).toContain("support:reply:52");
   });
 
-  it("пустой список /my: текст без клавиатуры", async () => {
+  it("пустой список /my: текст + меню (кнопки остаются под рукой)", async () => {
     const db = createDb();
     await seedSupportRequest(db, { id: 54 });
     await post(db, "support", textUpdate(3140, OWNER, "/my"));
     const msg = lastSend("sendMessage");
     expect(msg.payload.text).toContain("Нет обращений, взятых тобой в работу");
-    expect(msg.payload.reply_markup).toBeUndefined();
+    expect(keyboardButtons(msg)).toContain("support:menu:open");
+  });
+
+  // ---------- меню команд (задача Todoist «Ногти», 01.11.2026) ----------
+
+  it("страница-список несёт подвал-меню с кнопками разделов", async () => {
+    const db = createDb();
+    await seedSupportRequest(db, { id: 60 });
+    const res = await post(db, "support", textUpdate(3150, OWNER, "/requests"));
+    expect(res.status).toBe(200);
+    const msg = sendsTo("sendMessage", "3000:TESTSUPPORT")[0];
+    const buttons = keyboardButtons(msg);
+    expect(buttons).toContain("support:menu:open");
+    expect(buttons).toContain("support:menu:my");
+    expect(buttons).toContain("support:menu:closed");
+    expect(buttons).toContain("support:menu:help");
+  });
+
+  it("пустой список тоже с меню (кнопки не пропадают)", async () => {
+    const db = createDb();
+    await post(db, "support", textUpdate(3151, OWNER, "/closed"));
+    const msg = lastSend("sendMessage");
+    expect(msg.payload.text).toContain("нет закрытых обращений");
+    expect(keyboardButtons(msg)).toContain("support:menu:open");
+    expect(keyboardButtons(msg)).toContain("support:menu:help");
+  });
+
+  it("кнопка меню «Мои в работе» рендерит страницу через editMessageText", async () => {
+    const db = createDb();
+    await seedSupportRequest(db, { id: 61, status: "в работе", takenBy: OWNER_ID });
+    const res = await post(db, "support", callbackUpdate(3152, OWNER, "support:menu:my"));
+    expect(res.status).toBe(200);
+    expect(sends("answerCallbackQuery").length).toBe(1);
+    const edit = lastSend("editMessageText");
+    expect(edit.payload.text).toContain("Взятые мной в работу");
+    expect(keyboardButtons(edit)).toContain("support:reply:61");
+    expect(keyboardButtons(edit)).toContain("support:menu:open");
+  });
+
+  it("кнопка «Справка» — editMessageText со шпаргалкой команд", async () => {
+    const db = createDb();
+    const res = await post(db, "support", callbackUpdate(3153, OWNER, "support:menu:help"));
+    expect(res.status).toBe(200);
+    const edit = lastSend("editMessageText");
+    expect(edit.payload.text).toContain("/requests");
+    expect(edit.payload.text).toContain("/cancel");
+    expect(edit.payload.text).toContain("взявший");
+    expect(keyboardButtons(edit)).toContain("support:menu:open");
+  });
+
+  it("команда /help отправляет ту же справку", async () => {
+    const db = createDb();
+    const res = await post(db, "support", textUpdate(3154, OWNER, "/help"));
+    expect(res.status).toBe(200);
+    const msg = sendsTo("sendMessage", "3000:TESTSUPPORT")[0];
+    expect(msg.payload.text).toContain("/requests");
+    expect(keyboardButtons(msg)).toContain("support:menu:closed");
+  });
+
+  it("кнопка меню без прав: alert, экран не меняется", async () => {
+    const db = createDb();
+    await seedSupportRequest(db, { id: 62 });
+    await post(db, "support", callbackUpdate(3155, USER, "support:menu:open"));
+    const answer = sends("answerCallbackQuery")[0];
+    expect(answer.payload.show_alert).toBe(true);
+    expect(answer.payload.text).toContain("Нет доступа");
+    expect(sends("editMessageText").length).toBe(0);
+  });
+
+  it("модератор без прав на /help получает отказ", async () => {
+    const db = createDb();
+    await post(db, "support", textUpdate(3156, USER, "/help"));
+    expect(lastSend("sendMessage").payload.text).toContain("нет доступа");
   });
 
   it("view без фото: только текст карточки", async () => {

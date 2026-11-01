@@ -20,6 +20,7 @@ import { InputFile } from "grammy";
 import { loadState, saveState } from "./bot-state.js";
 import { userRole, hasPermission, ownerIdFromEnv, ROLE_MASTER } from "./bot-roles.js";
 import { supportIdentity, supportRequestText, supportKeyboard, downloadTelegramFile, SUPPORT_CATEGORY_LABELS } from "./bot-main.js";
+import { supportMenuKeyboard, supportHelpText } from "./bot-ui.js";
 
 // ---------- общие хелперы ----------
 
@@ -220,8 +221,10 @@ async function renderSupportPage(ctx, deps, kind, page, { edit = false } = {}) {
   const requests = results || [];
   const total = requests.length >= 60 ? "60+" : String(requests.length);
   if (!requests.length) {
-    if (edit) await ctx.editMessageText(def.empty);
-    else await ctx.reply(def.empty);
+    // Пустой список — тоже с меню: кнопки должны оставаться под рукой.
+    const keyboard = { inline_keyboard: supportMenuKeyboard() };
+    if (edit) await ctx.editMessageText(def.empty, { reply_markup: keyboard });
+    else await ctx.reply(def.empty, { reply_markup: keyboard });
     return;
   }
   const pageCount = Math.ceil(requests.length / SUPPORT_PAGE_SIZE);
@@ -234,6 +237,7 @@ async function renderSupportPage(ctx, deps, kind, page, { edit = false } = {}) {
       ...(safePage > 0 ? [{ text: "⬅️ Назад", callback_data: `support:page:${kind}:${safePage - 1}` }] : []),
       ...(safePage < pageCount - 1 ? [{ text: "Вперед ➡️", callback_data: `support:page:${kind}:${safePage + 1}` }] : []),
     ]] : []),
+    ...supportMenuKeyboard(),
   ] };
   if (edit) await ctx.editMessageText(text, { reply_markup: keyboard });
   else await ctx.reply(text, { reply_markup: keyboard });
@@ -292,6 +296,14 @@ export function registerSupportHandlers(bot, deps) {
 
   bot.command("start", ctx => listSupportRequests(ctx, deps));
   bot.command("requests", ctx => listSupportRequests(ctx, deps));
+  bot.command("help", async ctx => {
+    const role = await userRole(db, deps.env, ctx.from.id);
+    if (!hasPermission(role, "moderate_support")) {
+      await ctx.reply("У тебя нет доступа к обращениям поддержки.");
+      return;
+    }
+    await ctx.reply(supportHelpText(), { reply_markup: { inline_keyboard: supportMenuKeyboard() } });
+  });
   bot.command("closed", async ctx => {
     const role = await userRole(db, deps.env, ctx.from.id);
     if (!hasPermission(role, "moderate_support")) {
@@ -317,6 +329,23 @@ export function registerSupportHandlers(bot, deps) {
     await ctx.reply(requestId
       ? `Ответ на обращение #${requestId} отменён. Обращение осталось в работе.`
       : "Нет активного ответа на обращение.");
+  });
+
+  bot.callbackQuery(/^support:menu:(open|my|closed|help)$/, async ctx => {
+    const kind = ctx.callbackQuery.data.split(":")[2];
+    const role = await userRole(db, deps.env, ctx.from.id);
+    if (!hasPermission(role, "moderate_support")) {
+      await ctx.answerCallbackQuery({ text: "Нет доступа.", show_alert: true });
+      return;
+    }
+    if (kind === "help") {
+      // Справка — editMessageText: навигация, новое сообщение не плодим.
+      await ctx.answerCallbackQuery();
+      await ctx.editMessageText(supportHelpText(), { reply_markup: { inline_keyboard: supportMenuKeyboard() } });
+      return;
+    }
+    await ctx.answerCallbackQuery();
+    await renderSupportPage(ctx, deps, kind, 0, { edit: true });
   });
 
   bot.callbackQuery(/^support:(page):(open|closed|my):(\d+)$/, async ctx => {
