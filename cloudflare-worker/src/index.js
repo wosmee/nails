@@ -8,6 +8,7 @@ import { toggleFavorite } from "./favorites.js";
 import { enforceRateLimit, INTERNAL_GENERATION_LIMITS, internalGenerationGlobalLimit } from "./ratelimit.js";
 import { reportCriticalEvent } from "./alerts.js";
 import { analyzeWithPool } from "./bot-main.js";
+import { SHAPE_CANON_VALUES, LENGTH_CANON_VALUES, STYLE_CANON_VALUES } from "./analyze.js";
 import { scanPins, downloadPinImage, markSeen } from "./pinterest.js";
 
 // Authentication is carried in a request header, never a browser cookie.
@@ -519,10 +520,22 @@ export default {
       const received = parsed.data;
       const scalarFields = ["title", "description", "shape", "length", "style", "status", "catalog_kind"];
       const listFields = ["colors", "decor", "technique", "design_types"];
+      // Правки из мини-аппа идут кнопками по канону (задача Todoist 01.11):
+      // scalar shape/length/style обязаны входить в канон воркера — значение
+      // мимо канона это 400, а не тихо записанная ерунда, ломающая фильтры.
+      const scalarCanons = {
+        shape: SHAPE_CANON_VALUES,
+        length: LENGTH_CANON_VALUES,
+        style: STYLE_CANON_VALUES,
+      };
       const updates = [];
       const args = [];
       for (const [key, value] of Object.entries(received || {})) {
         if (scalarFields.includes(key) && typeof value === "string") {
+          const canon = scalarCanons[key];
+          if (canon && !canon.includes(value)) {
+            return json({ error: `invalid ${key}`, allowed: canon }, 400, request);
+          }
           updates.push(`${key}=?`);
           args.push(key === "shape" ? normalizeShape(value) : value);
         } else if (listFields.includes(key) && Array.isArray(value) && value.every(v => typeof v === "string")) {

@@ -157,10 +157,114 @@ async function refresh() {
   }
 }
 function csv(value) { return String(value || "").split(",").map(item => item.trim()).filter(Boolean); }
-function fillCard(card) { currentCardId = card.id; const form = document.querySelector("#cardForm"); for (const field of form.elements) { if (!field.name) continue; field.value = Array.isArray(card[field.name]) ? card[field.name].join(", ") : (card[field.name] || ""); } form.hidden = false; }
-async function findCard(event) { event.preventDefault(); const id = Number(document.querySelector("#cardNumber").value); const note = document.querySelector("#cardSearchStatus"); try { note.textContent = "Ищем…"; fillCard((await api(`/admin/catalog/${id}`)).card); note.textContent = `Карточка №${id}`; } catch { document.querySelector("#cardForm").hidden = true; note.textContent = "Карточка не найдена."; } }
-async function saveCard(event) { event.preventDefault(); if (!currentCardId) return; const form = event.currentTarget; const payload = Object.fromEntries(new FormData(form)); for (const key of ["colors", "decor", "technique", "design_types"]) payload[key] = csv(payload[key]); try { await api(`/admin/catalog/${currentCardId}`, { method: "PATCH", body: JSON.stringify(payload) }); document.querySelector("#cardSearchStatus").textContent = "Изменение сохранено — карточка сразу видна на витрине и в боте."; } catch (error) { setStatus(`Не удалось сохранить карточку: ${error.message}`, true); } }
-async function deleteCard() { if (!currentCardId || !confirm(`Удалить карточку №${currentCardId}? Это необратимо.`)) return; try { await api(`/admin/catalog/${currentCardId}`, { method: "DELETE" }); document.querySelector("#cardForm").hidden = true; document.querySelector("#cardSearchStatus").textContent = "Карточка удалена из каталога."; } catch (error) { setStatus(`Не удалось удалить карточку: ${error.message}`, true); } }
+let currentCardId = null;
+
+// ---------- карточный редактор: правки кнопками (Todoist «Ногти», 01.11.2026) ----------
+
+// Каноны воркера (src/analyze.js) — списковые поля правятся ТОЛЬКО кнопками из
+// канона; сохранить своё значение нельзя (задача: «максимально уменьшить
+// самописные правки»). Отдельные значения карточки, не входящие в канон,
+// сохраняются как чип «off» — сервер всё равно прогонит только известные ключи.
+const FIELD_CANONS = {
+  colors: ["чёрный", "белый", "красный", "бордовый", "розовый", "персиковый", "оранжевый", "бежевый", "нюдовый", "жёлтый", "золотой", "серебристый", "коричневый", "зелёный", "оливковый", "бирюзовый", "голубой", "синий", "сиреневый", "фиолетовый", "лиловый", "серый", "молочный", "неизвестно"],
+  decor: ["стразы", "блёстки", "цветы", "звёзды", "банты", "точки", "полоски", "жемчуг", "объёмные элементы", "линии", "завитки", "листья", "сердца", "надписи"],
+  technique: ["френч", "ручная роспись", "градиент", "омбре", "однотонное покрытие", "объёмный декор", "объёмная лепка", "дотс", "втирка", "стемпинг", "хромирование", "мраморный эффект"],
+  design_types: ["френч", "цветной френч", "маникюр в горошек", "абстрактный дизайн", "цветочный дизайн", "геометрический дизайн", "полосатый дизайн", "объёмный дизайн", "мраморный дизайн", "мультяшный дизайн", "однотонный дизайн", "однотонный маникюр", "градиентный дизайн", "нюдовый дизайн", "акцентный дизайн", "разноцветный дизайн", "леопардовый дизайн", "кружевной дизайн", "дизайн с персонажами", "точечный дизайн", "анималистичный дизайн", "контурный дизайн", "контрастный дизайн", "клетчатый дизайн", "жемчужный дизайн", "дымчатый дизайн", "дизайн с пламенем", "двухцветный дизайн", "омбре"],
+};
+const SHAPE_CANON = ["миндаль", "квадрат", "мягкий квадрат", "острый квадрат", "овал", "круг", "балерина", "стилет", "когти", "неизвестно"];
+const STYLE_CANON = ["минимализм", "романтический", "яркий", "элегантный", "готический", "мультяшный", "геометрический", "ретро", "экстравагантный", "неизвестно"];
+
+const chipState = {}; // поле → Set выбранных значений
+
+function buildSelectOptions(name, canon) {
+  const select = document.querySelector(`#cardForm select[name="${name}"]`);
+  select.replaceChildren(new Option("— не выбрано —", ""));
+  for (const value of canon) select.add(new Option(value, value));
+}
+
+function buildChips(field) {
+  chipState[field] = new Set(); // пустой Set сразу: клик до загрузки карточки не падает
+  const root = document.querySelector(`.chip-field[data-field="${field}"] .chips`);
+  root.replaceChildren(...FIELD_CANONS[field].map(value => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "chip";
+    button.textContent = value;
+    button.setAttribute("aria-pressed", "false");
+    button.addEventListener("click", () => {
+      const set = chipState[field];
+      if (set.has(value)) { set.delete(value); button.setAttribute("aria-pressed", "false"); }
+      else { set.add(value); button.setAttribute("aria-pressed", "true"); }
+    });
+    return button;
+  }));
+}
+
+function syncChipState(field, values) {
+  chipState[field] = new Set((values || []).filter(v => FIELD_CANONS[field].includes(v)));
+  document.querySelectorAll(`.chip-field[data-field="${field}"] .chip`).forEach(button => {
+    button.setAttribute("aria-pressed", String(chipState[field].has(button.textContent)));
+  });
+}
+
+function initCardEditor() {
+  buildSelectOptions("shape", SHAPE_CANON);
+  buildSelectOptions("style", STYLE_CANON);
+  for (const field of Object.keys(FIELD_CANONS)) buildChips(field);
+}
+
+function fillCard(card) {
+  currentCardId = card.id;
+  const form = document.querySelector("#cardForm");
+  for (const field of form.elements) {
+    if (!field.name) continue;
+    if (chipState[field.name] !== undefined) continue; // списковые — через чипы
+    field.value = Array.isArray(card[field.name]) ? card[field.name].join(", ") : (card[field.name] || "");
+  }
+  for (const field of Object.keys(FIELD_CANONS)) syncChipState(field, card[field] || []);
+  form.hidden = false;
+}
+
+async function findCard(event) {
+  event.preventDefault();
+  const id = Number(document.querySelector("#cardNumber").value);
+  const note = document.querySelector("#cardSearchStatus");
+  try {
+    note.textContent = "Ищем…";
+    fillCard((await api(`/admin/catalog/${id}`)).card);
+    note.textContent = `Карточка №${id}`;
+  } catch {
+    document.querySelector("#cardForm").hidden = true;
+    note.textContent = "Карточка не найдена.";
+  }
+}
+
+async function saveCard(event) {
+  event.preventDefault();
+  if (!currentCardId) return;
+  const form = event.currentTarget;
+  const payload = Object.fromEntries(new FormData(form));
+  for (const key of Object.keys(FIELD_CANONS)) payload[key] = [...chipState[key]];
+  try {
+    await api(`/admin/catalog/${currentCardId}`, { method: "PATCH", body: JSON.stringify(payload) });
+    document.querySelector("#cardSearchStatus").textContent = "Изменение сохранено — карточка сразу видна на витрине и в боте.";
+  } catch (error) {
+    setStatus(`Не удалось сохранить карточку: ${error.message}`, true);
+  }
+}
+
+async function deleteCard() {
+  if (!currentCardId || !confirm(`Удалить карточку №${currentCardId}? Это необратимо.`)) return;
+  try {
+    await api(`/admin/catalog/${currentCardId}`, { method: "DELETE" });
+    document.querySelector("#cardForm").hidden = true;
+    document.querySelector("#cardSearchStatus").textContent = "Карточка удалена из каталога.";
+  } catch (error) {
+    setStatus(`Не удалось удалить карточку: ${error.message}`, true);
+  }
+}
+
+initCardEditor();
 document.querySelectorAll(".nav-link").forEach(button => button.addEventListener("click", () => openSection(button.dataset.section)));
 document.querySelector("#cardSearch").addEventListener("submit", findCard);
 document.querySelector("#cardForm").addEventListener("submit", saveCard);

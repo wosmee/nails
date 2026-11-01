@@ -98,6 +98,60 @@ describe("owner-only admin API", () => {
     expect(response.status).toBe(400);
   });
 
+  // Канонная валидация из мини-аппа (задача Todoist 01.11): scalar shape/length/style
+  // вне канона — 400 со списком допустимых значений, UPDATE не выполняется.
+  it("rejects a shape value outside the canon with 400 and allowed list", async () => {
+    const db = dbMock();
+    const response = await worker.fetch(new Request("https://api.example/admin/catalog/42", {
+      method: "PATCH", headers: { ...auth(99), "content-type": "application/json" }, body: JSON.stringify({ shape: "трапеция" }),
+    }), ownerEnv(db));
+    expect(response.status).toBe(400);
+    const payload = await response.json();
+    expect(payload.error).toBe("invalid shape");
+    expect(payload.allowed).toContain("овал");
+    expect(db.calls.some(call => String(call.sql).includes("UPDATE designs"))).toBe(false);
+  });
+
+  it("rejects a length value outside the canon with 400", async () => {
+    const response = await worker.fetch(new Request("https://api.example/admin/catalog/42", {
+      method: "PATCH", headers: { ...auth(99), "content-type": "application/json" }, body: JSON.stringify({ length: "средне-длинные" }),
+    }), ownerEnv(dbMock()));
+    expect(response.status).toBe(400);
+    expect((await response.json()).error).toBe("invalid length");
+  });
+
+  it("rejects a style value outside the canon with 400", async () => {
+    const response = await worker.fetch(new Request("https://api.example/admin/catalog/42", {
+      method: "PATCH", headers: { ...auth(99), "content-type": "application/json" }, body: JSON.stringify({ style: "диско" }),
+    }), ownerEnv(dbMock()));
+    expect(response.status).toBe(400);
+    expect((await response.json()).error).toBe("invalid style");
+  });
+
+  it("accepts canonical scalar values (shape/length/style pass)", async () => {
+    const db = dbMock();
+    const response = await worker.fetch(new Request("https://api.example/admin/catalog/42", {
+      method: "PATCH", headers: { ...auth(99), "content-type": "application/json" }, body: JSON.stringify({ shape: "овал", length: "средние", style: "минимализм" }),
+    }), ownerEnv(db));
+    expect(response.status).toBe(200);
+    const update = db.calls.find(call => String(call.sql).includes("UPDATE designs") && call.args.length);
+    expect(update.sql).toContain("shape=?");
+    expect(update.sql).toContain("length=?");
+    expect(update.sql).toContain("style=?");
+  });
+
+  // Прод-снимок 01.11: в designs живут стилет (41), миндаль (15), квадрат (49),
+  // когти (5) — канон формы обязан их пропускать (полный список промпта анализа).
+  it("accepts prod-real shapes: стилет, миндаль, квадрат, когти", async () => {
+    for (const shape of ["стилет", "миндаль", "квадрат", "когти"]) {
+      const db = dbMock();
+      const response = await worker.fetch(new Request("https://api.example/admin/catalog/42", {
+        method: "PATCH", headers: { ...auth(99), "content-type": "application/json" }, body: JSON.stringify({ shape }),
+      }), ownerEnv(db));
+      expect(response.status, shape).toBe(200);
+    }
+  });
+
   it("deletes a card straight from designs", async () => {
     const db = dbMock();
     const response = await worker.fetch(new Request("https://api.example/admin/catalog/42", { method: "DELETE", headers: auth(99) }), ownerEnv(db));
