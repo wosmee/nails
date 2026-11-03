@@ -79,6 +79,18 @@ python -m venv .venv311
 4. Workers Assets — витрина `nailmood-site`
 5. Pages — прод `nailmood.pages.dev` (ветка `main`)
 
+Если сеть к `api.cloudflare.com` деградировала (деплой флапает на первом GET),
+используются инструменты пиннинга из `tools/`:
+
+- `node tools/cf_ip_probe.cjs` — какие адреса `api.cloudflare.com` живы сейчас
+  (DNS отдаёт ~6, живы 0–2, состав плавает ~30 с)
+- `node tools/cf_pin.cjs` — preload для `NODE_OPTIONS`: пиннит `api.cloudflare.com`
+  на адрес из env `CF_PIN_IP` внутри процесса wrangler
+- `node tools/cf_deploy_retry.cjs <label> <wrangler-аргументы…>` — деплой с пробой
+  адресов, пиннингом и ретраями (токен — env `CLOUDFLARE_API_TOKEN`)
+- `node tools/probe_retry.cjs <host> <path> [METHOD] [body-файл]` — живые HTTP-пробы
+  воркеров с перебором адресов хоста
+
 ## Структура
 
 ```
@@ -90,7 +102,7 @@ docs/                # архитектура, планы миграции, ау
 photos/              # исходники каталога: <материал>/<цвет>/ (не в git)
 scripts/             # отчёты по разметке, оценка анализатора
 tests/               # unittest-гейты
-tools/               # супервизор ботов, deploy_all.py
+tools/               # супервизор ботов, deploy_all.py, пиннинг CF (cf_ip_probe/cf_pin/cf_deploy_retry/probe_retry)
 data/                # локальная SQLite (nails.db, не в git)
 ```
 
