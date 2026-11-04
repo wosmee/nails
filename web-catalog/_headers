@@ -5,5 +5,16 @@
   Permissions-Policy: camera=(), microphone=(), geolocation=()
   Content-Security-Policy: default-src 'self'; img-src 'self' data: https://nailmood-api.vinogradrossii.workers.dev; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; script-src 'self' https://telegram.org; connect-src 'self' data: https://nailmood-api.vinogradrossii.workers.dev; frame-ancestors 'none'; base-uri 'self'; form-action 'self'
 
+# Картинки immutable по имени файла (id.webp / id-320.webp / id-480.webp):
+# перезапись карточки = новый id, имя не переиспользуется. Год кэша экономит
+# 16 МБ трафика на повторного посетителя и прокачку LCP на мобильных.
 /images/*
-  Cache-Control: public, max-age=86400
+  Cache-Control: public, max-age=31536000, immutable
+
+# Витринный JS/CSS меняются содержимым при пересборке; имя то же (app.js) —
+# короткий кэш + revalidate, чтобы фикс приехал не позже чем через час.
+/app.js
+  Cache-Control: public, max-age=3600, must-revalidate
+
+/styles.css
+  Cache-Control: public, max-age=3600, must-revalidate

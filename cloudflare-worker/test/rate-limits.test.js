@@ -31,7 +31,14 @@ function dbMock({ firstBySql, batchChanges = 1 } = {}) {
           return null;
         },
         async run() { return { success: true, meta: { changes: 1 } }; },
-        async all() { return { results: [] }; },
+        async all() {
+          calls.push({ sql, args: statement.boundArgs });
+          if (firstBySql) {
+            const result = firstBySql(sql);
+            if (result !== undefined) return { results: [result] };
+          }
+          return { results: [] };
+        },
       };
       return statement;
     },
@@ -206,14 +213,64 @@ describe("internal bot generation limits", () => {
 });
 
 describe("scheduled maintenance", () => {
-  it("cleans old rate-limit rows, expires stuck generations, and refunds each credit once", async () => {
+  it("cleans old rate-limit rows, expires stuck generations, and refunds each credit once (nightly cron)", async () => {
     const db = dbMock();
-    await worker.scheduled({}, env(db), { waitUntil() {} });
+    await worker.scheduled({ cron: "17 3 * * *" }, env(db), { waitUntil() {} });
     const sqls = db.calls.flatMap(call => call.batch || []).map(s => String(s.sql));
     expect(sqls.some(sql => sql.includes("DELETE FROM request_rate_limits") && sql.includes("-25 hours"))).toBe(true);
     expect(sqls.some(sql => sql.includes("status='expired'") && sql.includes("-30 minutes") && sql.includes("refunded=0"))).toBe(true);
     expect(sqls.some(sql => sql.includes("UPDATE entitlements SET generations_remaining=generations_remaining+1") && sql.includes("refunded=0"))).toBe(true);
     expect(sqls.filter(sql => sql.includes("UPDATE generations SET refunded=1")).length).toBe(1);
+  });
+
+  it("hourly health cron skips rate-limit cleanup but keeps expiring stuck generations", async () => {
+    const db = dbMock();
+    await worker.scheduled({ cron: "13 * * * *" }, env(db), { waitUntil() {} });
+    const sqls = db.calls.flatMap(call => call.batch || []).map(s => String(s.sql));
+    expect(sqls.some(sql => sql.includes("DELETE FROM request_rate_limits"))).toBe(false);
+    expect(sqls.some(sql => sql.includes("status='expired'") && sql.includes("-30 minutes"))).toBe(true);
+  });
+
+  it("hourly health cron alerts the owner when a bot webhook has been silent for over an hour", async () => {
+    const sent = [];
+    const fetcher = async (url, init) => { sent.push({ url, body: JSON.parse(init.body) }); return { ok: true }; };
+    const hourAgo = new Date(Date.now() - 3 * 3600000).toISOString().replace("T", " ").replace(/\.\d+Z$/, "");
+    const db = dbMock({ firstBySql: sql => {
+      if (String(sql).includes("FROM webhook_events")) return { provider: "tg:main", last_ts: hourAgo };
+      if (String(sql).includes("critical_alert_cooldowns")) return null;
+      return undefined;
+    } });
+    const testEnv = { DB: db, TELEGRAM_BOT_TOKEN: BOT_TOKEN, ADMIN_TELEGRAM_USER_ID: "80085", OWNER_ALERT_BOT_TOKEN: "alert-token", FETCH: fetcher };
+    await worker.scheduled({ cron: "13 * * * *" }, testEnv, { waitUntil() {} });
+    expect(db.calls.some(call => String(call.sql).includes("FROM webhook_events") && String(call.sql).includes("provider LIKE"))).toBe(true);
+    expect(sent.length).toBe(1);
+    expect(sent[0].url).toContain("botalert-token/sendMessage");
+    expect(sent[0].body.chat_id).toBe("80085");
+    expect(sent[0].body.text).toContain("боты молчат");
+    // cooldown-строка записана после доставки алерта
+    expect(db.calls.some(call => String(call.sql).includes("INSERT INTO critical_alert_cooldowns") && call.args.includes("silent_bots"))).toBe(true);
+  });
+
+  it("hourly health cron stays silent when all bots are alive", async () => {
+    const sent = [];
+    const fetcher = async () => { sent.push(1); return { ok: true }; };
+    const fresh = new Date(Date.now() - 5 * 60000).toISOString().replace("T", " ").replace(/\.\d+Z$/, "");
+    const db = dbMock({ firstBySql: sql => (String(sql).includes("FROM webhook_events") ? { provider: "tg:main", last_ts: fresh } : undefined) });
+    await worker.scheduled({ cron: "13 * * * *" }, { DB: db, TELEGRAM_BOT_TOKEN: BOT_TOKEN, FETCH: fetcher }, { waitUntil() {} });
+    expect(sent.length).toBe(0);
+  });
+
+  it("hourly health alert respects the 6-hour cooldown", async () => {
+    const sent = [];
+    const fetcher = async () => { sent.push(1); return { ok: true }; };
+    const hourAgo = new Date(Date.now() - 3 * 3600000).toISOString().replace("T", " ").replace(/\.\d+Z$/, "");
+    const db = dbMock({ firstBySql: sql => {
+      if (String(sql).includes("FROM webhook_events")) return { provider: "tg:main", last_ts: hourAgo };
+      if (String(sql).includes("critical_alert_cooldowns")) return { id: "recent" };
+      return undefined;
+    } });
+    await worker.scheduled({ cron: "13 * * * *" }, { DB: db, TELEGRAM_BOT_TOKEN: BOT_TOKEN, ADMIN_TELEGRAM_USER_ID: "80085", FETCH: fetcher }, { waitUntil() {} });
+    expect(sent.length).toBe(0);
   });
 
   it("prunes analytics events and critical alerts older than 90 days (F-015)", async () => {

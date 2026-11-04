@@ -459,7 +459,15 @@ export default {
   const url = new URL(request.url);
   if (request.method === "GET" && url.pathname === "/catalog") {
     const kind = url.searchParams.get("kind") === "masters" ? "мастера" : "общий";
-    const rows = await env.DB.prepare("SELECT * FROM designs WHERE status='опубликован' AND catalog_kind=? ORDER BY id DESC").bind(kind).all();
+    // Явные колонки вместо SELECT *: витрина берёт из строки только поля
+    // payload'а ниже; тяжёлые служебные (image_path оригинала и прочие)
+    // не гоняются по сети D1 → воркер. Покрытие — idx_designs_kind_status
+    // (0018): filter+sort идут по индексу без full scan.
+    const rows = await env.DB.prepare(
+      `SELECT id, title, description, shape, length, colors, style, decor, materials,
+              technique, design_types, image_path, source_type, created_at, catalog_kind
+       FROM designs WHERE status='опубликован' AND catalog_kind=? ORDER BY id DESC`
+    ).bind(kind).all();
     return json({ designs: (rows.results || []).map(row => designToPublicPayload(row, url.origin)) }, 200, request);
   }
   // Фаза 3.5: раздача новых загрузок (media_blobs). Байты Telegram как есть;
@@ -1047,7 +1055,6 @@ export default {
           AND (allowance_date IS NULL OR allowance_date < date('now'))
           AND (expires_at IS NULL OR expires_at > datetime('now'))
       `),
-      env.DB.prepare("DELETE FROM request_rate_limits WHERE created_at < datetime('now','-25 hours')"),
       // F-015: analytics and critical alerts grew without bound. Both keep a
       // 90-day window (created_at exists on analytics_events since 0009 and on
       // critical_event_alerts since 0011); dashboards only look back 7 days.
@@ -1062,6 +1069,63 @@ export default {
       // статистика/человекочитаемые списки перестают тащить мёртвый август.
       env.DB.prepare("UPDATE orders SET status='cancelled' WHERE status='pending' AND created_at < datetime('now','-30 days')"),
     ]);
+    // Гигиену rate-лимитов держим в ночном прогоне: очистка раз в полчаса
+    // не нужна (окно записи — 25 часов), лишние запросы в D1 ни к чему.
+    if (event?.cron === "17 3 * * *") {
+      await env.DB.batch([
+        env.DB.prepare("DELETE FROM request_rate_limits WHERE created_at < datetime('now','-25 hours')"),
+      ]);
+    } else {
+      // Полу-часовой health-прогон: ловим «молчащих ботов» — апдейты в
+      // webhook_events не приходят больше часа (октябрьский простой 4.3 ч
+      // тогда ловился только руками). Алерт идёт владельцу через тот же
+      // reportCriticalEvent, что и остальные критические события.
+      try {
+        const stale = await env.DB.prepare("SELECT provider AS kind, MAX(ts) AS last_ts FROM webhook_events WHERE provider LIKE 'tg:%' AND ts >= datetime('now','-7 days') GROUP BY provider").all();
+        const offenders = [];
+        for (const row of stale.results || []) {
+          const hoursIdle = hoursBetween(row.last_ts);
+          if (hoursIdle > 1) offenders.push(`${row.provider}: тих уже ${hoursIdle.toFixed(1)} ч (посл. ${row.last_ts})`);
+        }
+        if (offenders.length) {
+          const alerted = await reportSilentBots(env, offenders);
+          console.log("silent-bot check", JSON.stringify({ offenders, alerted }));
+        }
+      } catch (error) {
+        console.error("silent-bot check failed", error?.message || error);
+      }
+    }
   },
 };
+
+// Возраст строки ts (SQLite datetime 'YYYY-MM-DD HH:MM:SS', UTC) в часах.
+function hoursBetween(sqlTs) {
+  const parsed = Date.parse(String(sqlTs || "").replace(" ", "T") + "Z");
+  if (!Number.isFinite(parsed)) return 0;
+  return (Date.now() - parsed) / 3600000;
+}
+
+// Прямой алерт владельцу (не через reportCriticalEvent: тот нужен для
+// событийных ошибок с порогом, а «простои» — состояние, порог тут сам
+// проверен выше; cooldown держим через critical_alert_cooldowns тем же ключом).
+async function reportSilentBots(env, offenders) {
+  const ownerId = String(env.ADMIN_TELEGRAM_USER_ID || "");
+  const botToken = String(env.OWNER_ALERT_BOT_TOKEN || env.RECEIPT_BOT_TOKEN || "").trim();
+  if (!/^\d+$/.test(ownerId) || !botToken) {
+    console.error("silent-bot alert is not configured");
+    return false;
+  }
+  const key = "silent_bots";
+  const cooldown = await env.DB.prepare("SELECT id FROM critical_alert_cooldowns WHERE event_type=? AND alerted_at>=datetime('now','-6 hours')").bind(key).first();
+  if (cooldown) return false;
+  const text = `⚠️ NailMood: боты молчат дольше часа.\n${offenders.join("\n")}\nПроверьте воркер и вебхуки (/tg/bootstrap).`;
+  const response = await (env.FETCH || fetch)(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ chat_id: ownerId, text }),
+  });
+  if (!response.ok) throw new Error(`silent-bot alert delivery failed: ${response.status}`);
+  await env.DB.prepare("INSERT INTO critical_alert_cooldowns (id,event_type,alerted_at) VALUES (?,?,datetime('now')) ON CONFLICT(event_type) DO UPDATE SET id=excluded.id,alerted_at=excluded.alerted_at")
+    .bind(randomUUID(), key).run();
+  return true;
+}
 

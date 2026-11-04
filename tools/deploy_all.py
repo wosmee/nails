@@ -39,6 +39,39 @@ def _tail(text: str, limit: int = GATE_OUTPUT_TAIL_LINES) -> str:
     return "\n".join(lines)
 
 
+# Post-deploy live-проверки (§5 «Проверка результата»): каждый слой обязан
+# ответить после деплоя. pages.dev из среды мёртв (DPI) — витрину проверяем
+# на workers-близнеце nailmood-site, тем же dist что и Pages.
+POSTCHECKS = (
+    ("API-воркер", "https://nailmood-api.vinogradrossii.workers.dev/catalog?kind=masters", 200),
+    ("витрина-близнец", "https://nailmood-site.vinogradrossii.workers.dev/", 200),
+    ("админка", "https://nailmood-admin.vinogradrossii.workers.dev/", 200),
+)
+
+
+def _postcheck_deployed_layers(outputs: list[str]) -> None:
+    import urllib.error
+    import urllib.request
+
+    failures = []
+    for layer, url, expected in POSTCHECKS:
+        request = urllib.request.Request(url, headers={"User-Agent": "nailmood-deploy-check/1.0"})
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                status = response.status
+                response.read(1024)
+        except urllib.error.HTTPError as error:
+            status = error.code
+        except OSError as error:
+            failures.append(f"{layer}: {url} недоступен ({error})")
+            continue
+        if status != expected:
+            failures.append(f"{layer}: {url} ответил {status}, ожидался {expected}")
+    if failures:
+        raise RuntimeError("Живая post-проверка деплоя не пройдена:\n" + "\n".join(failures))
+    outputs.append(f"Post-check: {len(POSTCHECKS)} слоя отвечают 200 OK")
+
+
 def _run_gate(
     runner: CommandRunner,
     command: list[str],
@@ -118,6 +151,10 @@ def deploy_all(
             "Pages nailmood/main",
         )
     )
+    # Живая проверка задеплоенного (§6: деплой без проверки — «ничего не
+    # поменялось»). urlopen напрямую: в песочнице только stdlib, но HTTP до
+    # workers.dev жив (в отличие от pages.dev — поэтому проверяем близнеца).
+    _postcheck_deployed_layers(outputs)
     return outputs
 
 

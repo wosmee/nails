@@ -21,4 +21,6 @@ database_id = "b34333ec-e673-4c56-8757-32d49995fbf7"
 migrations_dir = "migrations"
 
 [triggers]
-crons = ["17 3 * * *"]
+# 03:17 — ночной прогон (гигиена D1, дневные квоты, экспирация поколений);
+# каждый час :13 — health-проверка «молчащих ботов» (index.js scheduled).
+crons = ["17 3 * * *", "13 * * * *"]
