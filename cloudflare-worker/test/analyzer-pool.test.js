@@ -88,19 +88,19 @@ describe("analyzeWithPool — назначение и распределение
     expect(new Set(seen.values()).size).toBe(2);
   });
 
-  it("15+ фото: пул расширяется до трёх моделей", async () => {
+  it("15+ фото: пул расширяется, но ограничен двумя моделями tokify (04.11)", async () => {
     const seen = new Set();
     for (const count of [14, 15, 16, 17]) {
       const { calls, fetcher } = spyFetcher();
       await analyzeWithPool(envFor({ FETCH: fetcher }), { bytes: BYTES, mimeType: "image/jpeg", userId: 111, count });
       seen.add([...new Set(calls.map(c => c.model))][0]);
     }
-    expect(seen.size).toBe(3);
+    expect(seen.size).toBe(2); // sol + luna; tooken-фолбэк убран 04.11.2026
   });
 
   it("reasoning-модели tokify получают расширенный бюджет 4000/1000", async () => {
     const { calls, fetcher } = spyFetcher();
-    // (111+15)%3 = 0 → назначение на sol, позиция 16 → пул из трёх.
+    // (111+15)%2 = 0 → назначение на sol, позиция 16 → пул из двух.
     await analyzeWithPool(envFor({ FETCH: fetcher }), { bytes: BYTES, mimeType: "image/jpeg", userId: 111, count: 15 });
     const analysisCall = calls.find(c => c.maxTokens !== 1000);
     expect(analysisCall.model).toBe("gpt-5.6-sol");
@@ -108,17 +108,15 @@ describe("analyzeWithPool — назначение и распределение
     expect(calls.map(c => c.maxTokens)).toEqual([4000, 1000]);
   });
 
-  it("без TOKIFY_AI_API_KEY пул — только env-анализатор (обратная совместимость)", async () => {
-    const { calls, fetcher } = spyFetcher();
-    await analyzeWithPool(envFor({ TOKIFY_AI_API_KEY: "", FETCH: fetcher }), { bytes: BYTES, mimeType: "image/jpeg", userId: 777, count: 20 });
-    expect(new Set(calls.map(c => c.model))).toEqual(new Set(["terra"]));
-    expect(new Set(calls.map(c => c.baseUrl))).toEqual(new Set(["https://tooken.test/v1"]));
+  it("без TOKIFY_AI_API_KEY пул пуст — tooken-фолбэк убран (04.11)", async () => {
+    await expect(analyzeWithPool(envFor({ TOKIFY_AI_API_KEY: "", FETCH: spyFetcher().fetcher }), { bytes: BYTES, mimeType: "image/jpeg", userId: 777, count: 20 }))
+      .rejects.toThrow(/TOKIFY_AI_API_KEY/);
   });
 });
 
 describe("analyzeWithPool — фолбэки", () => {
   it("502 назначенной модели — фото уходит следующей в пуле", async () => {
-    // Первый запрос (sol) — 502, дальше — успех. (111+15)%3=0 → старт с sol.
+    // Первый запрос (sol) — 502, дальше — успех. (111+15)%2=0 → старт с sol.
     const spy = spyFetcher((callNo, body) =>
       body.model === "gpt-5.6-sol" && callNo <= 2
         ? new Response(JSON.stringify({ error: { message: "Upstream unavailable." } }), { status: 502 })
@@ -145,8 +143,8 @@ describe("analyzeWithPool — фолбэки", () => {
     expect(new Set(spy.calls.map(c => c.model)).size).toBe(1);
   });
 
-  it("пустой пул (нет ни tokify, ни env-ключей) — внятная ошибка конфигурации", async () => {
+  it("пустой пул (нет tokify-ключа) — внятная ошибка конфигурации", async () => {
     await expect(analyzeWithPool({ FETCH: spyFetcher().fetcher }, { bytes: BYTES, mimeType: "image/jpeg", userId: 1, count: 0 }))
-      .rejects.toThrow("AI_API_KEY");
+      .rejects.toThrow("TOKIFY_AI_API_KEY");
   });
 });

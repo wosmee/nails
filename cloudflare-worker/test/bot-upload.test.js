@@ -116,6 +116,9 @@ function envFor(db, extra = {}) {
     TEST_RECEIPT_BOT_TOKEN: "4000:TESTRECEIPT",
     ADMIN_TELEGRAM_USER_ID: String(OWNER_ID),
     AI_API_KEY: "analyzer-key", AI_BASE_URL: `${apiRoot}/ai`, AI_ANALYZER_MODEL: "analyzer",
+    // Пул разметки — только tokify (04.11.2026); в тестах TOKIFY_AI_BASE_URL
+    // направляет пул на тот же мок-сервер.
+    TOKIFY_AI_API_KEY: "tokify-test-key", TOKIFY_AI_BASE_URL: `${apiRoot}/ai`,
     ...extra,
   };
 }

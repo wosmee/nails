@@ -461,29 +461,23 @@ async function insertUploadedDesign(db, { analysis, imageHash, imagePath, catalo
 // каждое фото размечает ровно одна модель — детерминированное назначение
 // (userId + номер фото в пакете) % размер пула, дубли исключены конструкцией
 // и дедупом по ai_image_hash. Размер пула растёт с числом фото пакета.
-// Бенчмарк боевым промптом 26.10 (E:/nails/tmp/tokify-bench*.json):
-// - reasoning-модели tokify (sol/luna) на боевом бюджете 700/350 сжигают его
-//   на внутренние рассуждения и возвращают пустой content (finish=length) —
-//   им нужен maxTokens 4000/1000;
-// - tooken terra (текущий прод) быстрее всех на боевом промпте (~26 с/фото),
-//   tokify sol ~28 с, luna ~45 с; opus-5.5/astra 131–151 с — в пул не берём;
-// - апстримы tokify нестабильны (серия 502 во время прогона) — поэтому
-//   фолбэк-цепочка и tooken в середине пула как второй провайдер.
+// 04.11.2026: провайдер один — tokify (решение владельца); tooken-фолбэк из
+// пула убран. Ключ TOKIFY_AI_API_KEY, при 502 у tokify разметка недоступна
+// до восстановления апстрима (ретраи остаются в analyzeImage/fetch).
 const TOKIFY_AI_BASE_URL = "https://tokify.sale/v1";
 
 function analyzerPool(env) {
   const pool = [];
   const tokifyKey = String(env?.TOKIFY_AI_API_KEY || "").trim();
+  // TOKIFY_AI_BASE_URL (env) переопределяет прод-адрес — для локальных прогонов
+  // и тестов с мок-сервером (как TG_API_ROOT для Telegram).
+  const tokifyBaseUrl = String(env?.TOKIFY_AI_BASE_URL || TOKIFY_AI_BASE_URL).trim();
   if (tokifyKey) {
-    pool.push({ model: "gpt-5.6-sol", baseUrl: TOKIFY_AI_BASE_URL, apiKey: tokifyKey, maxTokens: 4000, verifMaxTokens: 1000 });
-    pool.push({ model: "gpt-5.6-luna", baseUrl: TOKIFY_AI_BASE_URL, apiKey: tokifyKey, maxTokens: 4000, verifMaxTokens: 1000 });
+    pool.push({ model: "gpt-5.6-sol", baseUrl: tokifyBaseUrl, apiKey: tokifyKey, maxTokens: 4000, verifMaxTokens: 1000 });
+    pool.push({ model: "gpt-5.6-luna", baseUrl: tokifyBaseUrl, apiKey: tokifyKey, maxTokens: 4000, verifMaxTokens: 1000 });
   }
-  // Текущий прод-анализатор (tooken) — всегда в пуле и всегда замыкает
-  // фолбэк-цепочку: второй провайдер, рабочая скорость, боевой бюджет 700/350.
-  const fallbackModel = String(env?.AI_ANALYZER_MODEL || env?.AI_MODEL || "").trim();
-  if (fallbackModel && String(env?.AI_API_KEY || "").trim()) {
-    pool.push({ model: fallbackModel, baseUrl: String(env?.AI_BASE_URL || "").trim(), apiKey: String(env?.AI_API_KEY || "").trim() });
-  }
+  // 04.11.2026: tooken-фолбэк (AI_API_KEY/AI_ANALYZER_MODEL) убран из пула по
+  // решению владельца — весь AI-конвейер идёт через tokify.
   return pool;
 }
 
@@ -498,7 +492,7 @@ export function analyzerPoolSize(position) {
 // IrrelevantImageError — окончательный ответ («не маникюр»), не фолбэчим.
 export async function analyzeWithPool(env, { bytes, mimeType, userId, count }) {
   const pool = analyzerPool(env);
-  if (!pool.length) throw new Error("Для AI-разметки нужны AI_API_KEY, AI_BASE_URL и AI_ANALYZER_MODEL (или AI_MODEL)");
+  if (!pool.length) throw new Error("Для AI-разметки нужен секрет TOKIFY_AI_API_KEY (провайдер tokify, 04.11.2026)");
   const position = (Number(count) || 0) + 1;
   const size = Math.min(analyzerPoolSize(position), pool.length);
   const start = Math.abs((Number(userId) || 0) + (Number(count) || 0)) % size;
