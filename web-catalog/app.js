@@ -255,6 +255,16 @@ function renderGenerationResults(images) {
   const root = document.querySelector("#generationResults"); root.replaceChildren();
   images.forEach((source, index) => { const item = document.createElement("figure"); const image = document.createElement("img"); image.src = source; image.alt = `AI-концепт ${index + 1}`; image.tabIndex = 0; image.title = "Открыть в полном размере"; image.addEventListener("click", () => openGenerationImage(source, index)); image.addEventListener("keydown", event => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); openGenerationImage(source, index); } }); const download = document.createElement("a"); download.href = source; download.download = `nailmood-ai-idea-${index + 1}.png`; download.textContent = "Скачать"; download.addEventListener("click", event => downloadGeneratedImage(event, source, index)); item.append(image, download); root.append(item); });
 }
+// Фоновая генерация: после запуска (202) кнопка остаётся заблокированной, пока
+// не закрыт диалог — вторую параллельную запускать нельзя (single-flight на
+// воркере всё равно откажет, но UI честнее). Закрытие раздела сбрасывает форму.
+function resetGenerationForm() {
+  const submit = document.querySelector("#generationSubmit");
+  const status = document.querySelector("#generationStatus");
+  submit.disabled = false;
+  status.textContent = "";
+  document.querySelector("#generationFileStatus").textContent = "";
+}
 async function runGeneration(event) {
   event.preventDefault();
   const status = document.querySelector("#generationStatus"); const submit = document.querySelector("#generationSubmit");
@@ -262,11 +272,13 @@ async function runGeneration(event) {
     if (!state.authenticated) throw new Error("Открой сайт кнопкой «🌐 Открыть сайт» в боте");
     const files = [...document.querySelector("#generationFiles").files];
     if (!files.length || files.length > 6) throw new Error("Выбери от одного до шести фото");
-    submit.disabled = true; status.textContent = "⏳ В процессе… AI создаёт 3 идеи. Сайт работает, это не больше пяти минут…";
+    submit.disabled = true; status.textContent = "⏳ Генерация запущена — это не больше пяти минут.";
     const references = await Promise.all(files.map(fileToDataUrl));
-    const result = await api("/me/generations", { method: "POST", body: JSON.stringify({ references, preferences: document.querySelector("#generationPreferences").value }) });
-    renderGenerationResults(result.images); status.textContent = "Готово. Скачай идеи, чтобы не потерять их после закрытия страницы.";
-  } catch (error) { status.textContent = error.message; } finally { submit.disabled = false; }
+    await api("/me/generations", { method: "POST", body: JSON.stringify({ references, preferences: document.querySelector("#generationPreferences").value }) });
+    // Фоновая генерация: результат приходит сообщением от бота в Telegram.
+    document.querySelector("#generationResults").replaceChildren();
+    status.textContent = "✨ Генерация запущена. Можешь закрыть этот раздел или выйти из приложения — бот пришлёт 3 идеи сообщением в Telegram (до 5 минут).";
+  } catch (error) { status.textContent = error.message; submit.disabled = false; }
 }
 
 async function loadCatalogs() {
@@ -297,7 +309,7 @@ document.querySelector("#clearFilters").addEventListener("click", clearFilters);
 function showGenerationAccessError() {
   window.alert("На вашем аккаунте нет активного пакета или подписки для генерации идей. Оформите пакет или подписку в разделе «Пакеты и подписки».");
 }
-document.querySelector("#generationToggle").addEventListener("click", () => { const dialog = document.querySelector("#generationDialog"); if (state.generationAccess) { dialog.showModal(); dialog.classList.remove("generation-dialog-enter"); requestAnimationFrame(() => dialog.classList.add("generation-dialog-enter")); } else document.querySelector("#plansDialog").showModal(); }); document.querySelector("#closeGeneration").addEventListener("click", () => document.querySelector("#generationDialog").close()); document.querySelector("#closeGenerationImage").addEventListener("click", () => document.querySelector("#generationImageDialog").close()); document.querySelector("#generationFiles").addEventListener("change", event => { const files = [...event.target.files]; document.querySelector("#generationFileStatus").textContent = files.length ? `Выбрано: ${files.length}/6` : ""; }); document.querySelector("#generationForm").addEventListener("submit", runGeneration);
+document.querySelector("#generationToggle").addEventListener("click", () => { const dialog = document.querySelector("#generationDialog"); if (state.generationAccess) { dialog.showModal(); dialog.classList.remove("generation-dialog-enter"); requestAnimationFrame(() => dialog.classList.add("generation-dialog-enter")); } else document.querySelector("#plansDialog").showModal(); }); document.querySelector("#closeGeneration").addEventListener("click", () => { document.querySelector("#generationDialog").close(); resetGenerationForm(); }); document.querySelector("#closeGenerationImage").addEventListener("click", () => document.querySelector("#generationImageDialog").close()); document.querySelector("#generationFiles").addEventListener("change", event => { const files = [...event.target.files]; document.querySelector("#generationFileStatus").textContent = files.length ? `Выбрано: ${files.length}/6` : ""; }); document.querySelector("#generationForm").addEventListener("submit", runGeneration);
 document.querySelector("#closePlans").addEventListener("click", () => document.querySelector("#plansDialog").close()); document.querySelectorAll(".plan-select").forEach(button => button.addEventListener("click", async () => { const status = document.querySelector("#planStatus"); if (button.dataset.plan === "trial") { try { const trial = await api("/me/trial", { method: "POST" }); status.textContent = `Пробный пакет активирован: осталось ${trial.generations_remaining} из 2 генераций.`; await loadAccount(); } catch (error) { status.textContent = state.authenticated ? "Пробный пакет уже был использован." : "Открой сайт через Telegram, чтобы получить пробный пакет."; } return; } try { button.disabled = true; status.textContent = "Переходим к безопасной оплате..."; const payment = await api("/payments", { method: "POST", body: JSON.stringify({ productId: button.dataset.plan }) }); const tg = getTelegram(); if (tg?.openLink) tg.openLink(payment.paymentUrl, { try_instant_view: false }); else window.location.assign(payment.paymentUrl); } catch (error) { status.textContent = error.message; button.disabled = false; } }));
 
 const dialogFavButton = document.querySelector("#dialogFavorite");

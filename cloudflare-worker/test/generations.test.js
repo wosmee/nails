@@ -106,9 +106,9 @@ describe("website generations", () => {
       headers: { "content-type": "application/json", "X-Telegram-Init-Data": signedInitData(42, "telegram-token") },
       body: JSON.stringify({ references: [{ ...validReference() }] }),
     });
-    const response = await worker.fetch(request, { DB: db, TELEGRAM_BOT_TOKEN: "telegram-token", AI_API_KEY: "vision-key ", AI_BASE_URL: "https://api.example/v1", AI_MODEL: "vision", IMAGE_AI_API_KEY: "image-key ", IMAGE_AI_BASE_URL: "https://api.example/v1", IMAGE_AI_MODEL: "image", FETCH: fetcher });
+    const response = await worker.fetch(request, { DB: db, TELEGRAM_BOT_TOKEN: "telegram-token", TG_API_ROOT: "https://api.example/tgmock", AI_API_KEY: "vision-key ", AI_BASE_URL: "https://api.example/v1", AI_MODEL: "vision", IMAGE_AI_API_KEY: "image-key ", IMAGE_AI_BASE_URL: "https://api.example/v1", IMAGE_AI_MODEL: "image", FETCH: fetcher });
 
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(202);
   });
 
   it("downloads the image when the provider answers with a URL instead of base64", async () => {
@@ -121,7 +121,13 @@ describe("website generations", () => {
     const pixels = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]);
     const imageCalls = [];
     const events = [];
+    const telegramCalls = [];
     const fetcher = async (url, options) => {
+      if (String(url).includes("/bottelegram-token/")) {
+        // Доставка ботом: sendPhoto (multipart) + финальный sendMessage.
+        telegramCalls.push(new URL(String(url)).pathname);
+        return Response.json({ ok: true, result: { message_id: 1 } });
+      }
       if (String(url).endsWith("/chat/completions")) {
         const body = JSON.parse(options.body);
         if (body.model === "image") {
@@ -143,13 +149,15 @@ describe("website generations", () => {
       body: JSON.stringify({ references: [{ ...validReference() }] }),
     });
 
-    const response = await worker.fetch(request, { DB: db, TELEGRAM_BOT_TOKEN: "telegram-token", AI_API_KEY: "vision-key", AI_BASE_URL: "https://api.example/v1", AI_MODEL: "vision", IMAGE_AI_API_KEY: "image-key", IMAGE_AI_BASE_URL: "https://api.example/v1", IMAGE_AI_MODEL: "image", FETCH: fetcher });
+    const response = await worker.fetch(request, { DB: db, TELEGRAM_BOT_TOKEN: "telegram-token", TG_API_ROOT: "https://api.example/tgmock", AI_API_KEY: "vision-key", AI_BASE_URL: "https://api.example/v1", AI_MODEL: "vision", IMAGE_AI_API_KEY: "image-key", IMAGE_AI_BASE_URL: "https://api.example/v1", IMAGE_AI_MODEL: "image", FETCH: fetcher });
 
-    expect(response.status).toBe(200);
-    const body = await response.json();
-    expect(body.images).toHaveLength(3);
-    expect(body.images[0]).toBe(`data:image/png;base64,${Buffer.from(pixels).toString("base64")}`);
+    expect(response.status).toBe(202);
+    await expect(response.json()).resolves.toMatchObject({ queued: true });
+    // Картинки скачиваются тем же фетчером (tokify-формат) и доставляются ботом:
+    // 3 sendPhoto + 1 финальное сообщение в Telegram.
     expect(imageCalls).toHaveLength(3);
+    expect(telegramCalls.filter(path => path.endsWith("/sendPhoto"))).toHaveLength(3);
+    expect(telegramCalls.some(path => path.endsWith("/sendMessage"))).toBe(true);
     expect(imageCalls.every(call => call.url === "https://api.example/v1/chat/completions")).toBe(true);
     expect(imageCalls.every(call => call.key === "Bearer image-key")).toBe(true);
     // tokify не имеет /images/generations и параметров n/size — запрос это chat/completions без них.
@@ -169,6 +177,7 @@ describe("website generations", () => {
     });
     const seen = [];
     const fetcher = async (url, options) => {
+      if (String(url).includes("/bottelegram-token/")) return Response.json({ ok: true, result: { message_id: 1 } });
       if (String(url).endsWith("/chat/completions")) {
         const body = JSON.parse(options.body);
         if (body.model === "image") {
@@ -185,9 +194,9 @@ describe("website generations", () => {
       body: JSON.stringify({ references: [{ ...validReference() }] }),
     });
 
-    const response = await worker.fetch(request, { DB: db, TELEGRAM_BOT_TOKEN: "telegram-token", AI_API_KEY: "vision-key", AI_BASE_URL: "https://api.example/v1", AI_MODEL: "vision", IMAGE_AI_API_KEY: "image-key", IMAGE_AI_BASE_URL: "https://api.example/v1", IMAGE_AI_MODEL: "image", IMAGE_AI_API_KEY_2: "second-key", IMAGE_AI_BASE_URL_2: "https://second.example/v1", IMAGE_AI_MODEL_2: "image-2", FETCH: fetcher });
+    const response = await worker.fetch(request, { DB: db, TELEGRAM_BOT_TOKEN: "telegram-token", TG_API_ROOT: "https://api.example/tgmock", AI_API_KEY: "vision-key", AI_BASE_URL: "https://api.example/v1", AI_MODEL: "vision", IMAGE_AI_API_KEY: "image-key", IMAGE_AI_BASE_URL: "https://api.example/v1", IMAGE_AI_MODEL: "image", IMAGE_AI_API_KEY_2: "second-key", IMAGE_AI_BASE_URL_2: "https://second.example/v1", IMAGE_AI_MODEL_2: "image-2", FETCH: fetcher });
 
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(202);
     expect(seen).toHaveLength(3);
     // Замороженные *_2 переменные игнорируются: все три запроса — на один шлюз одним ключом.
     expect(seen.every(entry => entry.url === "https://api.example/v1/chat/completions")).toBe(true);
@@ -205,6 +214,7 @@ describe("website generations", () => {
     const pixels = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]);
     let downloadAttempts = 0;
     const fetcher = async (url, options) => {
+      if (String(url).includes("/bottelegram-token/")) return Response.json({ ok: true, result: { message_id: 1 } });
       if (String(url).endsWith("/chat/completions")) {
         const body = JSON.parse(options.body);
         if (body.model === "image") return Response.json({ choices: [{ message: { content: "Готово:\n\n![image](https://cdn.example/generated.png)" } }] });
@@ -222,12 +232,9 @@ describe("website generations", () => {
       body: JSON.stringify({ references: [{ ...validReference() }] }),
     });
 
-    const response = await worker.fetch(request, { DB: db, TELEGRAM_BOT_TOKEN: "telegram-token", AI_API_KEY: "vision-key", AI_BASE_URL: "https://api.example/v1", AI_MODEL: "vision", IMAGE_AI_API_KEY: "image-key", IMAGE_AI_BASE_URL: "https://api.example/v1", IMAGE_AI_MODEL: "image", FETCH: fetcher });
+    const response = await worker.fetch(request, { DB: db, TELEGRAM_BOT_TOKEN: "telegram-token", TG_API_ROOT: "https://api.example/tgmock", AI_API_KEY: "vision-key", AI_BASE_URL: "https://api.example/v1", AI_MODEL: "vision", IMAGE_AI_API_KEY: "image-key", IMAGE_AI_BASE_URL: "https://api.example/v1", IMAGE_AI_MODEL: "image", FETCH: fetcher });
 
-    expect(response.status).toBe(200);
-    const body = await response.json();
-    expect(body.images).toHaveLength(3);
-    expect(body.images[0]).toBe(`data:image/png;base64,${Buffer.from(pixels).toString("base64")}`);
+    expect(response.status).toBe(202);
     expect(downloadAttempts).toBe(4);
   });
 
@@ -240,6 +247,7 @@ describe("website generations", () => {
     });
     let visionAttempts = 0;
     const fetcher = async (_url, options) => {
+      if (String(_url).includes("/bottelegram-token/")) return Response.json({ ok: true, result: { message_id: 1 } });
       if (options.body?.includes('"model":"vision"')) {
         visionAttempts += 1;
         return visionAttempts === 1 ? new Response("gateway timeout", { status: 504 }) : Response.json({ choices: [{ message: { content: "молочная палитра" } }] });
@@ -252,9 +260,9 @@ describe("website generations", () => {
       body: JSON.stringify({ references: [{ ...validReference() }] }),
     });
 
-    const response = await worker.fetch(request, { DB: db, TELEGRAM_BOT_TOKEN: "telegram-token", AI_API_KEY: "vision-key", AI_BASE_URL: "https://api.example/v1", AI_MODEL: "vision", IMAGE_AI_API_KEY: "image-key", IMAGE_AI_BASE_URL: "https://api.example/v1", IMAGE_AI_MODEL: "image", FETCH: fetcher });
+    const response = await worker.fetch(request, { DB: db, TELEGRAM_BOT_TOKEN: "telegram-token", TG_API_ROOT: "https://api.example/tgmock", AI_API_KEY: "vision-key", AI_BASE_URL: "https://api.example/v1", AI_MODEL: "vision", IMAGE_AI_API_KEY: "image-key", IMAGE_AI_BASE_URL: "https://api.example/v1", IMAGE_AI_MODEL: "image", FETCH: fetcher });
 
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(202);
     expect(visionAttempts).toBe(2);
   });
 
@@ -267,6 +275,7 @@ describe("website generations", () => {
     });
     let visionAttempts = 0;
     const fetcher = async (_url, options) => {
+      if (String(_url).includes("/bottelegram-token/")) return Response.json({ ok: true, result: { message_id: 1 } });
       if (options.body?.includes('"model":"vision"')) {
         visionAttempts += 1;
         if (visionAttempts === 1) throw new TypeError("network connection lost");
@@ -280,9 +289,9 @@ describe("website generations", () => {
       body: JSON.stringify({ references: [{ ...validReference() }] }),
     });
 
-    const response = await worker.fetch(request, { DB: db, TELEGRAM_BOT_TOKEN: "telegram-token", AI_API_KEY: "vision-key", AI_BASE_URL: "https://api.example/v1", AI_MODEL: "vision", IMAGE_AI_API_KEY: "image-key", IMAGE_AI_BASE_URL: "https://api.example/v1", IMAGE_AI_MODEL: "image", FETCH: fetcher });
+    const response = await worker.fetch(request, { DB: db, TELEGRAM_BOT_TOKEN: "telegram-token", TG_API_ROOT: "https://api.example/tgmock", AI_API_KEY: "vision-key", AI_BASE_URL: "https://api.example/v1", AI_MODEL: "vision", IMAGE_AI_API_KEY: "image-key", IMAGE_AI_BASE_URL: "https://api.example/v1", IMAGE_AI_MODEL: "image", FETCH: fetcher });
 
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(202);
     expect(visionAttempts).toBe(2);
   });
 
@@ -315,7 +324,7 @@ describe("website generations", () => {
     await reportCriticalEvent(db, { ADMIN_TELEGRAM_USER_ID: "42", OWNER_ALERT_BOT_TOKEN: "owner-bot", FETCH: () => { throw new Error("must not notify"); } }, "generation_failure");
   });
 
-  it("returns three transient images for an authenticated generation", async () => {
+  it("delivers three images through the bot for an authenticated generation", async () => {
     const db = dbMock();
     db.prepare = (sql) => ({
       bind(...args) { db.calls.push({ sql, args }); return this; },
@@ -325,7 +334,20 @@ describe("website generations", () => {
       },
       async run() { return String(sql).startsWith("UPDATE entitlements") ? { success: true, meta: { changes: 1 } } : { success: true }; },
     });
+    const telegramSent = [];
     const fetcher = async (url, options) => {
+      if (String(url).includes("/bottelegram-token/")) {
+        // sendPhoto приходит multipart'ом — проверяем chat_id и число фото.
+        if (String(url).endsWith("/sendPhoto")) {
+          const text = await new Response(options.body).text();
+          if (text.includes("name=\"chat_id\"")) {
+            telegramSent.push({ method: "sendPhoto", hasPhoto: text.includes("filename=") });
+          }
+        } else if (String(url).endsWith("/sendMessage")) {
+          telegramSent.push({ method: "sendMessage", body: JSON.parse(options.body) });
+        }
+        return Response.json({ ok: true, result: { message_id: 1 } });
+      }
       if (options.body?.includes('"model":"vision"')) return Response.json({ choices: [{ message: { content: "молочная палитра, тонкий блеск" } }] });
       if (String(url).endsWith("/generated.png")) return new Response(Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]), { status: 200 });
       return Response.json({ choices: [{ message: { content: "Готово:\n\n![image](https://cdn.example/generated.png)" } }] });
@@ -335,12 +357,18 @@ describe("website generations", () => {
       headers: { "content-type": "application/json", "X-Telegram-Init-Data": signedInitData(42, "telegram-token") },
       body: JSON.stringify({ references: [{ ...validReference() }], preferences: "миндаль" }),
     });
-    const response = await worker.fetch(request, { DB: db, TELEGRAM_BOT_TOKEN: "telegram-token", AI_API_KEY: "vision-key", AI_BASE_URL: "https://api.example/v1", AI_MODEL: "vision", IMAGE_AI_API_KEY: "image-key", IMAGE_AI_BASE_URL: "https://api.example/v1", IMAGE_AI_MODEL: "image", FETCH: fetcher });
+    const response = await worker.fetch(request, { DB: db, TELEGRAM_BOT_TOKEN: "telegram-token", TG_API_ROOT: "https://api.example/tgmock", AI_API_KEY: "vision-key", AI_BASE_URL: "https://api.example/v1", AI_MODEL: "vision", IMAGE_AI_API_KEY: "image-key", IMAGE_AI_BASE_URL: "https://api.example/v1", IMAGE_AI_MODEL: "image", FETCH: fetcher });
 
-    expect(response.status).toBe(200);
-    // Картинки идут по ссылке (tokify-формат) и скачиваются тем же фетчером.
-    await expect(response.json()).resolves.toMatchObject({ images: ["data:image/png;base64,iVBORw0KGgoBAgME", "data:image/png;base64,iVBORw0KGgoBAgME", "data:image/png;base64,iVBORw0KGgoBAgME"] });
+    expect(response.status).toBe(202);
+    await expect(response.json()).resolves.toMatchObject({ queued: true });
+    // Картинки скачиваются по ссылке (tokify-формат) и доставляются ботом:
+    // 3 фото + финальное сообщение в чат юзера.
+    expect(telegramSent.filter(c => c.method === "sendPhoto" && c.hasPhoto)).toHaveLength(3);
+    const finalMessage = telegramSent.find(c => c.method === "sendMessage");
+    expect(finalMessage.body.chat_id).toBe("42");
+    expect(finalMessage.body.text).toContain("Готово: 3 AI-концепта");
     expect(db.calls.some(call => String(call.sql).includes("status='succeeded'"))).toBe(true);
+    expect(db.calls.some(call => String(call.sql).includes("UPDATE generations SET delivered=1"))).toBe(true);
   });
 
   it("refills a subscription's daily allowance before reserving a generation", async () => {

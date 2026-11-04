@@ -267,6 +267,82 @@ function clientIp(request) {
   return request.headers.get("CF-Connecting-IP") || "unknown";
 }
 
+// Фоновая веб-генерация (04.11.2026): POST /me/generations отвечает 202 сразу,
+// а картинки генерятся в waitUntil и доставляются в Telegram основным ботом
+// (как notifyReviewBot из bot-main.js: fetch к Bot API, multipart для фото).
+// Пользователь мини-аппа может закрыть раздел сразу после запуска — результат
+// придёт сообщением бота, а не HTTP-ответом, который умрёт вместе с вкладкой.
+export async function deliverGenerationToTelegram(env, telegramId, images) {
+  const token = String(env.TELEGRAM_BOT_TOKEN || "").trim();
+  if (!token) throw new Error("main bot token is not configured");
+  const fetcher = env.FETCH || fetch;
+  const apiRoot = String(env.TG_API_ROOT || "https://api.telegram.org");
+  for (let index = 0; index < images.length; index += 1) {
+    const dataUrl = String(images[index] || "");
+    const match = /^data:image\/(png|jpe?g|webp);base64,(.*)$/s.exec(dataUrl);
+    if (!match) throw new Error("generated image is not a data URL");
+    const binary = atob(match[2]);
+    const bytes = Uint8Array.from(binary, char => char.charCodeAt(0));
+    const form = new FormData();
+    form.set("chat_id", String(telegramId));
+    form.set("photo", new Blob([bytes], { type: `image/${match[1] === "jpeg" ? "jpeg" : match[1]}` }), `nailmood-ai-idea-${index + 1}.png`);
+    form.set("caption", `✨ AI-концепт ${index + 1}/${images.length}`);
+    const response = await fetcher(`${apiRoot}/bot${token}/sendPhoto`, { method: "POST", body: form });
+    if (!response.ok) throw new Error(`sendPhoto failed: ${response.status}`);
+  }
+  const finalText = "Готово: 3 AI-концепта по твоему запросу из сайта. Это идеи для вдохновения — мастер может адаптировать их под реальную технику.";
+  const response = await fetcher(`${apiRoot}/bot${token}/sendMessage`, {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ chat_id: String(telegramId), text: finalText }),
+  });
+  if (!response.ok) throw new Error(`sendMessage failed: ${response.status}`);
+}
+
+export async function runWebsiteGenerationBackground(env, { generation, user, references, preferences }) {
+  try {
+    const images = await generateImages(env, references, preferences);
+    await env.DB.prepare("UPDATE generations SET status='succeeded',completed_at=datetime('now') WHERE id=? AND status IN ('queued','running')").bind(generation.id).run();
+    await trackAnalyticsEvent(env.DB, user.id, "generation_succeeded");
+    try {
+      await deliverGenerationToTelegram(env, user.telegram_id, images);
+      await env.DB.prepare("UPDATE generations SET delivered=1 WHERE id=?").bind(generation.id).run();
+    } catch (deliveryError) {
+      // Картинки сгенерированы и кредит уже потрачен честно — провал доставки
+      // (юзер заблокировал бота и т.п.) не откатывает генерацию, но помечает
+      // строку недоставленной для крона и сообщаем юзеру, где искать результат.
+      console.error("website generation delivery failed", deliveryError?.message || deliveryError);
+      try {
+        const token = String(env.TELEGRAM_BOT_TOKEN || "").trim();
+        if (token) {
+          const fetcher = env.FETCH || fetch;
+          const apiRoot = String(env.TG_API_ROOT || "https://api.telegram.org");
+          await fetcher(`${apiRoot}/bot${token}/sendMessage`, {
+            method: "POST", headers: { "content-type": "application/json" },
+            body: JSON.stringify({ chat_id: String(user.telegram_id), text: "Генерация готова, но не получилось прислать фото в чат. Напиши в поддержку — поможем получить идеи." }),
+          });
+        }
+      } catch (notifyError) { console.error("delivery failure notice failed", notifyError?.message || notifyError); }
+    }
+  } catch (error) {
+    console.error("website generation failed", error?.message || error);
+    await refundGeneration(env.DB, generation);
+    try { await reportCriticalEvent(env.DB, env, "generation_failure"); } catch (alertError) { console.error("critical alert failed", alertError?.message || alertError); }
+    // Мини-апп уже обещал «бот пришлёт» — провал тоже должен прийти ботом,
+    // иначе юзер ждёт до таймаута молчания.
+    try {
+      const token = String(env.TELEGRAM_BOT_TOKEN || "").trim();
+      if (token) {
+        const fetcher = env.FETCH || fetch;
+        const apiRoot = String(env.TG_API_ROOT || "https://api.telegram.org");
+        await fetcher(`${apiRoot}/bot${token}/sendMessage`, {
+          method: "POST", headers: { "content-type": "application/json" },
+          body: JSON.stringify({ chat_id: String(user.telegram_id), text: "⚠️ Генерация не удалась. Списанная генерация возвращена — попробуй ещё раз из мини-приложения." }),
+        });
+      }
+    } catch (notifyError) { console.error("generation failure notice failed", notifyError?.message || notifyError); }
+  }
+}
+
 const rateLimitSubjects = (request, user) => [`user:${user.telegram_id}`, `ip:${clientIp(request)}`];
 
 export { reportCriticalEvent, CRITICAL_ALERTS } from "./alerts.js";
@@ -679,23 +755,31 @@ export default {
       if (!await enforceRateLimit(env.DB, "generation", `user:${user.telegram_id}`, 1, 60)) return json({ error: "Слишком много попыток. Попробуйте позже." }, 429, request);
       if (!await enforceRateLimit(env.DB, "generation", `ip:${clientIp(request)}`, 10, 3600)) return json({ error: "Слишком много попыток. Попробуйте позже." }, 429, request);
       let generation;
+      let references;
+      let preferences;
       try {
-        const { ok: bodyOk, data: { references, preferences } = {} } = await safeJson(request);
+        const { ok: bodyOk, data: { references: parsedReferences, preferences: parsedPreferences } = {} } = await safeJson(request);
         if (!bodyOk) return json({ error: "bad request" }, 400, request);
-        const running = await env.DB.prepare("SELECT COUNT(*) AS count FROM generations WHERE user_id=? AND status='running'").bind(user.id).first();
+        // Single-flight учитывает и running, и queued: фоновая веб-генерация
+        // живёт в queued всё время выполнения в waitUntil.
+        const running = await env.DB.prepare("SELECT COUNT(*) AS count FROM generations WHERE user_id=? AND status IN ('running','queued')").bind(user.id).first();
         if ((running?.count || 0) >= 1) return json({ error: "Предыдущая генерация ещё выполняется." }, 429, request);
         await trackAnalyticsEvent(env.DB, user.id, "generation_started");
-        generation = await generationRequest(env.DB, user, references);
-        const images = await generateImages(env, references, preferences);
-        await env.DB.prepare("UPDATE generations SET status='succeeded',completed_at=datetime('now') WHERE id=?").bind(generation.id).run();
-        await trackAnalyticsEvent(env.DB, user.id, "generation_succeeded");
-        return json({ id: generation.id, images }, 200, request);
+        generation = await generationRequest(env.DB, user, parsedReferences);
+        references = parsedReferences;
+        preferences = typeof parsedPreferences === "string" ? parsedPreferences : "";
       } catch (error) {
         console.error("website generation failed", error?.message || error);
         if (generation) await refundGeneration(env.DB, generation);
         try { await reportCriticalEvent(env.DB, env, "generation_failure"); } catch (alertError) { console.error("critical alert failed", alertError?.message || alertError); }
         return json({ error: "Не удалось создать идеи." }, 502, request);
       }
+      // Генерация уходит в фон (паттерн бот-пути runGenerationBackground):
+      // мини-апп получает ответ сразу, картинки доставляет бот в Telegram.
+      const task = runWebsiteGenerationBackground(env, { generation, user, references, preferences });
+      if (executionCtx?.waitUntil) executionCtx.waitUntil(task);
+      else await task;
+      return json({ id: generation.id, queued: true }, 202, request);
     }
     if (request.method === "POST" && url.pathname === "/payments") {
       if (!user) return json({ error: "unauthorized" }, 401, request);

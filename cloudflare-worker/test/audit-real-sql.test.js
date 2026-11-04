@@ -120,9 +120,12 @@ describe("F-005 double refund returns the credit exactly once", () => {
     // refundGeneration is now changes()-gated like the route: if the gate ever
     // misfires on real SQL, the site refund would silently stop returning the
     // reserved credit. Proven here through the failing /me/generations path.
+    // 04.11.2026: генерация фоновая — провал провайдера ловит фоновая задача
+    // (worker.fetch без executionCtx.waitUntil догоняет её синхронно).
     const db = createDb();
     const userId = randomUUID();
     const entitlementId = randomUUID();
+    const failureNotices = [];
     await db.prepare("INSERT INTO users (id,telegram_id,role) VALUES (?,?,?)").bind(userId, "42", "user").run();
     await db.prepare("INSERT INTO entitlements (id,user_id,product_type,product_name,generations_total,generations_remaining,expires_at,source) VALUES (?,?,?,?,?,1,datetime('now','+3 days'),'yookassa')")
       .bind(entitlementId, userId, "package", "Старт", 5).run();
@@ -132,17 +135,38 @@ describe("F-005 double refund returns the credit exactly once", () => {
       headers: { "content-type": "application/json", "CF-Connecting-IP": "203.0.113.7", "X-Telegram-Init-Data": signedInitData(42) },
       body: JSON.stringify({ references: [validPngReference()] }),
     }), {
-      DB: db, TELEGRAM_BOT_TOKEN: "telegram-token",
+      DB: db, TELEGRAM_BOT_TOKEN: "telegram-token", TG_API_ROOT: "https://tg.example",
       AI_API_KEY: "k", AI_BASE_URL: "https://ai.example", AI_MODEL: "vision",
       IMAGE_AI_API_KEY: "k", IMAGE_AI_BASE_URL: "https://ai.example", IMAGE_AI_MODEL: "image",
-      FETCH: async () => new Response("provider down", { status: 400 }),
+      FETCH: async (url) => {
+        if (String(url).includes("/bottelegram-token/")) {
+          failureNotices.push(String(url));
+          return Response.json({ ok: true, result: { message_id: 1 } });
+        }
+        return new Response("provider down", { status: 400 });
+      },
     });
 
-    expect(response.status).toBe(502);
+    expect(response.status).toBe(202);
     const entitlement = await db.prepare("SELECT generations_remaining FROM entitlements WHERE id=?").bind(entitlementId).first();
     expect(entitlement.generations_remaining).toBe(1);
     const generation = await db.prepare("SELECT status FROM generations WHERE user_id=?").bind(userId).first();
     expect(generation.status).toBe("failed");
+    // Мини-апп обещал «бот пришлёт» — уведомление о провале тоже уходит ботом.
+    expect(failureNotices.some(url => url.endsWith("/sendMessage"))).toBe(true);
+  });
+
+  it("migration 0022 adds delivered to generations without losing rows", async () => {
+    const db = createDb();
+    const userId = randomUUID();
+    const entitlementId = randomUUID();
+    await db.prepare("INSERT INTO users (id,telegram_id,role) VALUES (?,?,?)").bind(userId, "42", "user").run();
+    await db.prepare("INSERT INTO entitlements (id,user_id,product_type,product_name,generations_total,generations_remaining,expires_at,source) VALUES (?,?,?,?,?,1,datetime('now','+3 days'),'yookassa')")
+      .bind(entitlementId, userId, "package", "Старт", 5).run();
+    await db.prepare("INSERT INTO generations (id,user_id,entitlement_id,status) VALUES (?,?,?,'succeeded')")
+      .bind("gen-legacy", userId, entitlementId).run();
+    const row = await db.prepare("SELECT delivered FROM generations WHERE id='gen-legacy'").first();
+    expect(row.delivered).toBe(0);
   });
 });
 

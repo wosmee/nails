@@ -135,8 +135,11 @@ describe("write endpoint rate limits and quotas", () => {
     expect(payLimits.map(call => call.batch[0].boundArgs.at(-1)).sort()).toEqual([3, 30]);
   });
 
-  it("rejects a second concurrent running generation with its own message", async () => {
-    const db = dbMock({ firstBySql: (sql) => String(sql).includes("status='running'") ? { count: 1 } : undefined });
+  it("rejects a second concurrent queued generation with its own message", async () => {
+    // Фоновая веб-генерация живёт в 'queued' всё время waitUntil — single-flight
+    // обязан учитывать оба статуса (04.11.2026), иначе параллельные запуски
+    // списывали бы два кредита сразу.
+    const db = dbMock({ firstBySql: (sql) => String(sql).includes("status IN ('running','queued')") ? { count: 1 } : undefined });
     const png = Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 2, 0, 0, 0, 3]);
     const reference = { type: "image/png", dataUrl: `data:image/png;base64,${Buffer.from(png).toString("base64")}` };
     const response = await worker.fetch(post("/me/generations", { references: [reference] }), env(db));
