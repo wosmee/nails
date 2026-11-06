@@ -101,14 +101,9 @@ def deploy_all(
     web_catalog = root / "web-catalog"
     outputs = []
     if not skip_tests:
-        outputs.append(
-            _run_gate(
-                runner,
-                [str(python), "-m", "unittest", "discover", "-s", "tests"],
-                root,
-                "python-тесты (unittest discover)",
-            )
-        )
+        # С фазы 7 (06.11.2026) python-гейт убран: боты переехали на CF (webhook-воркер),
+        # app/ и unittest-набор удаляются вместе с Python-контуром. Живой гейт проекта —
+        # vitest + tsc воркера; витрина/админка покрыты vitest и проверками deploy_all.
         outputs.append(
             _run_gate(
                 runner,

@@ -11,9 +11,10 @@ __pycache__/
 photos/*
 !photos/.gitkeep
 outputs/
-# Сгенерированный каталог витрины собирается из data/nails.db (build_catalog.py),
-# в git хранятся только исходники (index.html, app.js, styles.css, юрдоки).
-web-catalog/dist/images/
+# Витрина: исходники (index.html, app.js, styles.css, юрдоки) и ГОТОВЫЕ webp-картинки
+# каталога. С фазы 7 миграции на Cloudflare (06.11.2026) images/ лежат в git: рендер webp
+# шёл из data/nails.db через PIL, а Python-контур удаляется. Данные карточек витрина берёт
+# из D1 через API (GET /catalog), статический catalog.json не собирается (F2-024).
 web-catalog/dist/catalog.json
 # Local Python environments and generated runtime data
 .venv/

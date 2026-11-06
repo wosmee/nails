@@ -22,7 +22,6 @@ class DeployAllOrderTests(unittest.TestCase):
             calls = [call.args[0] for call in runner.call_args_list]
             python = str(tmp_path / ".venv311" / "Scripts" / "python.exe")
             expected = [
-                [python, "-m", "unittest", "discover", "-s", "tests"],
                 ["node", "node_modules/vitest/vitest.mjs", "run"],
                 ["node", "node_modules/typescript/bin/tsc", "--noEmit"],
                 [python, "web-catalog/build_catalog.py"],
@@ -41,14 +40,13 @@ class DeployAllOrderTests(unittest.TestCase):
                 ],
             ]
             if os.name == "nt":
+                expected[3][0] = "npx.cmd"
                 expected[4][0] = "npx.cmd"
                 expected[5][0] = "npx.cmd"
-                expected[6][0] = "npx.cmd"
             self.assertEqual(calls, expected)
             self.assertEqual(
                 [call.kwargs["cwd"] for call in runner.call_args_list],
                 [
-                    tmp_path,
                     tmp_path / "cloudflare-worker",
                     tmp_path / "cloudflare-worker",
                     tmp_path,
@@ -58,7 +56,7 @@ class DeployAllOrderTests(unittest.TestCase):
                 ],
             )
 
-    def test_skip_tests_bypasses_both_gates_but_keeps_deploy_order(self):
+    def test_skip_tests_bypasses_gates_but_keeps_deploy_order(self):
         with tempfile.TemporaryDirectory() as directory:
             tmp_path = Path(directory)
             runner = Mock(side_effect=lambda *args, **kwargs: Mock(stdout="ok"))
@@ -76,24 +74,24 @@ class DeployAllOrderTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             tmp_path = Path(directory)
             failure = CalledProcessError(1, ["wrangler"], output="out", stderr="err")
-            runner = Mock(side_effect=[Mock(stdout="ok"), Mock(stdout="ok"), Mock(stdout="typed"), Mock(stdout="built"), failure])
+            runner = Mock(side_effect=[Mock(stdout="ok"), Mock(stdout="typed"), Mock(stdout="built"), failure])
 
             with self.assertRaises(RuntimeError) as raised:
                 deploy_all(tmp_path, runner=runner)
 
             self.assertIn("cloudflare-worker", str(raised.exception))
             self.assertIn("err", str(raised.exception))
-            self.assertEqual(runner.call_count, 5)
+            self.assertEqual(runner.call_count, 4)
 
 
 class GateFailureTests(unittest.TestCase):
-    def test_failed_python_gate_aborts_deploy_with_tail_of_output(self):
+    def test_failed_worker_gate_aborts_deploy_with_tail_of_output(self):
         with tempfile.TemporaryDirectory() as directory:
             tmp_path = Path(directory)
             long_output = "\n".join(f"строка {index}" for index in range(120))
             failure = CalledProcessError(
                 1,
-                ["python", "-m", "unittest"],
+                ["node", "vitest"],
                 output=long_output,
                 stderr="FAILED (failures=2)",
             )
@@ -110,17 +108,17 @@ class GateFailureTests(unittest.TestCase):
             self.assertNotIn("строка 0\n", message)
             self.assertEqual(runner.call_count, 1)
 
-    def test_failed_worker_gate_aborts_before_any_deploy(self):
+    def test_failed_types_gate_aborts_before_any_deploy(self):
         with tempfile.TemporaryDirectory() as directory:
             tmp_path = Path(directory)
-            failure = CalledProcessError(1, ["node", "vitest"], output="", stderr="1 failed")
+            failure = CalledProcessError(1, ["node", "tsc"], output="", stderr="TS2322: bad type")
             runner = Mock(side_effect=[Mock(stdout="ok"), failure])
 
             with self.assertRaises(RuntimeError) as raised:
                 deploy_all(tmp_path, runner=runner)
 
             self.assertIn("Гейт", str(raised.exception))
-            self.assertIn("worker-тесты", str(raised.exception))
+            self.assertIn("worker-типы", str(raised.exception))
             self.assertEqual(runner.call_count, 2)
 
 

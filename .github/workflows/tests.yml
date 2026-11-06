@@ -6,17 +6,6 @@ on:
   pull_request:
 
 jobs:
-  python:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - run: pip install -r requirements.txt
-      # data/nails.db в репозитории нет: зависимые от неё тесты скипаются (skipUnless)
-      - run: python -m unittest discover -s tests -v
-
   worker:
     runs-on: ubuntu-latest
     defaults:
@@ -31,3 +20,15 @@ jobs:
           cache-dependency-path: cloudflare-worker/package-lock.json
       - run: npm ci
       - run: node node_modules/vitest/vitest.mjs run
+      - run: node node_modules/typescript/bin/tsc --noEmit
+
+  catalog:
+    # Витрина: сборка dist и контракт фронтенда. С фазы 7 (06.11.2026) сборка больше
+    # не читает локальный SQLite — картинки каталога лежат в git, данные приходят из D1.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python -m unittest discover -s tests -v
