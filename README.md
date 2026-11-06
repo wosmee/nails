@@ -5,12 +5,11 @@
 **Каталог дизайнов маникюра с AI-подбором: Telegram-боты + витрина + генерация изображений**
 
 [![tests](https://github.com/wosmee/nails/actions/workflows/tests.yml/badge.svg)](https://github.com/wosmee/nails/actions/workflows/tests.yml)
-[![Python](https://img.shields.io/badge/python-3.11-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Cloudflare Workers](https://img.shields.io/badge/Cloudflare-Workers-F38020?logo=cloudflare&logoColor=white)](https://workers.cloudflare.com/)
 [![D1](https://img.shields.io/badge/Cloudflare-D1-222?logo=cloudflare&logoColor=F38020)](https://developers.cloudflare.com/d1/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-4DA35B)](LICENSE)
 
-[Прод-витрина](https://nailmood.pages.dev/) · [Архитектура](docs/deployment/cloud-architecture.md) · [v2026.11.0](https://github.com/wosmee/nails/releases/tag/v2026.11.0)
+[Прод-витрина](https://nailmood.pages.dev/) · [v2026.11.0](https://github.com/wosmee/nails/releases/tag/v2026.11.0)
 
 </div>
 
@@ -26,64 +25,65 @@ NailMood — сервис для мастеров маникюра и их кл�
 
 ## Архитектура
 
+Всё живёт на Cloudflare: один воркер обслуживает и API витрины, и вебхуки четырёх ботов.
+Второго (локального) контура нет — миграция с ПК завершена, фазы 0–7 плана
+`docs/MIGRATION-PLAN-CF.md`.
+
 ```
-┌─────────────┐     ┌──────────────────┐     ┌──────────────────┐
-│  Telegram    │────▶│  nailmood-api     │────▶│  D1  nailmood    │
-│  4 bots      │     │  CF Worker        │     │  (SQLite edge)   │
-└─────────────┘     └────────┬─────────┘     └──────────────────┘
-                             │
-              ┌──────────────┼──────────────┐
-              ▼              ▼              ▼
-      ┌──────────────┐ ┌───────────┐ ┌──────────────┐
-      │ ЮKassa        │ │ AI-провайдер│ │ Workers      │
-      │ (вебхуки)     │ │ (разметка/  │ │ Assets site  │
-      │               │ │  генерация) │ │ + Pages      │
-      └──────────────┘ └───────────┘ └──────────────┘
+Telegram ──webhook──▶ /tg/main /tg/master /tg/support /tg/receipt ─┐
+Браузер  ──────────▶ /catalog /me/* /admin/* /payments /webhooks  ─┴─▶ nailmood-api
+                                                                        (CF Worker)
+                     ┌──────────────┬──────────────┬──────────────┐
+                     ▼              ▼              ▼              ▼
+              ┌────────────┐ ┌───────────┐ ┌────────────┐ ┌──────────────┐
+              │ D1 nailmood│ │ ЮKassa    │ │ AI-провайдер│ │ Workers      │
+              │ (SQLite)   │ │ (вебхуки) │ │ (разметка/  │ │ Assets +     │
+              │            │ │           │ │  генерация) │ │ Pages        │
+              └────────────┘ └───────────┘ └────────────┘ └──────────────┘
 ```
 
 | Слой | Технологии | Что делает |
 |---|---|---|
-| `app/` | Python 3.11, python-telegram-bot | Клиентский бот, ревью-боты, бот чеков; импорт фото и AI-разметка |
-| `cloudflare-worker/` | TypeScript, CF Workers, D1, KV | API витрины, вебхуки ЮKassa, Telegram-вебхуки (cutover фазы 6), выдача доступов |
-| `web-catalog/` | HTML/CSS/JS, Workers Assets + Pages | Публичная витрина: фильтры, карточки, избранное |
+| `cloudflare-worker/` | TypeScript/JS, grammY, CF Workers, D1, KV | API витрины, вебхуки четырёх ботов, вебхуки ЮKassa, AI-разметка и генерация, выдача доступов |
+| `web-catalog/` | HTML/CSS/JS, Workers Assets + Pages | Публичная витрина: фильтры, карточки, избранное, генерация |
 | `admin-webapp/` | HTML/CSS/JS | Админ-панель каталога |
-| `tests/` | unittest (229) | Гейт для Python-слоя |
-| `cloudflare-worker/test/` | vitest | Гейт для воркера |
+| `tests/` | unittest | Гейт сборки витрины и порядка деплоя |
+| `cloudflare-worker/test/` | vitest | Основной гейт воркера |
+
+Картинки каталога (`web-catalog/dist/images/*.webp`) лежат в git: рендер шёл с Python-контура,
+который удалён, а витрина отдаёт их относительным путём `images/<id>.webp`. Данные карточек —
+из D1 через `GET /catalog`.
 
 ## Быстрый старт
 
 ```bash
-# 1. Зависимости
-python -m venv .venv311
-.venv311/Scripts/pip install -r requirements.txt
+# 1. Тесты витрины и деплой-цепочки
+python -m unittest discover -s tests -v
 
-# 2. Токены и секреты — в .env (см. .env.example)
+# 2. Тесты воркера
+cd cloudflare-worker && npm ci && node node_modules/vitest/vitest.mjs run
 
-# 3. Тесты
-.venv311/Scripts/python -m unittest discover -s tests -v
-
-# 4. Локальный запуск ботов (супервизор)
-.venv311/Scripts/python tools/start_four_bots.py
-
-# 5. Деплой публичных слоёв (гейты → сборка → воркер → сайт → Pages)
-.venv311/Scripts/python tools/deploy_all.py
+# 3. Деплой публичных слоёв (гейты → сборка → воркер → сайт → Pages)
+python tools/deploy_all.py
 ```
 
 ## Деплой
 
 Порядок и гейты зашиты в `tools/deploy_all.py`:
 
-1. Гейты: unittest + vitest + `tsc --noEmit`
-2. `build_catalog.py` — сборка витрины
-3. `wrangler deploy` — воркер `nailmood-api` (D1-каталог)
-4. Workers Assets — витрина `nailmood-site`
+1. Гейты: vitest + `tsc --noEmit` воркера
+2. `web-catalog/build_catalog.py` — сборка витрины (статика + проверка картинок)
+3. `wrangler deploy` — воркер `nailmood-api` (D1-каталог, вебхуки ботов)
+4. Workers Assets — витрина-близнец `nailmood-site`
 5. Pages — прод `nailmood.pages.dev` (ветка `main`)
+
+Близнец на Workers Assets оставлен как приёмочный канал: `pages.dev` из агентской среды
+недоступен (DPI), а тот же `dist` на `workers.dev` открывается.
 
 Если сеть к `api.cloudflare.com` деградировала (деплой флапает на первом GET),
 используются инструменты пиннинга из `tools/`:
 
 - `node tools/cf_ip_probe.cjs` — какие адреса `api.cloudflare.com` живы сейчас
-  (DNS отдаёт ~6, живы 0–2, состав плавает ~30 с)
 - `node tools/cf_pin.cjs` — preload для `NODE_OPTIONS`: пиннит `api.cloudflare.com`
   на адрес из env `CF_PIN_IP` внутри процесса wrangler
 - `node tools/cf_deploy_retry.cjs <label> <wrangler-аргументы…>` — деплой с пробой
@@ -94,26 +94,22 @@ python -m venv .venv311
 ## Структура
 
 ```
-app/                 # боты и доменная логика (Python)
-cloudflare-worker/   # API-воркер, миграции D1, тесты vitest
-web-catalog/         # витрина: сборка, wrangler-site.toml (dist/images генерируется, не в git)
+cloudflare-worker/   # API-воркер, боты (grammY), миграции D1, тесты vitest
+web-catalog/         # витрина: сборка, wrangler-site.toml, dist/ (картинки в git)
 admin-webapp/        # админка
-docs/                # архитектура, планы миграции, аудиты
-photos/              # исходники каталога: <материал>/<цвет>/ (не в git)
+docs/                # план миграции, аудиты
 scripts/             # отчёты по разметке, оценка анализатора
-tests/               # unittest-гейты
-tools/               # супервизор ботов, deploy_all.py, пиннинг CF (cf_ip_probe/cf_pin/cf_deploy_retry/probe_retry)
-data/                # локальная SQLite (nails.db, не в git)
+tests/               # unittest-гейты витрины и деплоя
+tools/               # deploy_all.py, пиннинг CF, экспорт/сверка D1
+data/                # локальная SQLite (архив, не в git)
 ```
 
 ## AI-разметка
 
 Фотографии проходят автоматическую разметку (форма/длина/цвет/стиль) через
-vision-модель провайдера. Промпты и пороги — в `app/importer.py` (Python-контур)
-и `src/analyze.js` (воркер). При ошибках лимита/баланса импорт останавливается
-с понятной причиной в `data/ai_alert.txt`.
+vision-модель провайдера. Промпты и пороги — в `cloudflare-worker/src/analyze.js`.
 
-Ключи провайдера — только через переменные окружения, никогда в коде и git.
+Ключи провайдера — только через переменные окружения и секреты воркера, никогда в коде и git.
 
 ## Лицензия
 
