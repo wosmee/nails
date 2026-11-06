@@ -83,7 +83,34 @@ D1 nailmood: +designs +master_requests +bot_support_requests      │
 
 **Фаза 6 — переключение (cutover).** ✅ ВЫПОЛНЕНО 26.10.2026 ~07:40 UTC (решение владельца «переключаем сейчас», приёмки на тест-ботах пройдены). Порядок прогона: (1) новый роут `/tg/teardown` (админ-ключ, mode test/prod, deleteWebhook + getWebhookInfo-подтверждение) — снял вебхуки тестовых ботов: апдейт тест-бота, обработанный прод-токеном, делил бы ключ идемпотентности `tg:<kind>:<update_id>` с продом, коллизия проглотила бы легитимный апдейт (грабля, которой не было в плане); (2) `TG_TEST_MODE="false"` → deploy Version b27e6023; (3) `POST /tg/bootstrap` → mode:"prod", вебхуки четырёх прод-ботов: heplnails_bot→/tg/main, MastHelp_bot→/tg/master, letternails_bot→/tg/support, nailmoodchek_bot→/tg/receipt, pending=0, last_error пусто; (4) синтетическая приёмка 6/6 PASS (без секрета 401, /start фейкового id → user_starts записан, дубль skipped, leftover=0); (5) wrangler tail первого часа. Супервизор на ПК не запускался (боты мертвы с 17.09 — риска 409 polling+webhook не было). Откат: `POST /tg/teardown {mode:"prod"}` + TG_TEST_MODE="true" → deploy; данные не теряются (D1 общая). Итог мониторинга первого часа и живой прогон владельца — ниже в статусе дня.
 
-**Фаза 7 — зачистка.** Удалить app/ (python-боты), tools/start_four_bots.py, render.yaml-сервис ботов, remote_*.py, локальный SQLite в архив. Витрина: уйти с двух деплоев (Pages + Workers Assets) на один. Документация и заметки Obsidian — обновить.
+**Фаза 7 — зачистка.** ✅ ВЫПОЛНЕНО 06.11.2026 (решения владельца получены в тот же день).
+Удалены: `app/remote_billing.py`, `app/remote_favorites.py` (HTTP+HMAC между ботом и API не нужен —
+они в одном воркере), `tools/start_four_bots.py` (супервизор; polling отменён cutover'ом),
+`render.yaml` (Render никогда не подключался), `tools/mark_synced_removed.py` (одноразовая
+применённая миграция), `docs/deployment/{render-supabase,cloud-architecture}.md` (описывали
+отменённый план Render+Supabase). Из 35 unittest-файлов удалены 33 (импортировали `app.*` либо
+тестировали супервизор); остались `test_web_catalog.py` (переписан), `test_deploy_all.py`
+(убрано ожидание python-гейта), `test_admin_webapp.py`. Python-гейт убран из `deploy_all.py`
+и CI (`.github/workflows/tests.yml`) — живой гейт проекта vitest + tsc.
+
+**Найденный и закрытый блокер (в плане его не было).** План считал `app/` и `data/nails.db`
+мусором, но витрина отдаёт картинки ОТНОСИТЕЛЬНЫМ путём `images/<id>.webp`
+(`cloudflare-worker/src/index.js:444`, `bot-main.js:92`), а эти 735 webp собирал
+`build_catalog.py` из SQLite через PIL. Удаление как в плане дало бы 245 карточек с битыми
+картинками на проде. Решение владельца: `web-catalog/dist/images/` снят с .gitignore и
+закоммичен (источник правды), `build_catalog.py` переписан — больше не читает SQLite/PIL,
+копирует статику и падает loudly, если картинок нет (F2-010).
+
+**Снято требование «уйти с двух деплоев на один»** — противоречит решению владельца §6.10:
+близнец `nailmood-site` (Workers Assets) остаётся единственным приёмочным каналом витрины
+из среды агента (`pages.dev` недоступен по DPI, урок §47 глобальных правил). Деплой-цепочка
+из 4 шагов сохраняется.
+
+`app/` целиком и `data/nails.db` пока НЕ удалены — по решению §6.9 они держатся 2 недели после
+cutover (26.10) как страховка отката; перенос в архив на `E:\` — 09.11.2026. Файлы
+`tools/pinterest_loader.py`, `tools/export_sqlite_to_d1.py`, `tools/sync_sqlite_to_d1.py`,
+`scripts/evaluate_analyzer.py` и `requirements.txt` живут до той же даты (зависят от `app/`
+и/или нужны для архивации).
 
 ## 5. Оценка
 
