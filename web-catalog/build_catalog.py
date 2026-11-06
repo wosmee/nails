@@ -77,15 +77,19 @@ def main() -> None:
                 "Publication stopped: cards would reach the site with empty images."
             )
 
-    if out.exists():
-        shutil.rmtree(out)
-    out.mkdir(parents=True)
+    # Чистим ТОЛЬКО пересобираемую статику: images/ в dist — источник правды (в git,
+    # решение фазы 7), и rmtree всего dist удалил бы картинки каталога, которые
+    # больше неоткуда взять (рендер из SQLite удалён вместе с Python-контуром).
+    out.mkdir(parents=True, exist_ok=True)
 
     for name in STATIC_FILES:
         source = SOURCE / name
         if not source.is_file():
             raise SystemExit(f"ERROR: missing site file: {source}")
-        shutil.copy2(source, out / name)
+        target = out / name
+        if target.exists():
+            target.unlink()
+        shutil.copy2(source, target)
 
     # Картинки копируются, только если каталог назначения отличается от источника
     # (дефолт: сборка идёт поверх dist/images, копировать некуда и не нужно).
