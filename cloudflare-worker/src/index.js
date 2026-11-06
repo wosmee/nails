@@ -1064,7 +1064,11 @@ export default {
       env.DB.prepare("UPDATE entitlements SET generations_remaining=generations_remaining+1 WHERE id IN (SELECT entitlement_id FROM generations WHERE status='expired' AND refunded=0 AND entitlement_id IS NOT NULL)"),
       env.DB.prepare("UPDATE generations SET refunded=1 WHERE status='expired' AND refunded=0"),
       // F2-016: дедупликация вебхуков копится вечно (238 строк на 30.10, монотонный рост).
-      env.DB.prepare("DELETE FROM webhook_events WHERE ts < datetime('now','-90 days')"),
+      // Колонка называется received_at (0001_init.sql): "ts" ронял ВЕСЬ batch
+      // (D1-batch атомарен), из-за чего ночной cron молча отменял и экспайр
+      // queued-генераций, и чистку rate-лимитов — фоновые генерации навсегда
+      // зависали в queued, результаты не доставлялись (репро tmp/repro-cron-batch.mjs).
+      env.DB.prepare("DELETE FROM webhook_events WHERE received_at < datetime('now','-90 days')"),
       // F2-017: pending-заказы, не оплаченные за 30 дней, экспирируются —
       // статистика/человекочитаемые списки перестают тащить мёртвый август.
       env.DB.prepare("UPDATE orders SET status='cancelled' WHERE status='pending' AND created_at < datetime('now','-30 days')"),
@@ -1081,7 +1085,7 @@ export default {
       // тогда ловился только руками). Алерт идёт владельцу через тот же
       // reportCriticalEvent, что и остальные критические события.
       try {
-        const stale = await env.DB.prepare("SELECT provider AS kind, MAX(ts) AS last_ts FROM webhook_events WHERE provider LIKE 'tg:%' AND ts >= datetime('now','-7 days') GROUP BY provider").all();
+        const stale = await env.DB.prepare("SELECT provider AS kind, MAX(received_at) AS last_ts FROM webhook_events WHERE provider LIKE 'tg:%' AND received_at >= datetime('now','-7 days') GROUP BY provider").all();
         const offenders = [];
         for (const row of stale.results || []) {
           const hoursIdle = hoursBetween(row.last_ts);
@@ -1098,7 +1102,8 @@ export default {
   },
 };
 
-// Возраст строки ts (SQLite datetime 'YYYY-MM-DD HH:MM:SS', UTC) в часах.
+// Возраст строки (SQLite datetime 'YYYY-MM-DD HH:MM:SS', UTC) в часах.
+// Проверяем полученные от D1 поля (received_at), а не выдуманную колонку ts.
 function hoursBetween(sqlTs) {
   const parsed = Date.parse(String(sqlTs || "").replace(" ", "T") + "Z");
   if (!Number.isFinite(parsed)) return 0;

@@ -214,3 +214,46 @@ describe("migration 0017 (F-001 abuse alerts, F-013 orders index)", () => {
     expect(plan).not.toContain("TEMP B-TREE");
   });
 });
+
+describe("scheduled cron batch runs on the real schema (regression 06.11.2026)", () => {
+  // 19.10.2026 (e350692) батч scheduled() ссылался на несуществующую колонку
+  // webhook_events.ts (в схеме received_at). D1-batch атомарен: падение одного
+  // statement отменяло ВСЁ — экспайр queued-генераций, ночной возврат кредитов
+  // и чистку rate-лимитов. Фоновые генерации зависали в queued навсегда, а
+  // SQL-моки rate-limits.test.js этого не видели (не исполняют SQL).
+  it("expires a stuck queued generation, refunds the credit, and prunes old rows in one batch", async () => {
+    const db = createDb();
+    const userId = randomUUID();
+    const entitlementId = randomUUID();
+    const generationId = randomUUID();
+    await db.prepare("INSERT INTO users (id,telegram_id,role) VALUES (?,?,?)").bind(userId, "42", "user").run();
+    await db.prepare("INSERT INTO entitlements (id,user_id,product_type,product_name,generations_total,generations_remaining,expires_at,source) VALUES (?,?,?,?,?,1,datetime('now','+3 days'),'yookassa')")
+      .bind(entitlementId, userId, "package", "Старт", 5).run();
+    await db.prepare("INSERT INTO generations (id,user_id,entitlement_id,status,created_at) VALUES (?,?,?,'queued',datetime('now','-40 minutes'))")
+      .bind(generationId, userId, entitlementId).run();
+    await db.prepare("INSERT INTO request_rate_limits (scope,subject,created_at) VALUES (?,?,datetime('now','-30 hours'))")
+      .bind("generation", "ip:203.0.113.7").run();
+    await db.prepare("INSERT INTO webhook_events (id,provider,event_type,payload_json,received_at) VALUES (?,?,?,?,datetime('now','-100 days'))")
+      .bind("yookassa:old", "yookassa", "payment.succeeded", "{}").run();
+
+    // Батч обязан пройти целиком: колонки существуют, экспрессии валидны.
+    await expect(worker.scheduled({ cron: "17 3 * * *" }, { DB: db }, { waitUntil() {} })).resolves.toBeUndefined();
+
+    const generation = await db.prepare("SELECT status,refunded FROM generations WHERE id=?").bind(generationId).first();
+    expect(generation.status).toBe("expired");
+    expect(generation.refunded).toBe(1);
+    const entitlement = await db.prepare("SELECT generations_remaining FROM entitlements WHERE id=?").bind(entitlementId).first();
+    expect(entitlement.generations_remaining).toBe(2); // 1 + возврат ровно один
+    expect((await db.prepare("SELECT COUNT(*) AS n FROM request_rate_limits").first()).n).toBe(0);
+    expect((await db.prepare("SELECT COUNT(*) AS n FROM webhook_events").first()).n).toBe(0);
+  });
+
+  it("hourly health cron reads webhook freshness via received_at without throwing", async () => {
+    const db = createDb();
+    await db.prepare("INSERT INTO webhook_events (id,provider,event_type,payload_json,received_at) VALUES (?,?,?,?,datetime('now','-3 hours'))")
+      .bind("tg:main:1", "tg:main", "update", "{}").run();
+    const fetcher = async () => ({ ok: true });
+    // ADMIN_TELEGRAM_USER_ID пуст → алерт не настроен, но SELECT обязан выполниться.
+    await expect(worker.scheduled({ cron: "13 * * * *" }, { DB: db, FETCH: fetcher }, { waitUntil() {} })).resolves.toBeUndefined();
+  });
+});
