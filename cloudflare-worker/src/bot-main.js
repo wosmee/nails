@@ -25,7 +25,7 @@ import {
   ROLE_MASTER, ROLE_USER,
 } from "./bot-roles.js";
 import {
-  WEB_CATALOG_URL, WORKER_API_URL, CAPTION_LIMIT, FILTERS, OPTION_KEYS,
+  WEB_CATALOG_URL, workerApiUrl, CAPTION_LIMIT, FILTERS, OPTION_KEYS,
   formatDesign, truncateCaption, welcomeText, menuText, newsText, mdEscape,
   menuKeyboard, catalogKeyboard, favoritesKeyboard, filtersKeyboard,
   optionsKeyboard, generationKeyboard, supportCategoriesKeyboard, newsKeyboard,
@@ -87,9 +87,9 @@ async function replaceWithText(ctx, text, keyboard, { parseMode } = {}) {
 
 // Картинка карточки: webp с Pages (старый каталог) или /img/:id воркера
 // (новые загрузки — D1 BLOB, image_path = "blob:<id>", фаза 3.5).
-export function designImageUrl(row) {
+export function designImageUrl(row, env) {
   const blobMatch = /^blob:(\d+)$/.exec(String(row?.image_path || ""));
-  return blobMatch ? `${WORKER_API_URL}/img/${blobMatch[1]}` : `${SITE_ORIGIN}/images/${row.id}.webp`;
+  return blobMatch ? `${workerApiUrl(env)}/img/${blobMatch[1]}` : `${SITE_ORIGIN}/images/${row.id}.webp`;
 }
 
 // Показ карточки: картинка по URL (Telegram сам скачивает),
@@ -98,7 +98,7 @@ export function designImageUrl(row) {
 async function sendCard(ctx, design, caption, text, keyboard) {
   if (ctx.callbackQuery) await ctx.deleteMessage().catch(() => {});
   try {
-    await ctx.replyWithPhoto(designImageUrl(design), {
+    await ctx.replyWithPhoto(designImageUrl(design, ctx.botEnv), {
       caption, parse_mode: "Markdown", reply_markup: keyboard,
     });
   } catch (error) {
@@ -123,7 +123,7 @@ export async function refreshUserMenu(bot, db, env, userId) {
     await db.prepare("DELETE FROM bot_menu_messages WHERE user_id=?").bind(userId).run();
   }
   const role = await userRole(db, env, userId);
-  const message = await bot.api.sendMessage(userId, menuText(), { parse_mode: "Markdown", reply_markup: menuKeyboard(role) });
+  const message = await bot.api.sendMessage(userId, menuText(), { parse_mode: "Markdown", reply_markup: menuKeyboard(role, env) });
   await recordMenuMessage(db, userId, message.chat.id, message.message_id);
 }
 
@@ -254,7 +254,7 @@ async function showFavorites(ctx, deps, page) {
   const items = await favoriteDesigns(db, userPk);
   if (!items.length) {
     const role = await userRole(db, env, userId);
-    await replaceWithText(ctx, "В избранном пока ничего нет.", menuKeyboard(role));
+    await replaceWithText(ctx, "В избранном пока ничего нет.", menuKeyboard(role, ctx.botEnv));
     return;
   }
   const safePage = Math.max(0, Math.min(Number(page) || 0, items.length - 1));
@@ -345,7 +345,7 @@ async function runGenerationBackground(bot, deps, info) {
   const { chatId, messageId, userId, role, preferences } = info;
   const fail = async (text) => {
     try {
-      await bot.api.editMessageText(chatId, messageId, text, { reply_markup: menuKeyboard(role) });
+      await bot.api.editMessageText(chatId, messageId, text, { reply_markup: menuKeyboard(role, env) });
     } catch (error) {
       console.error("Не удалось обновить сообщение генерации", error?.message || error);
     }
@@ -389,7 +389,7 @@ async function runGenerationBackground(bot, deps, info) {
     await bot.api.editMessageText(
       chatId, messageId,
       `Готово: ${images.length} AI-концепта по мудборду. Это идеи для вдохновения — мастер может адаптировать их под реальную технику.`,
-      { reply_markup: menuKeyboard(role) },
+      { reply_markup: menuKeyboard(role, env) },
     );
   } catch (error) {
     console.error("generation background failed", error?.message || error);
@@ -660,7 +660,7 @@ export function registerMainHandlers(bot, deps) {
     exitPhotoModes(startState);
     await saveState(db, BOT, user.id, startState);
     const role = await userRole(db, env, user.id);
-    const menu = await ctx.reply(welcomeText(), { parse_mode: "Markdown", reply_markup: menuKeyboard(role) });
+    const menu = await ctx.reply(welcomeText(), { parse_mode: "Markdown", reply_markup: menuKeyboard(role, ctx.botEnv) });
     await recordMenuMessage(db, user.id, menu.chat.id, menu.message_id);
     if (isNew) {
       // Новому пользователю — приглашение в новостной канал (send_news_once).
@@ -682,7 +682,7 @@ export function registerMainHandlers(bot, deps) {
     exitPhotoModes(state);
     await saveState(db, BOT, ctx.from.id, state);
     const role = await userRole(db, env, ctx.from.id);
-    const menu = await ctx.reply(menuText(), { parse_mode: "Markdown", reply_markup: menuKeyboard(role) });
+    const menu = await ctx.reply(menuText(), { parse_mode: "Markdown", reply_markup: menuKeyboard(role, ctx.botEnv) });
     await recordMenuMessage(db, ctx.from.id, menu.chat.id, menu.message_id);
   });
 
@@ -693,7 +693,7 @@ export function registerMainHandlers(bot, deps) {
   bot.command("upload", async ctx => {
     const role = await userRole(db, env, ctx.from.id);
     if (!hasPermission(role, "catalog_upload")) {
-      await ctx.reply("Добавлять фото могут только владелец, администратор или мастер.", { reply_markup: menuKeyboard(role) });
+      await ctx.reply("Добавлять фото могут только владелец, администратор или мастер.", { reply_markup: menuKeyboard(role, ctx.botEnv) });
       return;
     }
     const state = await stateOf(ctx);
@@ -754,7 +754,7 @@ export function registerMainHandlers(bot, deps) {
       "Пример: `/setrole 123456789 мастер`\n\n" +
       "Посмотреть текущие роли: `/rolelist`\n" +
       "Снять роль и вернуть обычного пользователя: `/removerole ID_пользователя`",
-      { parse_mode: "Markdown", reply_markup: menuKeyboard("владелец") },
+      { parse_mode: "Markdown", reply_markup: menuKeyboard("владелец", ctx.botEnv) },
     );
   });
 
@@ -777,7 +777,7 @@ export function registerMainHandlers(bot, deps) {
       const assigned = await assignRole(db, targetId, role, ctx.from.id, env);
       await syncWebsiteRole(db, targetId, assigned);
       await refreshUserMenu(bot, db, env, targetId);
-      await ctx.reply(`✅ Пользователю ${targetId} назначена роль: ${assigned}.`, { reply_markup: menuKeyboard("владелец") });
+      await ctx.reply(`✅ Пользователю ${targetId} назначена роль: ${assigned}.`, { reply_markup: menuKeyboard("владелец", ctx.botEnv) });
     } catch (error) {
       await ctx.reply(String(error?.message || error));
     }
@@ -795,7 +795,7 @@ export function registerMainHandlers(bot, deps) {
       await assignRole(db, targetId, ROLE_USER, ctx.from.id, env);
       await syncWebsiteRole(db, targetId, ROLE_USER);
       await refreshUserMenu(bot, db, env, targetId);
-      await ctx.reply(`✅ Роль у пользователя ${targetId} снята: теперь обычный пользователь.`, { reply_markup: menuKeyboard("владелец") });
+      await ctx.reply(`✅ Роль у пользователя ${targetId} снята: теперь обычный пользователь.`, { reply_markup: menuKeyboard("владелец", ctx.botEnv) });
     } catch (error) {
       await ctx.reply(String(error?.message || error));
     }
@@ -906,7 +906,7 @@ export function registerMainHandlers(bot, deps) {
     exitPhotoModes(state); // «🏠 Меню»/«🏠 Отмена» — выход из режимов фото
     const role = userRole(db, env, ctx.from.id);
     const [, saved] = await Promise.all([saveState(db, BOT, ctx.from.id, state), role]);
-    const work = replaceWithText(ctx, menuText(), menuKeyboard(saved), { parseMode: "Markdown" });
+    const work = replaceWithText(ctx, menuText(), menuKeyboard(saved, ctx.botEnv), { parseMode: "Markdown" });
     await Promise.all([ctx.answerCallbackQuery(), work]);
   });
 
@@ -1176,7 +1176,7 @@ export function registerMainHandlers(bot, deps) {
     await ctx.answerCallbackQuery();
     await replaceWithText(ctx,
       `Готово: в каталог добавлено ${count} фото. AI-разметка сохранена, повторной оплаты при просмотре не будет.`,
-      menuKeyboard(role));
+      menuKeyboard(role, ctx.botEnv));
   });
 
   bot.callbackQuery("upload:cancel", async ctx => {
@@ -1185,7 +1185,7 @@ export function registerMainHandlers(bot, deps) {
     await saveState(db, BOT, ctx.from.id, state);
     await ctx.answerCallbackQuery();
     const role = await userRole(db, env, ctx.from.id);
-    await replaceWithText(ctx, "Загрузка отменена. Уже обработанные фото остаются в каталоге.", menuKeyboard(role));
+    await replaceWithText(ctx, "Загрузка отменена. Уже обработанные фото остаются в каталоге.", menuKeyboard(role, ctx.botEnv));
   });
 
   // publish_master_draft из catalog.py: только свой черновик каталога мастеров.
@@ -1203,7 +1203,7 @@ export function registerMainHandlers(bot, deps) {
     await db.prepare("UPDATE designs SET status='опубликован' WHERE id=?").bind(designId).run();
     await ctx.answerCallbackQuery();
     const role = await userRole(db, env, ctx.from.id);
-    await replaceWithText(ctx, "✅ Карточка опубликована в каталоге мастеров.", menuKeyboard(role));
+    await replaceWithText(ctx, "✅ Карточка опубликована в каталоге мастеров.", menuKeyboard(role, ctx.botEnv));
   });
 
   bot.callbackQuery(/^mastercard:edit:(\d+)$/, async ctx => {
@@ -1232,7 +1232,7 @@ export function registerMainHandlers(bot, deps) {
     await db.prepare("UPDATE designs SET status='скрыт' WHERE id=?").bind(designId).run();
     await ctx.answerCallbackQuery();
     const role = await userRole(db, env, ctx.from.id);
-    await replaceWithText(ctx, "Карточка не опубликована.", menuKeyboard(role));
+    await replaceWithText(ctx, "Карточка не опубликована.", menuKeyboard(role, ctx.botEnv));
   });
 
   // Управление карточками (card:*, reanalyze:*) — в админке; старые меню с ПК их
@@ -1264,7 +1264,7 @@ export function registerMainHandlers(bot, deps) {
     const pending = await db.prepare("SELECT id FROM master_requests WHERE user_id=? AND status='ожидает'").bind(userId).first();
     if (pending) {
       const role = await userRole(db, env, userId);
-      await ctx.reply("Заявка уже ожидает проверки", { reply_markup: menuKeyboard(role) });
+      await ctx.reply("Заявка уже ожидает проверки", { reply_markup: menuKeyboard(role, ctx.botEnv) });
       return;
     }
     await db.prepare(
@@ -1275,7 +1275,7 @@ export function registerMainHandlers(bot, deps) {
     await saveState(db, BOT, userId, state);
     await notifyMasterRequest(deps, row, videoBytes);
     const role = await userRole(db, env, userId);
-    await ctx.reply(`✅ Заявка #${row.id} отправлена на рассмотрение. Ответ придёт после проверки.`, { reply_markup: menuKeyboard(role) });
+    await ctx.reply(`✅ Заявка #${row.id} отправлена на рассмотрение. Ответ придёт после проверки.`, { reply_markup: menuKeyboard(role, ctx.botEnv) });
   });
 
   // Обычный текст: описание черновика мастера (фаза 3.5) или диалог поддержки
@@ -1309,7 +1309,7 @@ export function registerMainHandlers(bot, deps) {
       const updated = await db.prepare("SELECT * FROM designs WHERE id=?").bind(designId).first();
       const caption = truncateCaption(formatDesign(updated), CAPTION_LIMIT);
       try {
-        await ctx.replyWithPhoto(designImageUrl(updated), { caption, parse_mode: "Markdown", reply_markup: masterDraftKeyboard(designId) });
+        await ctx.replyWithPhoto(designImageUrl(updated, ctx.botEnv), { caption, parse_mode: "Markdown", reply_markup: masterDraftKeyboard(designId) });
       } catch (error) {
         console.error("draft photo failed, falling back to text", error?.message || error);
         await ctx.reply(formatDesign(updated), { parse_mode: "Markdown", reply_markup: masterDraftKeyboard(designId) });
@@ -1330,7 +1330,7 @@ export function registerMainHandlers(bot, deps) {
     delete state.supportCategory;
     await saveState(db, BOT, ctx.from.id, state);
     await ctx.reply(`✅ Обращение #${row.id} отправлено в поддержку. Ответ придёт сюда.`, {
-      reply_markup: menuKeyboard(await userRole(db, env, ctx.from.id)),
+      reply_markup: menuKeyboard(await userRole(db, env, ctx.from.id), env),
     });
     await notifySupport(deps, row, null);
   });
@@ -1359,7 +1359,7 @@ export function registerMainHandlers(bot, deps) {
       delete state.supportCategory;
       await saveState(db, BOT, userId, state);
       await ctx.reply(`✅ Обращение #${row.id} с фотографией отправлено в поддержку. Ответ придёт сюда.`, {
-        reply_markup: menuKeyboard(await userRole(db, env, userId)),
+        reply_markup: menuKeyboard(await userRole(db, env, userId), env),
       });
       await notifySupport(deps, row, photoBytes
         ? { method: "sendPhoto", field: "photo", filename: `support-${row.id}.jpg`, bytes: photoBytes, fields: {} }

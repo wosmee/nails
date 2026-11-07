@@ -1,4 +1,4 @@
-const API = "https://nailmood-api.vinogradrossii.workers.dev";
+const API = "";
 function getTelegram() { return window.Telegram?.WebApp; }
 function loadFavorites() { try { const raw = localStorage.getItem("nailmood-favorites"); const parsed = raw ? JSON.parse(raw) : []; return new Set(Array.isArray(parsed) ? parsed.filter(Number.isSafeInteger) : []); } catch { localStorage.removeItem("nailmood-favorites"); return new Set(); } }
 const state = {

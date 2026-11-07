@@ -23,13 +23,15 @@ npx wrangler secret put YOOKASSA_PASSWORD_2
 4. In the YooKassa merchant settings select `SHA-256` and configure:
 
 ```text
-ResultURL:  https://nailmood-api.vinogradrossii.workers.dev/webhooks/yookassa
+ResultURL:  https://<адрес API-воркера>/webhooks/yookassa
 Result method: POST
-SuccessURL: https://nailmood-site.vinogradrossii.workers.dev/?payment=success
+SuccessURL: https://nailmood.pages.dev/?payment=success
 Success method: GET
-FailURL:    https://nailmood-site.vinogradrossii.workers.dev/?payment=fail
+FailURL:    https://nailmood.pages.dev/?payment=fail
 Fail method: GET
 ```
+
+Адрес API-воркера для ResultURL — в панели Cloudflare (Workers → nailmood-api → Settings → Domains & Routes); в git его не держим. SuccessURL/FailURL соответствуют `YOOKASSA_SUCCESS_URL`/`YOOKASSA_FAIL_URL` из `wrangler.toml`.
 
 5. Enable test mode, make one test payment, and confirm that the callback returns exactly `OK<InvId>`. Only then request/enable production payments and make one real low-value payment.
 

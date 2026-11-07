@@ -433,7 +433,7 @@ describe("роут /img/:id и витрина (фаза 3.5)", () => {
     expect(res.status).toBe(404);
   });
 
-  it("/catalog: blob-карточка получает абсолютный /img URL, webp-карточка — прежний путь", async () => {
+  it("/catalog: blob-карточка получает относительный /img URL (same-origin прокси), webp-карточка — прежний путь", async () => {
     const db = createDb();
     await db.prepare("INSERT INTO media_blobs (mime_type,data,size_bytes) VALUES ('image/jpeg',?,?)").bind(JPEG_BYTES, JPEG_BYTES.length).run();
     const blob = await db.prepare("SELECT id FROM media_blobs").first();
@@ -444,8 +444,8 @@ describe("роут /img/:id и витрина (фаза 3.5)", () => {
     const byId = Object.fromEntries(body.designs.map(d => [d.id, d]));
     expect(byId[1].image).toBe("images/1.webp");
     expect(byId[1].thumbnailSrcset).toContain("320w");
-    expect(byId[2].image).toBe(`https://api.example/img/${blob.id}`);
-    expect(byId[2].thumbnail).toBe(`https://api.example/img/${blob.id}`);
+    expect(byId[2].image).toBe(`/img/${blob.id}`);
+    expect(byId[2].thumbnail).toBe(`/img/${blob.id}`);
     expect(byId[2].thumbnailSrcset).toBe("");
   });
 });

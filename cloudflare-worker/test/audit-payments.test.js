@@ -197,7 +197,7 @@ describe("F-N3-07 returnUrl comes from YOOKASSA_SUCCESS_URL", () => {
     expect(capturedBody.confirmation.return_url).toBe("https://nailmood.pages.dev/?payment=success");
   });
 
-  it("falls back to the legacy hardcoded returnUrl when the env var is absent", async () => {
+  it("falls back to the public pages.dev returnUrl when the env var is absent", async () => {
     const db = dbMock({ rows: { first: { id: "user_1", telegram_id: "42", role: "user" } } });
     let capturedBody;
     const originalFetch = globalThis.fetch;
@@ -210,7 +210,7 @@ describe("F-N3-07 returnUrl comes from YOOKASSA_SUCCESS_URL", () => {
     } finally {
       globalThis.fetch = originalFetch;
     }
-    expect(capturedBody.confirmation.return_url).toBe("https://nailmood-site.vinogradrossii.workers.dev/?payment=success");
+    expect(capturedBody.confirmation.return_url).toBe("https://nailmood.pages.dev/?payment=success");
   });
 });
 

@@ -2,9 +2,17 @@
 // Без I/O: только строки и plain-объекты клавиатур grammY.
 
 export const WEB_CATALOG_URL = "https://nailmood.pages.dev/?v=20261019-audit-wave2";
-export const ADMIN_WEBAPP_URL = "https://nailmood-admin.vinogradrossii.workers.dev/?v=20261019-audit-wave2";
+// Адреса админки и API — секреты/var воркера (ADMIN_WEBAPP_URL, PUBLIC_ORIGIN):
+// workers.dev-поддомен аккаунта не светится ни в репозитории, ни в браузере.
+export function adminWebappUrl(env) {
+  return String(env?.ADMIN_WEBAPP_URL || "");
+}
 // API-воркер: с фазы 3.5 раздаёт байты новых загрузок (/img/:id из media_blobs).
-export const WORKER_API_URL = "https://nailmood-api.vinogradrossii.workers.dev";
+// Публично картинки отдаются через origin витрины (PUBLIC_ORIGIN, pages.dev) —
+// прокси Pages Functions доводит запрос до воркера.
+export function workerApiUrl(env) {
+  return String(env?.PUBLIC_ORIGIN || "");
+}
 export const CAPTION_LIMIT = 1024;
 
 export const FILTERS = [
@@ -107,7 +115,7 @@ export function newsText() {
 
 // Кнопки загрузки фото (фаза 3.5); управление карточками (card:*) остаётся в
 // админке — в боте не появляется.
-export function menuKeyboard(role) {
+export function menuKeyboard(role, env) {
   const normalized = normalizeRole(role);
   const rows = [
     [{ text: "🌐 Открыть сайт", web_app: { url: WEB_CATALOG_URL } }],
@@ -124,8 +132,9 @@ export function menuKeyboard(role) {
   if (normalized === "мастер") {
     rows.push([{ text: "🧑‍🎨 Добавить работу в каталог мастеров", callback_data: "upload:start:мастера" }]);
   }
-  if (normalized === "владелец" || normalized === "администратор") {
-    rows.push([{ text: "🛡 Управление", web_app: { url: ADMIN_WEBAPP_URL } }]);
+  const adminUrl = adminWebappUrl(env);
+  if ((normalized === "владелец" || normalized === "администратор") && adminUrl) {
+    rows.push([{ text: "🛡 Управление", web_app: { url: adminUrl } }]);
   }
   if (normalized === "владелец") {
     rows.push([{ text: "👥 Управление ролями", callback_data: "roles" }]);

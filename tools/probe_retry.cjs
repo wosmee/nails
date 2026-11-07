@@ -1,7 +1,7 @@
 // Живые HTTP-пробы воркеров с ретраями по всем адресам хоста.
 //
 // Запуск: node tools/probe_retry.cjs <host> <path> [METHOD] [BODY-файл]
-//   node tools/probe_retry.cjs nailmood-api.vinogradrossii.workers.dev /catalog
+//   node tools/probe_retry.cjs <api-host> /catalog
 // Токен (если нужен) — env AUTH: Bearer-заголовок. Тело запроса — из ФАЙЛА
 // (аргументы PowerShell ломают кириллицу и кавычки).
 //

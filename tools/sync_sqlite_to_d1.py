@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import sqlite3
 import sys
 from pathlib import Path
@@ -17,7 +18,10 @@ from pathlib import Path
 import httpx
 
 ROOT = Path(__file__).resolve().parents[1]
-API = "https://nailmood-api.vinogradrossii.workers.dev"
+API = os.environ.get("NAILMOOD_API_URL", "")
+if not API:
+    print("❌ Не задан NAILMOOD_API_URL (адрес API-воркера): set NAILMOOD_API_URL")
+    sys.exit(1)
 DB = ROOT / "data" / "nails.db"
 BATCH = 5
 

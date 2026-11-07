@@ -13,16 +13,24 @@ import { scanPins, downloadPinImage, markSeen } from "./pinterest.js";
 
 // Authentication is carried in a request header, never a browser cookie.
 // CORS is restricted to the deployed frontends instead of a wildcard origin.
-const ALLOWED_ORIGINS = new Set([
-  "https://nailmood.pages.dev",
-  "https://nailmood-site.vinogradrossii.workers.dev",
-  "https://nailmood-admin.vinogradrossii.workers.dev",
-]);
+// Дополнительные origin'ы (админка, приёмочный близнец) — CSV-секрет
+// EXTRA_ALLOWED_ORIGINS: workers.dev-адреса не светятся в репозитории.
+function allowedOrigins(env) {
+  const origins = new Set(["https://nailmood.pages.dev"]);
+  for (const extra of String(env?.EXTRA_ALLOWED_ORIGINS || "").split(",")) {
+    const trimmed = extra.trim();
+    if (trimmed) origins.add(trimmed);
+  }
+  return origins;
+}
 
-function corsHeaders(request) {
+// env опционален: фронтенды ходят через same-origin прокси (Pages Functions /
+// proxy-worker), поэтому базового списка (pages.dev) достаточно для json()
+// помощника; полный список с EXTRA_ALLOWED_ORIGINS нужен только на входах fetch.
+function corsHeaders(request, env) {
   const origin = request?.headers?.get?.("origin") || "";
   return {
-    "access-control-allow-origin": ALLOWED_ORIGINS.has(origin) ? origin : "",
+    "access-control-allow-origin": allowedOrigins(env).has(origin) ? origin : "",
     "vary": "origin",
     "access-control-allow-headers": "authorization, content-type, x-telegram-init-data",
     "access-control-allow-methods": "GET, POST, PATCH, DELETE, OPTIONS",
@@ -31,9 +39,12 @@ function corsHeaders(request) {
 
 const INIT_DATA_MAX_AGE_SECONDS = 900;
 
-const json = (data, status = 200, request) => new Response(JSON.stringify(data), {
-  status, headers: { "content-type": "application/json", ...corsHeaders(request) },
+const jsonWith = (data, status = 200, request, env) => new Response(JSON.stringify(data), {
+  status, headers: { "content-type": "application/json", ...corsHeaders(request, env) },
 });
+// Вне fetch (вебхук ЮKassa и пр.) env нет: server-to-server, браузерных
+// origin там не бывает — базового списка corsHeaders достаточно.
+const json = (data, status = 200, request) => jsonWith(data, status, request);
 
 // F-019: a garbage or empty request body must produce a controlled 400, never
 // an unhandled SyntaxError (which surfaces to the client as a 500). Non-object
@@ -438,6 +449,8 @@ export function designToPublicPayload(row, apiOrigin = "") {
   // Фаза 3.5: новые загрузки бота живут BLOB'ом в D1 (image_path = "blob:<id>")
   // и раздаются роутом /img/:id воркера — webp для них не рендерится (решение
   // §6.6), поэтому image и thumbnail указывают на один и тот же оригинал, srcset пуст.
+  // apiOrigin пустой → относительный /img/:id: фронтенды ходят через same-origin
+  // прокси (Pages Functions / proxy-worker), абсолютный origin не раскрывается.
   const blobMatch = /^blob:(\d+)$/.exec(String(row.image_path || ""));
   const image = blobMatch
     ? `${apiOrigin}/img/${blobMatch[1]}`
@@ -455,8 +468,11 @@ export function designToPublicPayload(row, apiOrigin = "") {
 
 export default {
   async fetch(request, env, executionCtx) {
-  if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders(request) });
+  if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: corsHeaders(request, env) });
   const url = new URL(request.url);
+  // Локальная тень модульного json: внутри fetch CORS-список знает env
+  // (EXTRA_ALLOWED_ORIGINS), call-сайты не меняются.
+  const json = (data, status = 200, req = request) => jsonWith(data, status, req, env);
   if (request.method === "GET" && url.pathname === "/catalog") {
     const kind = url.searchParams.get("kind") === "masters" ? "мастера" : "общий";
     // Явные колонки вместо SELECT *: витрина берёт из строки только поля
@@ -468,7 +484,7 @@ export default {
               technique, design_types, image_path, source_type, created_at, catalog_kind
        FROM designs WHERE status='опубликован' AND catalog_kind=? ORDER BY id DESC`
     ).bind(kind).all();
-    return json({ designs: (rows.results || []).map(row => designToPublicPayload(row, url.origin)) }, 200, request);
+    return json({ designs: (rows.results || []).map(row => designToPublicPayload(row)) }, 200, request);
   }
   // Фаза 3.5: раздача новых загрузок (media_blobs). Байты Telegram как есть;
   // контент неизменяемый (id — автоинкремент, строка не перезаписывается),
@@ -485,7 +501,7 @@ export default {
       headers: {
         "content-type": row.mime_type || "image/jpeg",
         "cache-control": "public, max-age=31536000, immutable",
-        ...corsHeaders(request),
+        ...corsHeaders(request, env),
       },
     });
   }
@@ -801,7 +817,7 @@ export default {
           shopId: env.YOOKASSA_SHOP_ID,
           secretKey: env.YOOKASSA_SECRET_KEY,
           // F-N3-07: [vars] YOOKASSA_SUCCESS_URL overrides the legacy default.
-          returnUrl: env.YOOKASSA_SUCCESS_URL || "https://nailmood-site.vinogradrossii.workers.dev/?payment=success",
+          returnUrl: env.YOOKASSA_SUCCESS_URL || "https://nailmood.pages.dev/?payment=success",
         });
         await trackAnalyticsEvent(env.DB, user.id, "checkout_opened");
         return json(payment, 200, request);

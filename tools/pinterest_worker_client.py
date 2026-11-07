@@ -11,6 +11,7 @@ AI-разметка, запись в D1) выполняет прод-ворке�
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 from urllib.parse import quote
@@ -18,7 +19,10 @@ from urllib.parse import quote
 import httpx
 
 ROOT = Path(__file__).resolve().parents[1]
-API = "https://nailmood-api.vinogradrossii.workers.dev"
+API = os.environ.get("NAILMOOD_API_URL", "")
+if not API:
+    print("❌ Не задан NAILMOOD_API_URL (адрес API-воркера): set NAILMOOD_API_URL")
+    sys.exit(1)
 
 
 def _load_env() -> dict[str, str]:

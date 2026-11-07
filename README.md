@@ -98,7 +98,7 @@ cloudflare-worker/   # API-воркер, боты (grammY), миграции D1,
 web-catalog/         # витрина: сборка, wrangler-site.toml, dist/ (картинки в git)
 admin-webapp/        # админка
 docs/                # план миграции, аудиты
-scripts/             # отчёты по разметке, оценка анализатора
+scripts/             # отчёты по разметке
 tests/               # unittest-гейты витрины и деплоя
 tools/               # deploy_all.py, пиннинг CF, экспорт/сверка D1
 data/                # локальная SQLite (архив, не в git)

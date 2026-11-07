@@ -3,7 +3,7 @@
   Referrer-Policy: strict-origin-when-cross-origin
   X-Frame-Options: DENY
   Permissions-Policy: camera=(), microphone=(), geolocation=()
-  Content-Security-Policy: default-src 'self'; img-src 'self' data: https://nailmood-api.vinogradrossii.workers.dev; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; script-src 'self' https://telegram.org; connect-src 'self' data: https://nailmood-api.vinogradrossii.workers.dev; frame-ancestors 'none'; base-uri 'self'; form-action 'self'
+  Content-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; script-src 'self' https://telegram.org; connect-src 'self' data:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'
 
 # Картинки immutable по имени файла (id.webp / id-320.webp / id-480.webp):
 # перезапись карточки = новый id, имя не переиспользуется. Год кэша экономит

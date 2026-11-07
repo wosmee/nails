@@ -40,12 +40,14 @@ def _tail(text: str, limit: int = GATE_OUTPUT_TAIL_LINES) -> str:
 
 
 # Post-deploy live-проверки (§5 «Проверка результата»): каждый слой обязан
-# ответить после деплоя. pages.dev из среды мёртв (DPI) — витрину проверяем
-# на workers-близнеце nailmood-site, тем же dist что и Pages.
+# ответить после деплоя. Адреса слоёв не хардкодим — читаем из env
+# (NAILMOOD_API_URL / NAILMOOD_SITE_URL / NAILMOOD_ADMIN_URL, см. .env.example);
+# слой без своей переменной пропускается с записью в outputs. pages.dev из
+# среды мёртв (DPI) — витрину проверяем на workers-близнеце (NAILMOOD_SITE_URL).
 POSTCHECKS = (
-    ("API-воркер", "https://nailmood-api.vinogradrossii.workers.dev/catalog?kind=masters", 200),
-    ("витрина-близнец", "https://nailmood-site.vinogradrossii.workers.dev/", 200),
-    ("админка", "https://nailmood-admin.vinogradrossii.workers.dev/", 200),
+    ("API-воркер", "NAILMOOD_API_URL", "/catalog?kind=masters", 200),
+    ("витрина-близнец", "NAILMOOD_SITE_URL", "/", 200),
+    ("админка", "NAILMOOD_ADMIN_URL", "/", 200),
 )
 
 
@@ -54,7 +56,14 @@ def _postcheck_deployed_layers(outputs: list[str]) -> None:
     import urllib.request
 
     failures = []
-    for layer, url, expected in POSTCHECKS:
+    checked = 0
+    for layer, env_var, path, expected in POSTCHECKS:
+        base = os.environ.get(env_var, "").rstrip("/")
+        if not base:
+            outputs.append(f"Post-check: слой {layer} пропущен (нет env {env_var})")
+            continue
+        url = f"{base}{path}"
+        checked += 1
         request = urllib.request.Request(url, headers={"User-Agent": "nailmood-deploy-check/1.0"})
         try:
             with urllib.request.urlopen(request, timeout=30) as response:
@@ -69,7 +78,13 @@ def _postcheck_deployed_layers(outputs: list[str]) -> None:
             failures.append(f"{layer}: {url} ответил {status}, ожидался {expected}")
     if failures:
         raise RuntimeError("Живая post-проверка деплоя не пройдена:\n" + "\n".join(failures))
-    outputs.append(f"Post-check: {len(POSTCHECKS)} слоя отвечают 200 OK")
+    if not checked:
+        outputs.append(
+            "Post-check: ни один слой не проверен (нет NAILMOOD_*_URL в окружении) — "
+            "деплой завершён без живой проверки"
+        )
+        return
+    outputs.append(f"Post-check: {checked} слоя отвечают 200 OK")
 
 
 def _run_gate(

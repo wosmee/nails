@@ -1,6 +1,7 @@
 name = "nailmood-admin"
 compatibility_date = "2026-08-22"
 workers_dev = true
+main = "./proxy-worker.js"
 
 [assets]
 directory = "./dist"

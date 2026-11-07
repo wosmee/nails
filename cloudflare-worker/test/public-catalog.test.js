@@ -35,10 +35,10 @@ function catalogDb() {
 describe("public catalog API (фаза 5: designs — единственный источник)", () => {
   it("allows the deployed admin WebApp origin for authenticated API calls", async () => {
     const response = await worker.fetch(new Request("https://api.example/me/account", {
-      headers: { Origin: "https://nailmood-admin.vinogradrossii.workers.dev" },
-    }), { DB: catalogDb() });
+      headers: { Origin: "https://admin.example" },
+    }), { DB: catalogDb(), EXTRA_ALLOWED_ORIGINS: "https://admin.example" });
 
-    expect(response.headers.get("access-control-allow-origin")).toBe("https://nailmood-admin.vinogradrossii.workers.dev");
+    expect(response.headers.get("access-control-allow-origin")).toBe("https://admin.example");
   });
 
   it("returns published catalog cards without Telegram authentication", async () => {
@@ -96,8 +96,8 @@ describe("public catalog API (фаза 5: designs — единственный �
   it("advertises DELETE in the CORS preflight response", async () => {
     const response = await worker.fetch(new Request("https://api.example/admin/catalog/42", {
       method: "OPTIONS",
-      headers: { Origin: "https://nailmood-admin.vinogradrossii.workers.dev", "Access-Control-Request-Method": "DELETE" },
-    }), { DB: catalogDb() });
+      headers: { Origin: "https://admin.example", "Access-Control-Request-Method": "DELETE" },
+    }), { DB: catalogDb(), EXTRA_ALLOWED_ORIGINS: "https://admin.example" });
 
     expect(response.status).toBe(204);
     expect(response.headers.get("access-control-allow-methods")).toContain("DELETE");

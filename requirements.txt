@@ -1,5 +1,0 @@
-python-telegram-bot[job-queue]>=21,<23
-python-dotenv>=1.0,<2
-httpx>=0.28,<1
-Pillow>=11,<12
-openai>=1.60,<2

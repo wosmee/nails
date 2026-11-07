@@ -1,4 +1,4 @@
-const API = "https://nailmood-api.vinogradrossii.workers.dev";
+const API = "";
 function getTelegram() { return window.Telegram?.WebApp; }
 const app = document.querySelector("#app");
 const denied = document.querySelector("#denied");

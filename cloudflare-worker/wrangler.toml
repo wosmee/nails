@@ -9,6 +9,9 @@ YOOKASSA_FAIL_URL = "https://nailmood.pages.dev/?payment=fail"
 # TELEGRAM_BOT_TOKEN, MASTER_REVIEW_BOT_TOKEN, SUPPORT_REVIEW_BOT_TOKEN,
 # RECEIPT_BOT_TOKEN). Тестовые боты отключены (вебхуки сняты /tg/teardown).
 TG_TEST_MODE = "false"
+# Публичный origin витрины: URL /img/:id в Telegram и ответы API строятся от
+# него (прокси Pages доводит до воркера). Реальный адрес воркера не светится.
+PUBLIC_ORIGIN = "https://nailmood.pages.dev"
 
 # console.* воркера сохраняются в логах CF — диагностика вебхуков (урок ViTuCoin F-013).
 [observability]

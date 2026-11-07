@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   WEB_CATALOG_URL,
-  ADMIN_WEBAPP_URL,
+  adminWebappUrl,
   CAPTION_LIMIT,
   FILTERS,
   OPTION_KEYS,
@@ -33,7 +33,6 @@ function flat(keyboard) {
 describe("константы", () => {
   it("совпадают с контрактом", () => {
     expect(WEB_CATALOG_URL).toBe("https://nailmood.pages.dev/?v=20261019-audit-wave2");
-    expect(ADMIN_WEBAPP_URL).toBe("https://nailmood-admin.vinogradrossii.workers.dev/?v=20261019-audit-wave2");
     expect(CAPTION_LIMIT).toBe(1024);
     expect(FILTERS).toEqual([
       ["shape", "Форма"],
@@ -212,8 +211,13 @@ describe("тексты", () => {
 });
 
 describe("menuKeyboard", () => {
+  // Адрес админки — секрет воркера (ADMIN_WEBAPP_URL); workers.dev-поддомен
+  // не хардкодится ни в коде, ни в тестах.
+  const env = { ADMIN_WEBAPP_URL: "https://admin.example/?v=20261019-audit-wave2" };
+  const ADMIN_WEBAPP_URL = adminWebappUrl(env);
+
   it("пользователь: есть master:apply, нет roles и админки", () => {
-    const kb = menuKeyboard("пользователь");
+    const kb = menuKeyboard("пользователь", env);
     const buttons = flat(kb);
     expect(buttons).toContainEqual({ text: "🧑‍🎨 Стать мастером", callback_data: "master:apply" });
     expect(buttons.find((b) => b.callback_data === "roles")).toBeUndefined();
@@ -221,7 +225,7 @@ describe("menuKeyboard", () => {
   });
 
   it("владелец: roles, админка, нет master:apply", () => {
-    const kb = menuKeyboard("владелец");
+    const kb = menuKeyboard("владелец", env);
     const buttons = flat(kb);
     expect(buttons).toContainEqual({ text: "👥 Управление ролями", callback_data: "roles" });
     expect(buttons).toContainEqual({ text: "🛡 Управление", web_app: { url: ADMIN_WEBAPP_URL } });
@@ -229,20 +233,26 @@ describe("menuKeyboard", () => {
   });
 
   it("администратор: админка есть, roles нет", () => {
-    const buttons = flat(menuKeyboard("администратор"));
+    const buttons = flat(menuKeyboard("администратор", env));
     expect(buttons).toContainEqual({ text: "🛡 Управление", web_app: { url: ADMIN_WEBAPP_URL } });
     expect(buttons.find((b) => b.callback_data === "roles")).toBeUndefined();
   });
 
   it("мастер: ни master:apply, ни админки, ни roles", () => {
-    const buttons = flat(menuKeyboard("мастер"));
+    const buttons = flat(menuKeyboard("мастер", env));
     expect(buttons.find((b) => b.callback_data === "master:apply")).toBeUndefined();
     expect(buttons.find((b) => b.web_app?.url === ADMIN_WEBAPP_URL)).toBeUndefined();
     expect(buttons.find((b) => b.callback_data === "roles")).toBeUndefined();
   });
 
+  it("без ADMIN_WEBAPP_URL в env кнопки админки нет (fail-safe против web_app с пустым url)", () => {
+    const buttons = flat(menuKeyboard("владелец", {}));
+    expect(buttons.find((b) => b.text === "🛡 Управление")).toBeUndefined();
+    expect(adminWebappUrl({})).toBe("");
+  });
+
   it("порядок строк для владельца и базовые кнопки", () => {
-    const kb = menuKeyboard("владелец");
+    const kb = menuKeyboard("владелец", env);
     expect(kb.inline_keyboard[0]).toEqual([{ text: "🌐 Открыть сайт", web_app: { url: WEB_CATALOG_URL } }]);
     expect(kb.inline_keyboard[1]).toEqual([{ text: "📚 Открыть каталог", callback_data: "catalog:0" }]);
     expect(kb.inline_keyboard[2]).toEqual([{ text: "🧑‍🎨 Каталог мастеров", callback_data: "masters:0" }]);
