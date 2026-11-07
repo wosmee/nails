@@ -49,7 +49,10 @@ function dbMock({ firstBySql, batchChanges = 1 } = {}) {
   };
 }
 
-const env = (db) => ({ DB: db, TELEGRAM_BOT_TOKEN: BOT_TOKEN });
+// FETCH-заглушка: health-прогон зовёт getWebhookInfo — в песочнице сети нет,
+// без стаба тесты висели бы на реальных таймаутах.
+const healthyWebhookFetch = async () => Response.json({ ok: true, result: { url: "https://api.example/tg/main" } });
+const env = (db) => ({ DB: db, TELEGRAM_BOT_TOKEN: BOT_TOKEN, FETCH: healthyWebhookFetch });
 const post = (path, body, headers = {}) => new Request(`https://api.example${path}`, {
   method: "POST",
   headers: { "content-type": "application/json", "CF-Connecting-IP": "203.0.113.7", "X-Telegram-Init-Data": signedInitData(42), ...headers },
@@ -231,45 +234,72 @@ describe("scheduled maintenance", () => {
     expect(sqls.some(sql => sql.includes("status='expired'") && sql.includes("-30 minutes"))).toBe(true);
   });
 
-  it("hourly health cron alerts the owner when a bot webhook has been silent for over an hour", async () => {
+  it("hourly health cron alerts the owner when a bot webhook is removed", async () => {
+    // 07.11.2026: «час без апдейтов в webhook_events» давал ложные алерты
+    // (вечером трафика нет и у здоровых ботов). Признак поломки теперь —
+    // getWebhookInfo Telegram: снятый вебхук или свежие ошибки доставки.
     const sent = [];
-    const fetcher = async (url, init) => { sent.push({ url, body: JSON.parse(init.body) }); return { ok: true }; };
-    const hourAgo = new Date(Date.now() - 3 * 3600000).toISOString().replace("T", " ").replace(/\.\d+Z$/, "");
+    const fetcher = async (url, init) => {
+      if (String(url).endsWith("/getWebhookInfo")) return Response.json({ ok: true, result: { url: "" } });
+      sent.push({ url, body: JSON.parse(init.body) });
+      return { ok: true };
+    };
     const db = dbMock({ firstBySql: sql => {
-      if (String(sql).includes("FROM webhook_events")) return { provider: "tg:main", last_ts: hourAgo };
       if (String(sql).includes("critical_alert_cooldowns")) return null;
       return undefined;
     } });
     const testEnv = { DB: db, TELEGRAM_BOT_TOKEN: BOT_TOKEN, ADMIN_TELEGRAM_USER_ID: "80085", OWNER_ALERT_BOT_TOKEN: "alert-token", FETCH: fetcher };
     await worker.scheduled({ cron: "13 * * * *" }, testEnv, { waitUntil() {} });
-    expect(db.calls.some(call => String(call.sql).includes("FROM webhook_events") && String(call.sql).includes("provider LIKE"))).toBe(true);
     expect(sent.length).toBe(1);
     expect(sent[0].url).toContain("botalert-token/sendMessage");
     expect(sent[0].body.chat_id).toBe("80085");
-    expect(sent[0].body.text).toContain("tg:main: тих уже");
+    expect(sent[0].body.text).toContain("вебхук снят");
+    expect(sent[0].body.text).toContain("клиентский (main)");
     // cooldown-строка записана после доставки алерта
     expect(db.calls.some(call => String(call.sql).includes("INSERT INTO critical_alert_cooldowns") && call.args.includes("silent_bots"))).toBe(true);
   });
 
-  it("hourly health cron stays silent when all bots are alive", async () => {
+  it("hourly health cron alerts on recent Telegram delivery errors", async () => {
     const sent = [];
-    const fetcher = async () => { sent.push(1); return { ok: true }; };
-    const fresh = new Date(Date.now() - 5 * 60000).toISOString().replace("T", " ").replace(/\.\d+Z$/, "");
-    const db = dbMock({ firstBySql: sql => (String(sql).includes("FROM webhook_events") ? { provider: "tg:main", last_ts: fresh } : undefined) });
-    await worker.scheduled({ cron: "13 * * * *" }, { DB: db, TELEGRAM_BOT_TOKEN: BOT_TOKEN, FETCH: fetcher }, { waitUntil() {} });
+    const fetcher = async (url, init) => {
+      if (String(url).endsWith("/getWebhookInfo")) {
+        return Response.json({ ok: true, result: { url: "https://api.example/tg/main", last_error_date: Math.floor(Date.now() / 1000) - 600, last_error_message: "Read Timeout" } });
+      }
+      sent.push({ url, body: JSON.parse(init.body) });
+      return { ok: true };
+    };
+    const db = dbMock({ firstBySql: sql => (String(sql).includes("critical_alert_cooldowns") ? null : undefined) });
+    await worker.scheduled({ cron: "13 * * * *" }, { DB: db, TELEGRAM_BOT_TOKEN: BOT_TOKEN, ADMIN_TELEGRAM_USER_ID: "80085", OWNER_ALERT_BOT_TOKEN: "alert-token", FETCH: fetcher }, { waitUntil() {} });
+    expect(sent.length).toBe(1);
+    expect(sent[0].body.text).toContain("не доставляет апдейты");
+    expect(sent[0].body.text).toContain("Read Timeout");
+  });
+
+  it("hourly health cron stays silent when webhooks are healthy even without traffic", async () => {
+    // Именно этот случай спамил владельцу 07.11: боты живы, апдейтов просто нет.
+    const sent = [];
+    const fetcher = async (url, init) => {
+      if (String(url).endsWith("/getWebhookInfo")) return Response.json({ ok: true, result: { url: "https://api.example/tg/main", pending_update_count: 0 } });
+      sent.push(1);
+      return { ok: true };
+    };
+    const db = dbMock();
+    await worker.scheduled({ cron: "13 * * * *" }, { DB: db, TELEGRAM_BOT_TOKEN: BOT_TOKEN, ADMIN_TELEGRAM_USER_ID: "80085", OWNER_ALERT_BOT_TOKEN: "alert-token", FETCH: fetcher }, { waitUntil() {} });
     expect(sent.length).toBe(0);
   });
 
   it("hourly health alert respects the 6-hour cooldown", async () => {
     const sent = [];
-    const fetcher = async () => { sent.push(1); return { ok: true }; };
-    const hourAgo = new Date(Date.now() - 3 * 3600000).toISOString().replace("T", " ").replace(/\.\d+Z$/, "");
+    const fetcher = async (url) => {
+      if (String(url).endsWith("/getWebhookInfo")) return Response.json({ ok: true, result: { url: "" } });
+      sent.push(1);
+      return { ok: true };
+    };
     const db = dbMock({ firstBySql: sql => {
-      if (String(sql).includes("FROM webhook_events")) return { provider: "tg:main", last_ts: hourAgo };
       if (String(sql).includes("critical_alert_cooldowns")) return { id: "recent" };
       return undefined;
     } });
-    await worker.scheduled({ cron: "13 * * * *" }, { DB: db, TELEGRAM_BOT_TOKEN: BOT_TOKEN, ADMIN_TELEGRAM_USER_ID: "80085", FETCH: fetcher }, { waitUntil() {} });
+    await worker.scheduled({ cron: "13 * * * *" }, { DB: db, TELEGRAM_BOT_TOKEN: BOT_TOKEN, ADMIN_TELEGRAM_USER_ID: "80085", OWNER_ALERT_BOT_TOKEN: "alert-token", FETCH: fetcher }, { waitUntil() {} });
     expect(sent.length).toBe(0);
   });
 

@@ -302,12 +302,11 @@ describe("scheduled cron batch runs on the real schema (regression 06.11.2026)",
     expect(generation.status).toBe("queued");
   });
 
-  it("hourly health cron reads webhook freshness via received_at without throwing", async () => {
+  it("hourly health cron survives a broken getWebhookInfo response without throwing", async () => {
     const db = createDb();
-    await db.prepare("INSERT INTO webhook_events (id,provider,event_type,payload_json,received_at) VALUES (?,?,?,?,datetime('now','-3 hours'))")
-      .bind("tg:main:1", "tg:main", "update", "{}").run();
+    // fetcher возвращает объект без .json() — checkBotWebhooks обязан
+    // проглотить ошибку и не уронить scheduled() (алерт не настроен).
     const fetcher = async () => ({ ok: true });
-    // ADMIN_TELEGRAM_USER_ID пуст → алерт не настроен, но SELECT обязан выполниться.
-    await expect(worker.scheduled({ cron: "13 * * * *" }, { DB: db, FETCH: fetcher }, { waitUntil() {} })).resolves.toBeUndefined();
+    await expect(worker.scheduled({ cron: "13 * * * *" }, { DB: db, TELEGRAM_BOT_TOKEN: "telegram-token", FETCH: fetcher }, { waitUntil() {} })).resolves.toBeUndefined();
   });
 });

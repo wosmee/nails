@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { handleBotRoute } from "./bots.js";
+import { handleBotRoute, BOT_KINDS, _internals as botInternals } from "./bots.js";
 import { userRole as botUserRole, ROLE_ADMIN } from "./bot-roles.js";
 import { normalizeShape } from "./bot-catalog.js";
 import { generationRequest, generateImages, refundGeneration, refillDailyAllowances, todayUTC } from "./ai.js";
@@ -1085,28 +1085,28 @@ export default {
         env.DB.prepare("DELETE FROM request_rate_limits WHERE created_at < datetime('now','-25 hours')"),
       ]);
     } else {
-      // Полу-часовой health-прогон: ловим «молчащих ботов» — апдейты в
-      // webhook_events не приходят больше часа (октябрьский простой 4.3 ч
-      // тогда ловился только руками). Алерт идёт владельцу через тот же
-      // reportCriticalEvent, что и остальные критические события.
+      // Hourly health-прогон. До 07.11.2026 мерили «молчание» webhook_events:
+      // час без входящих апдейтов — и владелец получал алерт, хотя боты здоровы
+      // (вечером/ночью сообщений просто нет — ложные срабатывания, спам
+      // 07.11). Настоящий признак поломки знает Telegram: getWebhookInfo
+      // возвращает снятый вебхук и last_error_message при ошибках доставки
+      // (октябрьский простой 4.3 ч был именно таким — апдейты не доставлялись).
       try {
-        const stale = await env.DB.prepare("SELECT provider AS kind, MAX(received_at) AS last_ts FROM webhook_events WHERE provider LIKE 'tg:%' AND received_at >= datetime('now','-7 days') GROUP BY provider").all();
-        const offenders = [];
-        for (const row of stale.results || []) {
-          const hoursIdle = hoursBetween(row.last_ts);
-          if (hoursIdle > 1) offenders.push(`${row.kind || row.provider}: тих уже ${hoursIdle.toFixed(1)} ч (посл. ${row.last_ts})`);
-        }
-        if (offenders.length) {
-          const alerted = await reportSilentBots(env, offenders);
-          console.log("silent-bot check", JSON.stringify({ offenders, alerted }));
+        const problems = await checkBotWebhooks(env);
+        if (problems.length) {
+          const alerted = await reportSilentBots(env, problems);
+          console.log("bot health check", JSON.stringify({ problems, alerted }));
         }
       } catch (error) {
-        console.error("silent-bot check failed", error?.message || error);
+        console.error("bot health check failed", error?.message || error);
       }
     }
   },
 };
 
+// Обработчик очереди веб-генераций (минутный cron '* * * * *').
+// waitUntil живёт ~30 с после ответа, генерация — минуты: строка 'queued' с
+// input_json (миграция 0023) — источник истины, выполнение здесь.
 async function processQueuedGenerations(env) {
   // Окно: не младше 1 минуты (даём шанс in-flight waitUntil/бот-пути, чтобы не
   // задвоить AI-вызов) и не старше 20 минут — с запасом до expiry-батча (30 мин),
@@ -1134,7 +1134,7 @@ async function processQueuedGenerations(env) {
       console.error("queued generation failed", row.id, error?.message || error);
       await refundGeneration(env.DB, { id: row.id, entitlementId: row.entitlement_id });
       try { await reportCriticalEvent(env.DB, env, "generation_failure"); } catch (alertError) { console.error("critical alert failed", alertError?.message || alertError); }
-      // Как в runWebsiteGenerationBackground: мини-апп обещал «бот пришлёт» —
+      // Как в runWebsiteGenerationBackground: мини-апп обещал «бот придёт» —
       // провал тоже должен прийти ботом, иначе юзер ждёт вечно.
       try {
         const token = String(env.TELEGRAM_BOT_TOKEN || "").trim();
@@ -1151,12 +1151,32 @@ async function processQueuedGenerations(env) {
   }
 }
 
-// Возраст строки (SQLite datetime 'YYYY-MM-DD HH:MM:SS', UTC) в часах.
-// Проверяем полученные от D1 поля (received_at), а не выдуманную колонку ts.
-function hoursBetween(sqlTs) {
-  const parsed = Date.parse(String(sqlTs || "").replace(" ", "T") + "Z");
-  if (!Number.isFinite(parsed)) return 0;
-  return (Date.now() - parsed) / 3600000;
+// Состояние вебхуков четырёх ботов глазами Telegram. Молчание без ошибок
+// доставки — это здоровый бот без трафика, в problems не попадает.
+async function checkBotWebhooks(env) {
+  const fetcher = env.FETCH || fetch;
+  const apiRoot = String(env.TG_API_ROOT || "https://api.telegram.org");
+  const problems = [];
+  for (const kind of BOT_KINDS) {
+    const token = botInternals.tokenFor(kind, env);
+    if (!token) continue;
+    let info = null;
+    try {
+      const response = await fetcher(`${apiRoot}/bot${token}/getWebhookInfo`);
+      if (response.ok) info = (await response.json())?.result || null;
+    } catch { /* сеть недоступна — не повод для алерта */ }
+    if (!info) continue;
+    const label = `${botInternals.BOT_LABELS[kind]} (${kind})`;
+    if (!info.url) {
+      problems.push(`${label}: вебхук снят — выполните /tg/bootstrap`);
+      continue;
+    }
+    const lastErrorAge = info.last_error_date ? Date.now() / 1000 - Number(info.last_error_date) : Infinity;
+    if (info.last_error_message && lastErrorAge < 3 * 3600) {
+      problems.push(`${label}: Telegram не доставляет апдейты: ${String(info.last_error_message).slice(0, 120)}`);
+    }
+  }
+  return problems;
 }
 
 // Прямой алерт владельцу (не через reportCriticalEvent: тот нужен для
