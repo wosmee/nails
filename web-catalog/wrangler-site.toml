@@ -5,3 +5,13 @@ main = "./proxy-worker.js"
 
 [assets]
 directory = "./dist"
+binding = "ASSETS"
+# Воркер обязан видеть запрос ПЕРЕД asset-роутером: API-пути проксируются,
+# статика отдаётся через env.ASSETS.fetch внутри proxy-worker.
+run_worker_first = true
+
+# Прокси к API идёт service binding'ом (fetch к workers.dev между воркерами
+# одного аккаунта блокируется — error 1042), реальный адрес в git не попадает.
+[[services]]
+binding = "API"
+service = "nailmood-api"

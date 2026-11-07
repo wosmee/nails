@@ -1,0 +1,12 @@
+# Конфиг Pages-проекта nailmood (wrangler ≥3.78 поддерживает wrangler.toml
+# для Pages). Деплой: `wrangler pages deploy --branch main` из этого каталога.
+name = "nailmood"
+compatibility_date = "2026-08-17"
+pages_build_output_dir = "./dist"
+
+# Functions-прокси ходит в API-воркер service binding'ом: fetch к
+# workers.dev другого воркера того же аккаунта блокируется (error 1042),
+# а реальный адрес API не должен светиться ни в git, ни в браузере.
+[[services]]
+binding = "API"
+service = "nailmood-api"
