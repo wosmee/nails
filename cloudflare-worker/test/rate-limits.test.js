@@ -246,7 +246,7 @@ describe("scheduled maintenance", () => {
     expect(sent.length).toBe(1);
     expect(sent[0].url).toContain("botalert-token/sendMessage");
     expect(sent[0].body.chat_id).toBe("80085");
-    expect(sent[0].body.text).toContain("боты молчат");
+    expect(sent[0].body.text).toContain("tg:main: тих уже");
     // cooldown-строка записана после доставки алерта
     expect(db.calls.some(call => String(call.sql).includes("INSERT INTO critical_alert_cooldowns") && call.args.includes("silent_bots"))).toBe(true);
   });

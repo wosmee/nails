@@ -94,7 +94,7 @@ export async function refillDailyAllowances(db, userId) {
   `).bind(userId).run();
 }
 
-export async function generationRequest(db, user, references) {
+export async function generationRequest(db, user, references, preferences = "") {
   validateReferenceImages(references);
   // Top up any subscription that has a fresh daily allowance before reserving a
   // generation, so "N per day" is enforced at request time and does not depend
@@ -106,7 +106,7 @@ export async function generationRequest(db, user, references) {
   const reserved = await db.prepare("UPDATE entitlements SET generations_remaining=generations_remaining-1 WHERE id=? AND generations_remaining>0").bind(entitlement.id).run();
   if (!reserved.meta?.changes) throw new Error("No active generation access");
   const id = randomUUID();
-  await db.prepare("INSERT INTO generations (id,user_id,entitlement_id,status) VALUES (?,?,?,'queued')").bind(id, user.id, entitlement.id).run();
+  await db.prepare("INSERT INTO generations (id,user_id,entitlement_id,status,input_json) VALUES (?,?,?,'queued',?)").bind(id, user.id, entitlement.id, JSON.stringify({ references, preferences })).run();
   return { id, entitlementId: entitlement.id };
 }
 

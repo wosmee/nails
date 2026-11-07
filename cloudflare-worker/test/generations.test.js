@@ -55,7 +55,7 @@ describe("website generations", () => {
     });
     await generationRequest(db, { id: "user_1" }, [{ ...validReference() }]);
     expect(db.calls.some(call => String(call.sql).includes("UPDATE entitlements SET generations_remaining=generations_remaining-1"))).toBe(true);
-    expect(db.calls.some(call => String(call.sql).includes("INSERT INTO generations (id,user_id,entitlement_id,status)"))).toBe(true);
+    expect(db.calls.some(call => String(call.sql).includes("INSERT INTO generations (id,user_id,entitlement_id,status,input_json)"))).toBe(true);
   });
 
   it("validates binary signatures, byte size, dimensions, pixels, and reference count before reserving access", async () => {
@@ -386,7 +386,7 @@ describe("website generations", () => {
   it("refills all active subscriptions on the nightly cron", async () => {
     const db = dbMock();
     const prepared = [];
-    db.prepare = (sql) => { prepared.push(sql); return { bind(..._a) { return this; }, async run() { return { success: true, meta: { changes: 1 } }; } }; };
+    db.prepare = (sql) => { prepared.push(sql); return { bind(..._a) { return this; }, async run() { return { success: true, meta: { changes: 1 } }; }, async all() { return { results: [] }; }, async first() { return null; } }; };
     db.batch = async (statements) => statements.map(() => ({ success: true, meta: { changes: 1 } }));
     await worker.scheduled({}, { DB: db }, { waitUntil() {} });
     expect(prepared.some(sql => String(sql).includes("daily_generations") && String(sql).includes("allowance_date") && String(sql).includes("generations_remaining = daily_generations"))).toBe(true);

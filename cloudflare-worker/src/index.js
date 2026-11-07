@@ -773,7 +773,7 @@ export default {
         const running = await env.DB.prepare("SELECT COUNT(*) AS count FROM generations WHERE user_id=? AND status IN ('running','queued')").bind(user.id).first();
         if ((running?.count || 0) >= 1) return json({ error: "Предыдущая генерация ещё выполняется." }, 429, request);
         await trackAnalyticsEvent(env.DB, user.id, "generation_started");
-        generation = await generationRequest(env.DB, user, parsedReferences);
+        generation = await generationRequest(env.DB, user, parsedReferences, typeof parsedPreferences === "string" ? parsedPreferences : "");
         references = parsedReferences;
         preferences = typeof parsedPreferences === "string" ? parsedPreferences : "";
       } catch (error) {
@@ -782,11 +782,12 @@ export default {
         try { await reportCriticalEvent(env.DB, env, "generation_failure"); } catch (alertError) { console.error("critical alert failed", alertError?.message || alertError); }
         return json({ error: "Не удалось создать идеи." }, 502, request);
       }
-      // Генерация уходит в фон (паттерн бот-пути runGenerationBackground):
-      // мини-апп получает ответ сразу, картинки доставляет бот в Telegram.
-      const task = runWebsiteGenerationBackground(env, { generation, user, references, preferences });
-      if (executionCtx?.waitUntil) executionCtx.waitUntil(task);
-      else await task;
+      // waitUntil живёт максимум ~30 с после ответа (лимит CF Workers), а
+      // генерация занимает минуты — в проде она здесь НЕ запускается: строка
+      // остаётся 'queued' с input_json и её забирает минутный cron
+      // (processQueuedGenerations). Синхронный fallback — только для тестов
+      // без executionCtx.
+      if (!executionCtx?.waitUntil) await runWebsiteGenerationBackground(env, { generation, user, references, preferences });
       return json({ id: generation.id, queued: true }, 202, request);
     }
     if (request.method === "POST" && url.pathname === "/payments") {
@@ -1043,6 +1044,10 @@ export default {
     return json({ error: "not found" }, 404, request);
   },
   async scheduled(event, env, ctx) {
+    if (event?.cron === "* * * * *") {
+      await processQueuedGenerations(env);
+      return;
+    }
     await env.DB.batch([
       // Reset every active subscription to its per-day allowance. Runs nightly so
       // balances recover at midnight even without any generation activity.
@@ -1089,7 +1094,7 @@ export default {
         const offenders = [];
         for (const row of stale.results || []) {
           const hoursIdle = hoursBetween(row.last_ts);
-          if (hoursIdle > 1) offenders.push(`${row.provider}: тих уже ${hoursIdle.toFixed(1)} ч (посл. ${row.last_ts})`);
+          if (hoursIdle > 1) offenders.push(`${row.kind || row.provider}: тих уже ${hoursIdle.toFixed(1)} ч (посл. ${row.last_ts})`);
         }
         if (offenders.length) {
           const alerted = await reportSilentBots(env, offenders);
@@ -1101,6 +1106,34 @@ export default {
     }
   },
 };
+
+async function processQueuedGenerations(env) {
+  // Окно: не младше 1 минуты (даём шанс in-flight waitUntil/бот-пути, чтобы не
+  // задвоить AI-вызов) и не старше 30 минут (дальше запись забирает expiry-батч
+  // с возвратом кредита). Одна задача на тик — cron живёт до 15 мин, генерация
+  // ~5-6 мин, следующая подхватится следующим тиком.
+  const rows = await env.DB.prepare("SELECT g.id,g.entitlement_id,g.user_id,g.input_json,u.telegram_id FROM generations g JOIN users u ON u.id=g.user_id WHERE g.status='queued' AND g.created_at <= datetime('now','-1 minutes') AND g.created_at >= datetime('now','-30 minutes') ORDER BY g.created_at LIMIT 1").all();
+  for (const row of rows.results || []) {
+    const claimed = await env.DB.prepare("UPDATE generations SET status='running' WHERE id=? AND status='queued'").bind(row.id).run();
+    if (!claimed.meta?.changes) continue;
+    try {
+      const input = JSON.parse(row.input_json || "{}");
+      const images = await generateImages(env, input.references || [], input.preferences || "");
+      await env.DB.prepare("UPDATE generations SET status='succeeded',completed_at=datetime('now') WHERE id=? AND status='running'").bind(row.id).run();
+      await trackAnalyticsEvent(env.DB, row.user_id, "generation_succeeded");
+      try {
+        await deliverGenerationToTelegram(env, row.telegram_id, images);
+        await env.DB.prepare("UPDATE generations SET delivered=1 WHERE id=?").bind(row.id).run();
+      } catch (deliveryError) {
+        console.error("queued generation delivery failed", row.id, deliveryError?.message || deliveryError);
+      }
+    } catch (error) {
+      console.error("queued generation failed", row.id, error?.message || error);
+      await refundGeneration(env.DB, { id: row.id, entitlementId: row.entitlement_id });
+      try { await reportCriticalEvent(env.DB, env, "generation_failure"); } catch (alertError) { console.error("critical alert failed", alertError?.message || alertError); }
+    }
+  }
+}
 
 // Возраст строки (SQLite datetime 'YYYY-MM-DD HH:MM:SS', UTC) в часах.
 // Проверяем полученные от D1 поля (received_at), а не выдуманную колонку ts.

@@ -248,6 +248,56 @@ describe("scheduled cron batch runs on the real schema (regression 06.11.2026)",
     expect((await db.prepare("SELECT COUNT(*) AS n FROM webhook_events").first()).n).toBe(0);
   });
 
+  it("minute cron claims a queued site generation and refunds it when the provider is down", async () => {
+    // Регрессия 07.11.2026: waitUntil живёт ~30 с, генерация — минуты; строка
+    // оставалась 'queued' навсегда, а кредит был списан. Минутный cron обязан
+    // забрать queued-запись (claim → running), а при сбое — вернуть кредит.
+    const db = createDb();
+    const userId = randomUUID();
+    const entitlementId = randomUUID();
+    const generationId = randomUUID();
+    await db.prepare("INSERT INTO users (id,telegram_id,role) VALUES (?,?,?)").bind(userId, "42", "user").run();
+    await db.prepare("INSERT INTO entitlements (id,user_id,product_type,product_name,generations_total,generations_remaining,expires_at,source) VALUES (?,?,?,?,?,0,datetime('now','+3 days'),'yookassa')")
+      .bind(entitlementId, userId, "package", "Старт", 5).run();
+    await db.prepare("INSERT INTO generations (id,user_id,entitlement_id,status,created_at,input_json) VALUES (?,?,?,'queued',datetime('now','-2 minutes'),?)")
+      .bind(generationId, userId, entitlementId, JSON.stringify({ references: [validPngReference()], preferences: "" })).run();
+
+    await expect(worker.scheduled({ cron: "* * * * *" }, {
+      DB: db, TELEGRAM_BOT_TOKEN: "telegram-token", TG_API_ROOT: "https://tg.example",
+      AI_API_KEY: "k", AI_BASE_URL: "https://ai.example", AI_MODEL: "vision",
+      IMAGE_AI_API_KEY: "k", IMAGE_AI_BASE_URL: "https://ai.example", IMAGE_AI_MODEL: "image",
+      FETCH: async (url) => String(url).includes("/bottelegram-token/")
+        ? Response.json({ ok: true, result: { message_id: 1 } })
+        : new Response("provider down", { status: 400 }),
+    }, { waitUntil() {} })).resolves.toBeUndefined();
+
+    const generation = await db.prepare("SELECT status,refunded FROM generations WHERE id=?").bind(generationId).first();
+    expect(generation.status).toBe("failed");
+    const entitlement = await db.prepare("SELECT generations_remaining FROM entitlements WHERE id=?").bind(entitlementId).first();
+    expect(entitlement.generations_remaining).toBe(1); // кредит возвращён ровно один раз
+  });
+
+  it("minute cron leaves a fresh queued generation to the in-flight request handler", async () => {
+    // Окно claim'а — не младше 1 минуты: свежая запись ещё обслуживается
+    // синхронным путём запроса, cron её не перехватывает (нет двойного AI-вызова).
+    const db = createDb();
+    const userId = randomUUID();
+    const entitlementId = randomUUID();
+    const generationId = randomUUID();
+    await db.prepare("INSERT INTO users (id,telegram_id,role) VALUES (?,?,?)").bind(userId, "42", "user").run();
+    await db.prepare("INSERT INTO entitlements (id,user_id,product_type,product_name,generations_total,generations_remaining,expires_at,source) VALUES (?,?,?,?,?,0,datetime('now','+3 days'),'yookassa')")
+      .bind(entitlementId, userId, "package", "Старт", 5).run();
+    await db.prepare("INSERT INTO generations (id,user_id,entitlement_id,status,created_at,input_json) VALUES (?,?,?,'queued',datetime('now'),?)")
+      .bind(generationId, userId, entitlementId, "{}").run();
+
+    let providerCalls = 0;
+    await worker.scheduled({ cron: "* * * * *" }, { DB: db, FETCH: async () => { providerCalls += 1; return Response.json({}); } }, { waitUntil() {} });
+
+    expect(providerCalls).toBe(0);
+    const generation = await db.prepare("SELECT status FROM generations WHERE id=?").bind(generationId).first();
+    expect(generation.status).toBe("queued");
+  });
+
   it("hourly health cron reads webhook freshness via received_at without throwing", async () => {
     const db = createDb();
     await db.prepare("INSERT INTO webhook_events (id,provider,event_type,payload_json,received_at) VALUES (?,?,?,?,datetime('now','-3 hours'))")
