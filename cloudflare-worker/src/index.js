@@ -1109,10 +1109,13 @@ export default {
 
 async function processQueuedGenerations(env) {
   // Окно: не младше 1 минуты (даём шанс in-flight waitUntil/бот-пути, чтобы не
-  // задвоить AI-вызов) и не старше 30 минут (дальше запись забирает expiry-батч
-  // с возвратом кредита). Одна задача на тик — cron живёт до 15 мин, генерация
-  // ~5-6 мин, следующая подхватится следующим тиком.
-  const rows = await env.DB.prepare("SELECT g.id,g.entitlement_id,g.user_id,g.input_json,u.telegram_id FROM generations g JOIN users u ON u.id=g.user_id WHERE g.status='queued' AND g.created_at <= datetime('now','-1 minutes') AND g.created_at >= datetime('now','-30 minutes') ORDER BY g.created_at LIMIT 1").all();
+  // задвоить AI-вызов) и не старше 20 минут — с запасом до expiry-батча (30 мин),
+  // чтобы взятая в работу запись гарантированно завершилась ДО того, как hourly
+  // cron её экспайрит (иначе гонка: юзер получил бы и картинки, и возврат кредита).
+  // Записи старше 20 мин не трогаем — их снимает expiry-батч с возвратом кредита.
+  // Одна задача на тик — cron живёт до 15 мин, генерация ~5-6 мин, следующая
+  // подхватится следующим тиком.
+  const rows = await env.DB.prepare("SELECT g.id,g.entitlement_id,g.user_id,g.input_json,u.telegram_id FROM generations g JOIN users u ON u.id=g.user_id WHERE g.status='queued' AND g.created_at <= datetime('now','-1 minutes') AND g.created_at >= datetime('now','-20 minutes') ORDER BY g.created_at LIMIT 1").all();
   for (const row of rows.results || []) {
     const claimed = await env.DB.prepare("UPDATE generations SET status='running' WHERE id=? AND status='queued'").bind(row.id).run();
     if (!claimed.meta?.changes) continue;
@@ -1131,6 +1134,19 @@ async function processQueuedGenerations(env) {
       console.error("queued generation failed", row.id, error?.message || error);
       await refundGeneration(env.DB, { id: row.id, entitlementId: row.entitlement_id });
       try { await reportCriticalEvent(env.DB, env, "generation_failure"); } catch (alertError) { console.error("critical alert failed", alertError?.message || alertError); }
+      // Как в runWebsiteGenerationBackground: мини-апп обещал «бот пришлёт» —
+      // провал тоже должен прийти ботом, иначе юзер ждёт вечно.
+      try {
+        const token = String(env.TELEGRAM_BOT_TOKEN || "").trim();
+        if (token) {
+          const fetcher = env.FETCH || fetch;
+          const apiRoot = String(env.TG_API_ROOT || "https://api.telegram.org");
+          await fetcher(`${apiRoot}/bot${token}/sendMessage`, {
+            method: "POST", headers: { "content-type": "application/json" },
+            body: JSON.stringify({ chat_id: String(row.telegram_id), text: "⚠️ Генерация не удалась. Списанная генерация возвращена — попробуй ещё раз из мини-приложения." }),
+          });
+        }
+      } catch (notifyError) { console.error("generation failure notice failed", notifyError?.message || notifyError); }
     }
   }
 }

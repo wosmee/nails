@@ -262,19 +262,23 @@ describe("scheduled cron batch runs on the real schema (regression 06.11.2026)",
     await db.prepare("INSERT INTO generations (id,user_id,entitlement_id,status,created_at,input_json) VALUES (?,?,?,'queued',datetime('now','-2 minutes'),?)")
       .bind(generationId, userId, entitlementId, JSON.stringify({ references: [validPngReference()], preferences: "" })).run();
 
+    const failureNotices = [];
     await expect(worker.scheduled({ cron: "* * * * *" }, {
       DB: db, TELEGRAM_BOT_TOKEN: "telegram-token", TG_API_ROOT: "https://tg.example",
       AI_API_KEY: "k", AI_BASE_URL: "https://ai.example", AI_MODEL: "vision",
       IMAGE_AI_API_KEY: "k", IMAGE_AI_BASE_URL: "https://ai.example", IMAGE_AI_MODEL: "image",
-      FETCH: async (url) => String(url).includes("/bottelegram-token/")
-        ? Response.json({ ok: true, result: { message_id: 1 } })
-        : new Response("provider down", { status: 400 }),
+      FETCH: async (url) => {
+        if (String(url).includes("/bottelegram-token/")) { failureNotices.push(String(url)); return Response.json({ ok: true, result: { message_id: 1 } }); }
+        return new Response("provider down", { status: 400 });
+      },
     }, { waitUntil() {} })).resolves.toBeUndefined();
 
     const generation = await db.prepare("SELECT status,refunded FROM generations WHERE id=?").bind(generationId).first();
     expect(generation.status).toBe("failed");
     const entitlement = await db.prepare("SELECT generations_remaining FROM entitlements WHERE id=?").bind(entitlementId).first();
     expect(entitlement.generations_remaining).toBe(1); // кредит возвращён ровно один раз
+    // Провал доложен юзеру ботом (мини-апп закрыт — ждёт сообщения).
+    expect(failureNotices.some(url => url.endsWith("/sendMessage"))).toBe(true);
   });
 
   it("minute cron leaves a fresh queued generation to the in-flight request handler", async () => {
