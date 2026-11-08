@@ -3,6 +3,7 @@
 // используют ОДИН код валидации референсов, резервирования entitlement и вызова
 // vision/image провайдеров. Поведение не изменено — чистое перемещение.
 import { randomUUID } from "node:crypto";
+import { normalizeGenerationMediaUrl } from "./generation-delivery.js";
 
 const REFERENCE_LIMITS = Object.freeze({ maxReferences: 6, maxBytes: 2 * 1024 * 1024, maxWidth: 8192, maxHeight: 8192, maxPixels: 25_000_000 });
 
@@ -153,42 +154,14 @@ function extractImageUrl(content) {
   return match ? match[1].trim() : "";
 }
 
-// Медиа-хост токифи отдаёт картинки с голого IP (http://185.x.x.x:4100), но из
-// CF-воркера прямой IP режется Cloudflare "error 1003: direct IP access" (403).
-// Тот же контент доступен по домену https://tokify.sale/<path> — подменяем хост.
-// (Снаружи CF прямой IP работает, изнутри — нет; живая проба 26.10.2026.)
-function toDomainMediaUrl(url) {
-  try {
-    const parsed = new URL(url);
-    if (parsed.port === "4100") {
-      return `https://tokify.sale${parsed.pathname}${parsed.search}`;
-    }
-    return url;
-  } catch {
-    return url;
-  }
-}
-
-// Ссылка на картинку временная — скачиваем сразу. Большие тела из CF обрываются
-// "Network connection lost" (жёстче при параллельных загрузках), поэтому ретраи
-// стоят вокруг ЧТЕНИЯ тела: обрыв на середине — заново с начала, до 6 попыток.
-async function downloadImageAsDataUrl(fetcher, url, attempts = 6) {
-  let lastError = null;
-  for (let attempt = 0; attempt < attempts; attempt += 1) {
-    try {
-      const response = await fetcher(toDomainMediaUrl(url), { headers: { "User-Agent": "nailmood-generator" } });
-      if (!response.ok) throw new Error(`Image download failed: ${response.status}`);
-      const bytes = new Uint8Array(await response.arrayBuffer());
-      let binary = "";
-      for (let offset = 0; offset < bytes.length; offset += 0x8000) binary += String.fromCharCode.apply(null, bytes.subarray(offset, offset + 0x8000));
-      return `data:image/png;base64,${btoa(binary)}`;
-    } catch (error) {
-      lastError = error;
-      await new Promise(resolve => setTimeout(resolve, 1500));
-    }
-  }
-  throw lastError;
-}
+// 08.11.2026: скачивание картинок провайдера из воркера снято ЦЕЛИКОМ. Медиа-хост
+// tokify перестал отдавать тела в CF: заголовки 200 за ~150 мс, тело рвётся
+// "Network connection lost" ровно на ~40 с (и на range-запросе 1 МБ тоже),
+// прямой IP режется 403 error 1003. Из Node те же ссылки качаются за секунду —
+// виноват исходящий канал воркера, а не провайдер. Ретраи вокруг чтения тела не
+// помогали: обрыв стабильный, а не транзиентный (tmp/gen-probe/probe-result2.json).
+// Теперь генерация возвращает ССЫЛКИ, а картинку тянет сам Telegram
+// (generation-delivery.js).
 
 export async function generateImages(env, references, preferences) {
   const fetcher = env.FETCH || fetch;
@@ -218,10 +191,10 @@ export async function generateImages(env, references, preferences) {
   const mood = vision.json?.choices?.[0]?.message?.content?.trim();
   if (!mood) throw new Error("Vision API returned no moodboard analysis");
   const prompt = `Create an original, realistic manicure concept image. Use this moodboard interpretation only as high-level inspiration: ${mood}. User preferences: ${typeof preferences === "string" && preferences.trim() ? preferences.trim() : "balanced original interpretation"}. Do not copy exact designs, logos, text, or identifiable artwork. Show a clean close-up of one hand with well-formed nails, natural anatomy and coherent lighting. No text, watermark, collage, or multiple hands.`;
-  // 26.10.2026: вариации генерируются ПОСЛЕДОВАТЕЛЬНО. Параллельные 5-МБ
-  // скачивания из CF обрывает "Network connection lost" чаще, чем ретраи
-  // успевают спасти, и генерация падает целиком. Последовательный режим
-  // медленнее (3 × ~60 с), но живой приёмкой подтверждено: по одной — доезжает.
+  // 08.11.2026: вариации по-прежнему ПОСЛЕДОВАТЕЛЬНО — провайдер отвечает
+  // 35–60 с на вызов, параллельные запросы чаще ловят "Upstream error".
+  // Возвращаем ССЫЛКИ провайдера (нормализованные на домен): байты тянет
+  // Telegram, воркер их не читает вовсе.
   const images = [];
   for (let index = 1; index <= 3; index += 1) {
     const response = await fetchJsonWithTransientRetries(fetcher, `${imageBaseUrl.replace(/\/$/, "")}/chat/completions`, {
@@ -236,7 +209,7 @@ export async function generateImages(env, references, preferences) {
     const content = response.json?.choices?.[0]?.message?.content;
     const url = extractImageUrl(content);
     if (!url) throw new Error("Image API returned no image");
-    images.push(await downloadImageAsDataUrl(fetcher, url));
+    images.push(normalizeGenerationMediaUrl(url));
   }
   return images;
 }

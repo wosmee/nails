@@ -3,6 +3,7 @@ import { handleBotRoute, BOT_KINDS, _internals as botInternals } from "./bots.js
 import { userRole as botUserRole, ROLE_ADMIN } from "./bot-roles.js";
 import { normalizeShape } from "./bot-catalog.js";
 import { generationRequest, generateImages, refundGeneration, refillDailyAllowances, todayUTC } from "./ai.js";
+import { deliverGeneratedImages } from "./generation-delivery.js";
 import { PRODUCTS } from "./products.js";
 import { toggleFavorite } from "./favorites.js";
 import { enforceRateLimit, INTERNAL_GENERATION_LIMITS, internalGenerationGlobalLimit } from "./ratelimit.js";
@@ -283,24 +284,17 @@ function clientIp(request) {
 // (как notifyReviewBot из bot-main.js: fetch к Bot API, multipart для фото).
 // Пользователь мини-аппа может закрыть раздел сразу после запуска — результат
 // придёт сообщением бота, а не HTTP-ответом, который умрёт вместе с вкладкой.
-export async function deliverGenerationToTelegram(env, telegramId, images) {
+// 08.11.2026: images — ССЫЛКИ провайдера (не data URL): тела картинок из CF не
+// читаются вовсе, файл тянет Telegram (см. generation-delivery.js).
+export async function deliverGenerationToTelegram(env, telegramId, images, generationId = "") {
   const token = String(env.TELEGRAM_BOT_TOKEN || "").trim();
   if (!token) throw new Error("main bot token is not configured");
+  await deliverGeneratedImages({
+    db: env.DB, env, token, apiRoot: env.TG_API_ROOT, chatId: telegramId,
+    urls: images, generationId,
+  });
   const fetcher = env.FETCH || fetch;
   const apiRoot = String(env.TG_API_ROOT || "https://api.telegram.org");
-  for (let index = 0; index < images.length; index += 1) {
-    const dataUrl = String(images[index] || "");
-    const match = /^data:image\/(png|jpe?g|webp);base64,(.*)$/s.exec(dataUrl);
-    if (!match) throw new Error("generated image is not a data URL");
-    const binary = atob(match[2]);
-    const bytes = Uint8Array.from(binary, char => char.charCodeAt(0));
-    const form = new FormData();
-    form.set("chat_id", String(telegramId));
-    form.set("photo", new Blob([bytes], { type: `image/${match[1] === "jpeg" ? "jpeg" : match[1]}` }), `nailmood-ai-idea-${index + 1}.png`);
-    form.set("caption", `✨ AI-концепт ${index + 1}/${images.length}`);
-    const response = await fetcher(`${apiRoot}/bot${token}/sendPhoto`, { method: "POST", body: form });
-    if (!response.ok) throw new Error(`sendPhoto failed: ${response.status}`);
-  }
   const finalText = "Готово: 3 AI-концепта по твоему запросу из сайта. Это идеи для вдохновения — мастер может адаптировать их под реальную технику.";
   const response = await fetcher(`${apiRoot}/bot${token}/sendMessage`, {
     method: "POST", headers: { "content-type": "application/json" },
@@ -315,7 +309,7 @@ export async function runWebsiteGenerationBackground(env, { generation, user, re
     await env.DB.prepare("UPDATE generations SET status='succeeded',completed_at=datetime('now') WHERE id=? AND status IN ('queued','running')").bind(generation.id).run();
     await trackAnalyticsEvent(env.DB, user.id, "generation_succeeded");
     try {
-      await deliverGenerationToTelegram(env, user.telegram_id, images);
+      await deliverGenerationToTelegram(env, user.telegram_id, images, generation.id);
       await env.DB.prepare("UPDATE generations SET delivered=1 WHERE id=?").bind(generation.id).run();
     } catch (deliveryError) {
       // Картинки сгенерированы и кредит уже потрачен честно — провал доставки
@@ -1183,7 +1177,7 @@ async function processQueuedGenerations(env) {
       await env.DB.prepare("UPDATE generations SET status='succeeded',completed_at=datetime('now') WHERE id=? AND status='running'").bind(row.id).run();
       await trackAnalyticsEvent(env.DB, row.user_id, "generation_succeeded");
       try {
-        await deliverGenerationToTelegram(env, row.telegram_id, images);
+        await deliverGenerationToTelegram(env, row.telegram_id, images, row.id);
         await env.DB.prepare("UPDATE generations SET delivered=1 WHERE id=?").bind(row.id).run();
       } catch (deliveryError) {
         console.error("queued generation delivery failed", row.id, deliveryError?.message || deliveryError);

@@ -94,7 +94,7 @@ beforeAll(async () => {
         res.setHeader("content-type", "application/json");
         return res.end(JSON.stringify({ choices: [{ message: { content: "нежный молочный вайб" } }] }));
       }
-      if (req.url.endsWith("/media/generated.png")) {
+      if (req.url.includes("/media/generated.png")) {
         res.setHeader("content-type", "image/png");
         return res.end(Buffer.from(PNG_BYTES));
       }
@@ -122,6 +122,8 @@ function envFor(db, extra = {}) {
     ADMIN_TELEGRAM_USER_ID: String(OWNER_ID),
     AI_API_KEY: "vision-key", AI_BASE_URL: `${apiRoot}/ai`, AI_MODEL: "vision",
     IMAGE_AI_API_KEY: "image-key", IMAGE_AI_BASE_URL: `${apiRoot}/ai`, IMAGE_AI_MODEL: "image",
+    // Провайдерская ссылка идёт через image-CDN; в тестах CDN — тот же мок-сервер.
+    IMAGE_PROXY_ROOT: `${apiRoot}/cdn`,
     ...extra,
   };
 }
@@ -499,6 +501,17 @@ describe("клиентский бот (фаза 3)", () => {
     const photos = sends("sendPhoto");
     expect(photos.length).toBe(3);
     expect(photos[0].payload.caption).toContain("AI-концепт 1/3");
+    // 08.11.2026: картинка провайдера приходит байтами через image-CDN (Photon),
+// в Telegram уходит файлом; копия ложится в media_blobs и output_json.
+    expect(photos[0].payload.photo).not.toMatch(/^https?:/);
+    expect(photos[0].payload.__files).toBe(1);
+    const copies = await db.prepare("SELECT COUNT(*) AS n FROM media_blobs").first();
+    expect(copies.n).toBe(3);
+    const genRow = await db.prepare("SELECT output_json FROM generations").first();
+    expect(JSON.parse(genRow.output_json)).toHaveLength(3);
+    expect(JSON.parse(genRow.output_json)[0]).toMatchObject({ fileId: "p1" });
+    expect(JSON.parse(genRow.output_json)[0].blobId).toBeGreaterThan(0);
+    expect(JSON.parse(genRow.output_json)[0].sizeBytes).toBe(PNG_BYTES.length);
     const finalEdit = sends("editMessageText").find(c => String(c.payload.text).includes("Готово: 3 AI-концепта"));
     expect(finalEdit).toBeTruthy();
     // Entitlement списан, генерация succeeded, референсы удалены, состояние сброшено.

@@ -36,6 +36,7 @@ import { designPage, filterOptions, favoriteDesigns } from "./bot-catalog.js";
 import { analyzeImage, IrrelevantImageError } from "./analyze.js";
 import { toggleFavorite, isFavorite } from "./favorites.js";
 import { generationRequest, generateImages, refundGeneration, todayUTC } from "./ai.js";
+import { deliverGeneratedImages } from "./generation-delivery.js";
 import { enforceRateLimit, internalGenerationGlobalLimit } from "./ratelimit.js";
 import { reportCriticalEvent } from "./alerts.js";
 import { PRODUCTS, PACKAGE_PRODUCTS, SUBSCRIPTION_PRODUCTS } from "./products.js";
@@ -187,11 +188,6 @@ function bytesToDataUrl(bytes, mime) {
   let binary = "";
   for (let offset = 0; offset < bytes.length; offset += 0x8000) binary += String.fromCharCode.apply(null, bytes.subarray(offset, offset + 0x8000));
   return `data:${mime};base64,${btoa(binary)}`;
-}
-
-function dataUrlToBytes(dataUrl) {
-  const binary = atob(String(dataUrl).split(",")[1] || "");
-  return Uint8Array.from(binary, char => char.charCodeAt(0));
 }
 
 function displayName(user) {
@@ -365,7 +361,7 @@ async function listGenerationRefs(db, userId) {
 }
 
 async function runGenerationBackground(bot, deps, info) {
-  const { db, env } = deps;
+  const { db, env, tokenFor } = deps;
   const { chatId, messageId, userId, role, preferences } = info;
   const fail = async (text) => {
     try {
@@ -398,12 +394,12 @@ async function runGenerationBackground(bot, deps, info) {
       return fail("⚠️ Генерация не удалась. Списанная генерация возвращена — попробуй ещё раз.");
     }
     await db.prepare("UPDATE generations SET status='succeeded',completed_at=datetime('now') WHERE id=?").bind(generation.id).run();
-    for (let index = 0; index < images.length; index += 1) {
-      const bytes = dataUrlToBytes(images[index]);
-      await bot.api.sendPhoto(chatId, new InputFile(bytes, `nailmood-ai-${index + 1}.png`), {
-        caption: `✨ AI-концепт ${index + 1}/${images.length}`,
-      });
-    }
+    // 08.11.2026: картинки приходят ССЫЛКАМИ (ai.js generateImages) — Telegram
+    // скачивает их сам, копия для архива снимается уже с Telegram (getFile).
+    await deliverGeneratedImages({
+      db, env, token: tokenFor("main", env), apiRoot: env.TG_API_ROOT, chatId,
+      urls: images, generationId: generation.id,
+    });
     // Состояние чистим после успеха: референсы больше не нужны.
     await db.prepare("DELETE FROM bot_media WHERE bot=? AND user_id=? AND kind='generation_ref'").bind(BOT, userId).run();
     const state = await loadState(db, BOT, userId);
