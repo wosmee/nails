@@ -7,7 +7,7 @@ import { PRODUCTS } from "./products.js";
 import { toggleFavorite } from "./favorites.js";
 import { enforceRateLimit, INTERNAL_GENERATION_LIMITS, internalGenerationGlobalLimit } from "./ratelimit.js";
 import { reportCriticalEvent } from "./alerts.js";
-import { analyzeWithPool } from "./bot-main.js";
+import { analyzeWithPool, importWebsiteSupportRequest } from "./bot-main.js";
 import { SHAPE_CANON_VALUES, LENGTH_CANON_VALUES, STYLE_CANON_VALUES } from "./analyze.js";
 import { scanPins, downloadPinImage, markSeen } from "./pinterest.js";
 
@@ -759,6 +759,16 @@ export default {
       const id = randomUUID();
       await env.DB.prepare("INSERT INTO website_support_requests (id,telegram_id,category,text) VALUES (?,?,?,?)")
         .bind(id, telegramId, category, cleanText).run();
+      // 08.11: импорт в поддержку больше не живёт в удалённом Python-контуре —
+      // пробуем сразу (обращение мгновенно видно сапорт-боту). Провал не
+      // роняет ответ пользователю: строка остаётся pending и её довозит
+      // почасовой свип importPendingWebsiteSupport в cron.
+      try {
+        await importWebsiteSupportRequest(botDeps(env), { id, telegram_id: telegramId, category, text: cleanText });
+        await env.DB.prepare("UPDATE website_support_requests SET status='applied',applied_at=datetime('now') WHERE id=? AND status='pending'").bind(id).run();
+      } catch (error) {
+        console.error("website support import failed, will retry", error?.message || error);
+      }
       return json({ ok: true, id }, 200, request);
     }
     if (request.method === "POST" && url.pathname === "/me/trial") {
@@ -1062,6 +1072,11 @@ export default {
   async scheduled(event, env, ctx) {
     if (event?.cron === "* * * * *") {
       await processQueuedGenerations(env);
+      // Свип обращений с сайта — раз в час (не каждую минуту: инлайн-импорт
+      // в /me/support закрывает 99%, здесь только довеска провалившихся).
+      if (new Date().getUTCMinutes() === 13) {
+        await importPendingWebsiteSupport(env).catch(error => console.error("support sweep failed", error?.message || error));
+      }
       return;
     }
     await env.DB.batch([
@@ -1119,6 +1134,33 @@ export default {
     }
   },
 };
+
+// deps для хелперов bot-main вне вебхука бота (notifyReviewBot ждёт
+// { env, tokenFor }; env.FETCH/DB подставляются как в handleBotRoute).
+function botDeps(env) {
+  return { db: env.DB, env, tokenFor: botInternals.tokenFor };
+}
+
+// Свип pending-обращений с сайта: строки, которые инлайн-импорт не довёз
+// (сапорт-бот не отвечал, транзиентный сбой Telegram), импортируются в
+// bot_support_requests здесь. Заменяет website_support_sync_job удалённого
+// Python-контура (08.11). Батч ограничен 20 строками за тик.
+export async function importPendingWebsiteSupport(env) {
+  const rows = await env.DB.prepare(
+    "SELECT id,telegram_id,category,text FROM website_support_requests WHERE status='pending' ORDER BY created_at LIMIT 20"
+  ).all();
+  let imported = 0;
+  for (const row of rows.results || []) {
+    try {
+      await importWebsiteSupportRequest(botDeps(env), row);
+      await env.DB.prepare("UPDATE website_support_requests SET status='applied',applied_at=datetime('now') WHERE id=? AND status='pending'").bind(row.id).run();
+      imported += 1;
+    } catch (error) {
+      console.error("pending website support import failed", row.id, error?.message || error);
+    }
+  }
+  if (imported) console.log("website support sweep", JSON.stringify({ imported }));
+}
 
 // Обработчик очереди веб-генераций (минутный cron '* * * * *').
 // waitUntil живёт ~30 с после ответа, генерация — минуты: строка 'queued' с

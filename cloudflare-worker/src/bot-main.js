@@ -314,6 +314,30 @@ async function notifySupport(deps, row, file) {
   }
 }
 
+// Импорт обращения с сайта (мини-апп → website_support_requests) в общую
+// очередь поддержки. До 08.11 это делал Python-контур (website_support_sync_job
+// в app/bot.py каждые 15 с); после его удаления обращения с сайта висели в
+// pending и не доходили до сапорт-бота. Бот и сайт теперь один воркер —
+// импорт прямой: bot_support_requests + уведомление сапорт-бота.
+// Бросает исключение ТОЛЬКО если не создалась строка bot_support_requests.
+// Провал уведомления глотается (как в notifySupport): строка уже в общей
+// очереди, модераторы увидят её через /requests; повторный свип не должен
+// дублировать обращение из-за мёртвого Telegram.
+export async function importWebsiteSupportRequest(deps, row) {
+  const { db } = deps;
+  const identity = await db.prepare(
+    "SELECT username, display_name FROM user_starts WHERE user_id=?"
+  ).bind(Number(row.telegram_id)).first();
+  const supportRow = await insertSupportRequest(db, {
+    id: Number(row.telegram_id),
+    username: identity?.username || "",
+    first_name: identity?.display_name || "",
+  }, row.text, row.category);
+  if (!supportRow) throw new Error("failed to create bot_support_requests row");
+  await notifySupport(deps, supportRow, null);
+  return supportRow;
+}
+
 // ---------- заявка мастера ----------
 
 async function notifyMasterRequest(deps, row, videoBytes) {

@@ -110,27 +110,40 @@ export async function generationRequest(db, user, references, preferences = "") 
   return { id, entitlementId: entitlement.id };
 }
 
-async function fetchWithTransientRetries(fetcher, url, options, attempts = 3) {
-  // 26.10.2026: токифи отдаёт флапающий апстрим и как 400 "Upstream error:
-  // the request could not be completed. Please retry." — это транзиентная
-  // ошибка провайдера, поэтому текст 400-х ответов тоже участвует в ретраях.
-  let response;
-  let lastText = "";
+// 26.10.2026: токифи отдаёт флапающий апстрим и как 400 "Upstream error:
+// the request could not be completed. Please retry." — это транзиентная
+// ошибка провайдера, поэтому текст 400-х ответов тоже участвует в ретраях.
+// 08.11.2026: «Network connection lost» убивал генерации на проде (tail
+// nailmood-api), хотя тот же код в Node зелёный. workerd обрывает соединение
+// при ЧТЕНИИ тела длинных ответов tokify (37–60 с на вызов): fetch() уже
+// вернулся, падает response.json() — а чтение тела было ВНЕ ретраев
+// fetchWithTransientRetries. Здесь один цикл покрывает и сетевой обрыв, и
+// транзиентный статус, и обрыв при чтении тела. Возвращает
+// { ok, status, json?, text? }; тело читается ровно один раз (F: response.text()
+// съедает тело — повторно json() звать нельзя, урок §48).
+async function fetchJsonWithTransientRetries(fetcher, url, options, attempts = 3) {
+  let lastError = null;
+  let lastResult = null;
   for (let attempt = 0; attempt < attempts; attempt += 1) {
     try {
-      response = await fetcher(url, options);
+      const response = await fetcher(url, options);
+      const text = await response.text();
+      if (response.ok) {
+        let json = null;
+        try { json = JSON.parse(text); } catch { /* не-JSON при 200 — вернём как есть */ }
+        return { ok: true, status: response.status, json, text };
+      }
+      const transient = response.status === 429 || response.status >= 500 || (response.status === 400 && /upstream|retry/i.test(text));
+      lastResult = { ok: false, status: response.status, text };
+      if (!transient || attempt === attempts - 1) return lastResult;
     } catch (error) {
+      lastError = error;
       if (attempt === attempts - 1) throw error;
-      await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)));
-      continue;
     }
-    if (response.ok) return response;
-    lastText = await response.clone?.().text?.().catch(() => "") || "";
-    const transient = response.status === 429 || response.status >= 500 || (response.status === 400 && /upstream|retry/i.test(lastText));
-    if (!transient || attempt === attempts - 1) return response;
-    await new Promise(resolve => setTimeout(resolve, 500 * (attempt + 1)));
+    await new Promise(resolve => setTimeout(resolve, 1000 * (attempt + 1)));
   }
-  return response;
+  if (lastResult) return lastResult;
+  throw lastError || new Error("fetchJsonWithTransientRetries failed");
 }
 
 // tokify отвечает текстом вида "Готово (2048x2048px):\n\n![image](http://…/media/x.png)".
@@ -192,7 +205,7 @@ export async function generateImages(env, references, preferences) {
   const imageBaseUrl = secret(env.IMAGE_AI_BASE_URL);
   const imageModel = secret(env.IMAGE_AI_MODEL);
   if (![visionKey, visionBaseUrl, visionModel, imageKey, imageBaseUrl, imageModel].every(Boolean)) throw new Error("AI generation is not configured");
-  const vision = await fetchWithTransientRetries(fetcher, `${visionBaseUrl.replace(/\/$/, "")}/chat/completions`, {
+  const vision = await fetchJsonWithTransientRetries(fetcher, `${visionBaseUrl.replace(/\/$/, "")}/chat/completions`, {
     method: "POST",
     headers: { Authorization: `Bearer ${visionKey}`, "content-type": "application/json" },
     body: JSON.stringify({
@@ -201,8 +214,8 @@ export async function generateImages(env, references, preferences) {
       messages: [{ role: "user", content: [{ type: "text", text: "Проанализируй мудборд для оригинального маникюра. Кратко опиши только палитру, настроение, текстуры, яркость и подходящие техники. Не копируй конкретный дизайн или текст." }, ...references.map(reference => ({ type: "image_url", image_url: { url: reference.dataUrl } }))] }],
     }),
   });
-  if (!vision.ok) throw new Error(`Vision API request failed: ${vision.status} ${await vision.text()}`);
-  const mood = (await vision.json()).choices?.[0]?.message?.content?.trim();
+  if (!vision.ok) throw new Error(`Vision API request failed: ${vision.status} ${String(vision.text || "").slice(0, 500)}`);
+  const mood = vision.json?.choices?.[0]?.message?.content?.trim();
   if (!mood) throw new Error("Vision API returned no moodboard analysis");
   const prompt = `Create an original, realistic manicure concept image. Use this moodboard interpretation only as high-level inspiration: ${mood}. User preferences: ${typeof preferences === "string" && preferences.trim() ? preferences.trim() : "balanced original interpretation"}. Do not copy exact designs, logos, text, or identifiable artwork. Show a clean close-up of one hand with well-formed nails, natural anatomy and coherent lighting. No text, watermark, collage, or multiple hands.`;
   // 26.10.2026: вариации генерируются ПОСЛЕДОВАТЕЛЬНО. Параллельные 5-МБ
@@ -211,7 +224,7 @@ export async function generateImages(env, references, preferences) {
   // медленнее (3 × ~60 с), но живой приёмкой подтверждено: по одной — доезжает.
   const images = [];
   for (let index = 1; index <= 3; index += 1) {
-    const response = await fetchWithTransientRetries(fetcher, `${imageBaseUrl.replace(/\/$/, "")}/chat/completions`, {
+    const response = await fetchJsonWithTransientRetries(fetcher, `${imageBaseUrl.replace(/\/$/, "")}/chat/completions`, {
       method: "POST",
       headers: { Authorization: `Bearer ${imageKey}`, "content-type": "application/json" },
       body: JSON.stringify({
@@ -219,8 +232,8 @@ export async function generateImages(env, references, preferences) {
         messages: [{ role: "user", content: `${prompt} Variation ${index}: make it clearly distinct from the other two.` }],
       }),
     });
-    if (!response.ok) throw new Error(`Image API request failed: ${response.status} ${(await response.text()).slice(0, 500)}`);
-    const content = (await response.json())?.choices?.[0]?.message?.content;
+    if (!response.ok) throw new Error(`Image API request failed: ${response.status} ${String(response.text || "").slice(0, 500)}`);
+    const content = response.json?.choices?.[0]?.message?.content;
     const url = extractImageUrl(content);
     if (!url) throw new Error("Image API returned no image");
     images.push(await downloadImageAsDataUrl(fetcher, url));
