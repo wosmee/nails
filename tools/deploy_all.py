@@ -17,6 +17,18 @@ CommandRunner = Callable[..., subprocess.CompletedProcess[str]]
 
 GATE_OUTPUT_TAIL_LINES = 40
 
+# wrangler зовём из node_modules проекта, а не через `npx wrangler`: npx ставит
+# СВЕЖУЮ версию из сети на каждый прогон (наблюдали 4.159.0 при 4.156.0 в
+# node_modules), и поведение Pages-деплоя молча зависит от сети и дня.
+WRANGLER_ENTRY = Path("cloudflare-worker") / "node_modules" / "wrangler" / "bin" / "wrangler.js"
+
+# Pages-деплой конфигурируется `web-catalog/wrangler.toml` (name +
+# pages_build_output_dir) и `web-catalog/functions/` — catch-all прокси к API
+# через service binding. Если wrangler запустить из другого каталога или
+# передать каталог позиционным аргументом, статика уедет, а functions — нет:
+# витрина теряет /catalog, /me, /img и падает молча (браузер видит 404).
+PAGES_DIR = "web-catalog"
+
 
 def _run(
     runner: CommandRunner,
@@ -111,9 +123,9 @@ def deploy_all(
 ) -> list[str]:
     """Run test gates, build the catalog and deploy API, Worker Assets, then Pages production."""
     root = Path(root)
-    npm = "npx.cmd" if os.name == "nt" else "npx"
+    wrangler = ["node", str(root / WRANGLER_ENTRY)]
     python = root / ".venv311" / "Scripts" / "python.exe"
-    web_catalog = root / "web-catalog"
+    web_catalog = root / PAGES_DIR
     outputs = []
     if not skip_tests:
         # С фазы 7 (06.11.2026) python-гейт убран: боты переехали на CF (webhook-воркер),
@@ -140,7 +152,7 @@ def deploy_all(
     outputs.append(
         _run(
             runner,
-            [npm, "wrangler", "deploy", "--config", "wrangler.toml"],
+            [*wrangler, "deploy", "--config", "wrangler.toml"],
             root / "cloudflare-worker",
             "cloudflare-worker",
         )
@@ -148,15 +160,19 @@ def deploy_all(
     outputs.append(
         _run(
             runner,
-            [npm, "wrangler", "deploy", "--config", "wrangler-site.toml"],
+            [*wrangler, "deploy", "--config", "wrangler-site.toml"],
             web_catalog,
             "Workers Assets",
         )
     )
+    # Pages: без позиционного каталога и без --project-name — оба берутся из
+    # web-catalog/wrangler.toml (`pages_build_output_dir`, `name`). functions/
+    # подхватывается только при запуске из каталога проекта, поэтому cwd
+    # обязателен: иначе статика уедет без API-прокси.
     outputs.append(
         _run(
             runner,
-            [npm, "wrangler", "pages", "deploy", "dist", "--project-name", "nailmood", "--branch", "main"],
+            [*wrangler, "pages", "deploy", "--branch", "main"],
             web_catalog,
             "Pages nailmood/main",
         )

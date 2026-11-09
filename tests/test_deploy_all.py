@@ -1,14 +1,18 @@
 """Unittest-гейт для tools/deploy_all.py: порядок слоёв, тестовые гейты, обход."""
 from __future__ import annotations
 
-import os
 import tempfile
 import unittest
 from pathlib import Path
 from subprocess import CalledProcessError
 from unittest.mock import Mock
 
-from tools.deploy_all import deploy_all
+from tools.deploy_all import PAGES_DIR, WRANGLER_ENTRY, deploy_all
+
+
+def _wrangler(tmp_path: Path) -> list[str]:
+    """Команда запуска wrangler: node + локальный entry из node_modules."""
+    return ["node", str(tmp_path / WRANGLER_ENTRY)]
 
 
 class DeployAllOrderTests(unittest.TestCase):
@@ -21,28 +25,15 @@ class DeployAllOrderTests(unittest.TestCase):
 
             calls = [call.args[0] for call in runner.call_args_list]
             python = str(tmp_path / ".venv311" / "Scripts" / "python.exe")
+            wrangler = _wrangler(tmp_path)
             expected = [
                 ["node", "node_modules/vitest/vitest.mjs", "run"],
                 ["node", "node_modules/typescript/bin/tsc", "--noEmit"],
                 [python, "web-catalog/build_catalog.py"],
-                ["npx", "wrangler", "deploy", "--config", "wrangler.toml"],
-                ["npx", "wrangler", "deploy", "--config", "wrangler-site.toml"],
-                [
-                    "npx",
-                    "wrangler",
-                    "pages",
-                    "deploy",
-                    "dist",
-                    "--project-name",
-                    "nailmood",
-                    "--branch",
-                    "main",
-                ],
+                [*wrangler, "deploy", "--config", "wrangler.toml"],
+                [*wrangler, "deploy", "--config", "wrangler-site.toml"],
+                [*wrangler, "pages", "deploy", "--branch", "main"],
             ]
-            if os.name == "nt":
-                expected[3][0] = "npx.cmd"
-                expected[4][0] = "npx.cmd"
-                expected[5][0] = "npx.cmd"
             self.assertEqual(calls, expected)
             self.assertEqual(
                 [call.kwargs["cwd"] for call in runner.call_args_list],
@@ -51,10 +42,51 @@ class DeployAllOrderTests(unittest.TestCase):
                     tmp_path / "cloudflare-worker",
                     tmp_path,
                     tmp_path / "cloudflare-worker",
-                    tmp_path / "web-catalog",
-                    tmp_path / "web-catalog",
+                    tmp_path / PAGES_DIR,
+                    tmp_path / PAGES_DIR,
                 ],
             )
+
+    def test_pages_deploy_reads_config_from_web_catalog(self):
+        """Pages-слой обязан идти из web-catalog без позиционного каталога.
+
+        Регрессия #70: старый вызов `pages deploy dist --project-name nailmood`
+        из cloudflare-worker разворачивал статику БЕЗ `functions/` — прокси к
+        API пропадал, витрина молча оставалась без /catalog, /me, /img.
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            tmp_path = Path(directory)
+            runner = Mock(side_effect=lambda *args, **kwargs: Mock(stdout="ok"))
+
+            deploy_all(tmp_path, runner=runner, skip_tests=True)
+
+            pages_calls = [
+                call for call in runner.call_args_list if "pages" in call.args[0]
+            ]
+            self.assertEqual(len(pages_calls), 1)
+            pages_call = pages_calls[0]
+            command = pages_call.args[0]
+            self.assertEqual(command[-2:], ["--branch", "main"])
+            self.assertNotIn("dist", command)
+            self.assertNotIn("--project-name", command)
+            self.assertEqual(pages_call.kwargs["cwd"], tmp_path / PAGES_DIR)
+
+    def test_wrangler_runs_from_local_node_modules(self):
+        """npx качает свежий wrangler из сети — версия деплоя не должна зависеть от дня."""
+        with tempfile.TemporaryDirectory() as directory:
+            tmp_path = Path(directory)
+            runner = Mock(side_effect=lambda *args, **kwargs: Mock(stdout="ok"))
+
+            deploy_all(tmp_path, runner=runner, skip_tests=True)
+
+            for call in runner.call_args_list:
+                command = call.args[0]
+                if "wrangler" not in command:
+                    continue
+                self.assertEqual(command[0], "node")
+                self.assertEqual(command[1], str(tmp_path / WRANGLER_ENTRY))
+                self.assertNotIn("npx", command)
+                self.assertNotIn("npx.cmd", command)
 
     def test_skip_tests_bypasses_gates_but_keeps_deploy_order(self):
         with tempfile.TemporaryDirectory() as directory:
