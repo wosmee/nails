@@ -5,6 +5,14 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="description" content="Каталог идей маникюра: фильтры по форме, длине, цвету, стилю и технике.">
   <title>Ногти — идеи маникюра</title>
+  <!-- Шрифты грузим <link>'ом с preconnect, а не @import внутри styles.css:
+       @import — это последовательный запрос CSS → CSS → шрифты, и он попадал в
+       render-blocking (−680 мс из Lighthouse). preconnect экономит ещё ~200 мс
+       на TLS-хендшейке. CSP уже разрешает fonts.googleapis.com в style-src и
+       fonts.gstatic.com в font-src (_headers). -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700&family=Playfair+Display:ital,wght@0,600;0,700;1,600&display=swap">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body id="top">

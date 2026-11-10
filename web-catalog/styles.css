@@ -1,4 +1,6 @@
-@import url('https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700&family=Playfair+Display:ital,wght@0,600;0,700;1,600&display=swap');
+/* Шрифты подключаются <link> в <head> каждой страницы (index/offer/terms/privacy):
+   @import внутри CSS — последовательная загрузка CSS → CSS → шрифты и лишний
+   render-blocking (−680 мс по Lighthouse). Здесь только стили. */
 
 :root { --bg:#FFF6F7; --rose-1:#FFE9EE; --rose-2:#FFD3DC; --rose-3:#B86F7A; --ink-soft:#5A4A4D; --ink:#33272A; --line:#F5E2E6; --accent:var(--rose-3); --deep:var(--rose-3); --muted:#B9A6AA; --paper:var(--bg); }
 .catalog-search-label{display:grid;gap:5px;min-width:min(100%,330px);font-size:12px;font-weight:700;color:var(--muted)}.catalog-search-label input{width:100%;box-sizing:border-box;border:1px solid var(--line);border-radius:10px;background:#fff;padding:11px 13px;color:var(--ink);font:inherit;font-weight:400}.catalog-search-label input:focus{outline:2px solid color-mix(in srgb,var(--accent) 35%,transparent);border-color:var(--accent)}

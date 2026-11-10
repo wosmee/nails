@@ -6,6 +6,7 @@ git (`dist/images`), данные карточек приходят из D1 че
 """
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 import tempfile
@@ -107,6 +108,36 @@ class CatalogFrontendContractTests(unittest.TestCase):
             legal_page = (WEB / legal_name).read_text(encoding="utf-8")
             self.assertIn("ЮKassa", legal_page)
             self.assertNotIn("Приём платежей на сайте временно недоступен", legal_page)
+
+    def test_fonts_load_without_css_import(self):
+        """Шрифты — <link> в каждой странице, не @import внутри styles.css.
+
+        @import даёт последовательную загрузку CSS → CSS → шрифты и попадал в
+        render-blocking (−680 мс в Lighthouse 10.11, #47). CSP уже разрешает
+        fonts.googleapis.com (style-src) и fonts.gstatic.com (font-src).
+        """
+        styles = (WEB / "styles.css").read_text(encoding="utf-8")
+        # Проверяем правило, а не упоминание: в CSS оставлен комментарий,
+        # объясняющий, почему @import убран.
+        without_comments = re.sub(r"/\*.*?\*/", "", styles, flags=re.S)
+        self.assertNotIn("@import", without_comments)
+        for page_name in ("index.html", "offer.html", "terms.html", "privacy.html"):
+            page = (WEB / page_name).read_text(encoding="utf-8")
+            self.assertIn('rel="preconnect" href="https://fonts.googleapis.com"', page, page_name)
+            self.assertIn('rel="preconnect" href="https://fonts.gstatic.com"', page, page_name)
+            self.assertIn("fonts.googleapis.com/css2?", page, page_name)
+
+    def test_first_cards_load_eagerly_for_lcp(self):
+        """Первые карточки — eager: на них приходится LCP-элемент каталога.
+
+        `loading="lazy"` на всех карточках откладывал LCP до расчёта layout
+        (Lighthouse: «Largest Contentful Paint image was lazily loaded»).
+        Остальные остаются lazy — в каталоге 250 карточек.
+        """
+        script = (WEB / "app.js").read_text(encoding="utf-8")
+        self.assertIn('image.loading = index < 2 ? "eager" : "lazy"', script)
+        self.assertIn('image.fetchPriority = "high"', script)
+        self.assertIn("designs.forEach((design, index)", script)
 
     def test_dock_navigation_and_trial_logic(self):
         script = (WEB / "app.js").read_text(encoding="utf-8")
