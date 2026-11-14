@@ -73,7 +73,9 @@ class CatalogBuildTests(unittest.TestCase):
 class CatalogFrontendContractTests(unittest.TestCase):
     def test_site_reads_catalog_from_api_not_static_json(self):
         script = (WEB / "app.js").read_text(encoding="utf-8")
-        self.assertIn("fetch(`${API}/catalog?kind=${kind}`)", script)
+        # Серверная пагинация (перф-пасс 15.11.2026): фронт тянет страницы limit/offset.
+        self.assertIn("fetch(`${API}/catalog?kind=${kind}&limit=60&offset=0`)", script)
+        self.assertIn("loadMoreCatalogs", script)
         self.assertNotIn('fetch("catalog.json")', script)
         self.assertNotIn("masters.json", script)
 

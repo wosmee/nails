@@ -21,4 +21,10 @@ describe("catalog pagination (incremental rendering)", () => {
   it("resets pagination when filters/search change", () => {
     expect(script).toMatch(/visibleCount\s*=\s*PAGE_SIZE/);
   });
+
+  it("fetches catalog pages from the API lazily (limit/offset + totals)", () => {
+    expect(script).toContain("loadMoreCatalogs");
+    expect(script).toContain("limit=60&offset=");
+    expect(script).toContain("catalogTotals");
+  });
 });

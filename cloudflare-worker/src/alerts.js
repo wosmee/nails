@@ -9,6 +9,9 @@ export const CRITICAL_ALERTS = Object.freeze({
   generation_abuse: { threshold: 3, windowSeconds: 5 * 60, cooldownSeconds: 60 * 60, label: "блокировок генераций по лимиту" },
   // Фаза 3.5: notify_owner_of_technical_failure("ai_markup") из bot.py.
   ai_markup_failure: { threshold: 3, windowSeconds: 5 * 60, cooldownSeconds: 15 * 60, label: "сбоя AI-разметки загрузки" },
+  // Уведомление модератору умерло после max_attempts повторов (notification_outbox).
+  // Один dead-уведомление на заявку — не поток, поэтому threshold 1 и большое окно.
+  notification_outbox_dead: { threshold: 1, windowSeconds: 24 * 3600, cooldownSeconds: 60 * 60, label: "неудачной доставки уведомления модератору" },
 });
 
 export async function reportCriticalEvent(db, env, kind, details = {}) {

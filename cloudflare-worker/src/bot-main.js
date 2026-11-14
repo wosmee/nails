@@ -141,13 +141,17 @@ export async function syncWebsiteRole(db, telegramId, role) {
 // скачивается из Telegram основным ботом и перезаливается байтами.
 // Как в review_bots.py: сначала медиа (без подписи), затем сообщение с
 // текстом и кнопками — sendVideoNote caption не поддерживает.
-async function notifyReviewBot(deps, kind, { text, keyboard, file }) {
+// Отправка уведомления модераторскому боту. Медиа (file_id чужого бота не
+// работает) отправляется первым, без подписи — как в review_bots.py; сам текст
+// и кнопки идут отдельным sendMessage.
+// tokenFor приходит через deps: bots.js уже импортирует этот модуль, поэтому
+// обратный импорт tokenFor дал бы цикл.
+export async function sendReviewNotification(deps, kind, { text, keyboard, file }) {
   const { env, tokenFor } = deps;
   const ownerId = ownerIdFromEnv(env);
   const token = tokenFor(kind, env);
   if (ownerId === null || !token) {
-    console.error(`review bot ${kind} not configured, notification skipped`);
-    return null;
+    throw new Error(`review bot ${kind} not configured`);
   }
   const apiRoot = String(env.TG_API_ROOT || "https://api.telegram.org");
   const fetcher = env.FETCH || fetch;
@@ -164,6 +168,35 @@ async function notifyReviewBot(deps, kind, { text, keyboard, file }) {
   });
   if (!response.ok) throw new Error(`sendMessage(${kind}) failed: ${response.status}`);
   return response.json();
+}
+
+// Постановка уведомления в очередь повторов. Идемпотентна на уровне
+// уникального индекса (kind,request_id) WHERE status='pending': повторная
+// постановка той же заявки не создаёт дубль. Медиа в очередь НЕ кладём —
+// байты не сериализуются в D1; повтор отправляет текст с кнопками.
+export async function enqueueReviewNotification(db, kind, requestId, { text, keyboard }) {
+  if (!db) return;
+  const payload = JSON.stringify({ text: String(text || ""), keyboard: keyboard || null });
+  await db.prepare(
+    "INSERT OR IGNORE INTO notification_outbox (kind,request_id,payload_json) VALUES (?,?,?)"
+  ).bind(kind, Number(requestId), payload).run();
+}
+
+async function notifyReviewBot(deps, kind, { text, keyboard, file, requestId }) {
+  const { db } = deps;
+  try {
+    return await sendReviewNotification(deps, kind, { text, keyboard, file });
+  } catch (error) {
+    console.error(`review bot ${kind} notification failed, enqueued for retry`, error?.message || error);
+    if (requestId) {
+      try {
+        await enqueueReviewNotification(db, kind, requestId, { text, keyboard });
+      } catch (queueError) {
+        console.error("notification outbox enqueue failed", queueError?.message || queueError);
+      }
+    }
+    return null;
+  }
 }
 
 export async function downloadTelegramFile(deps, fileId) {
@@ -303,7 +336,7 @@ async function notifySupport(deps, row, file) {
     await notifyReviewBot(deps, "support", {
       text: supportRequestText(row),
       keyboard: supportKeyboard(row.id, row.status),
-      file,
+      file, requestId: row.id,
     });
   } catch (error) {
     console.error("Не удалось отправить обращение поддержки модератору", error?.message || error);
@@ -345,6 +378,7 @@ async function notifyMasterRequest(deps, row, videoBytes) {
         { text: "❌ Отклонить", callback_data: `master:reject:${row.id}` },
       ]] },
       file: videoBytes ? { method: "sendVideoNote", field: "video_note", filename: `request-${row.id}.mp4`, bytes: videoBytes, fields: {} } : null,
+      requestId: row.id,
     });
   } catch (error) {
     console.error("Не удалось отправить заявку мастера модератору", error?.message || error);

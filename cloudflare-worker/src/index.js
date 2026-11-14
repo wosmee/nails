@@ -8,7 +8,7 @@ import { PRODUCTS } from "./products.js";
 import { toggleFavorite } from "./favorites.js";
 import { enforceRateLimit, INTERNAL_GENERATION_LIMITS, internalGenerationGlobalLimit } from "./ratelimit.js";
 import { reportCriticalEvent } from "./alerts.js";
-import { analyzeWithPool, importWebsiteSupportRequest } from "./bot-main.js";
+import { analyzeWithPool, importWebsiteSupportRequest, sendReviewNotification } from "./bot-main.js";
 import { SHAPE_CANON_VALUES, LENGTH_CANON_VALUES, STYLE_CANON_VALUES } from "./analyze.js";
 import { scanPins, downloadPinImage, markSeen } from "./pinterest.js";
 
@@ -447,9 +447,13 @@ async function trackAnalyticsEvent(db, userId, eventType) {
 async function invalidateCatalogCache() {
   if (typeof caches === "undefined") return;
   try {
+    // Edge-кэш ключуется полным URL, включая limit/offset — инвалидируем
+    // обе страницы первой порции, которыми пользуется фронт.
     for (const origin of ["https://nailmood.pages.dev", "https://api.internal"]) {
-      await caches.default.delete(new Request(`${origin}/catalog?kind=ideas`));
-      await caches.default.delete(new Request(`${origin}/catalog?kind=masters`));
+      for (const kind of ["ideas", "masters"]) {
+        await caches.default.delete(new Request(`${origin}/catalog?kind=${kind}&limit=60&offset=0`));
+        await caches.default.delete(new Request(`${origin}/catalog?kind=${kind}`));
+      }
     }
   } catch (error) { console.error("catalog cache invalidation failed", error?.message || error); }
 }
@@ -492,6 +496,11 @@ export default {
   const json = (data, status = 200, req = request) => jsonWith(data, status, req, env);
   if (request.method === "GET" && url.pathname === "/catalog") {
     const kind = url.searchParams.get("kind") === "masters" ? "мастера" : "общий";
+    // Пагинация API: limit/offset с границами (1..60), total для ленивой
+    // загрузки фронта. Без параметров — первая страница по 60 (каталог ~250
+    // карточек: 60 — первый экран + скролл-подгрузка).
+    const limit = Math.min(60, Math.max(1, Number(url.searchParams.get("limit")) || 60));
+    const offset = Math.max(0, Math.floor(Number(url.searchParams.get("offset")) || 0));
     // Витрина тянет весь каталог одним запросом (~236 КБ сжатого JSON) при
     // каждом открытии. Кэш на edge на 60 с снимает нагрузку с D1 и разгружает
     // CPU воркера на повторных запросах; правки каталога инвалидируют кэш
@@ -509,9 +518,12 @@ export default {
     const rows = await env.DB.prepare(
       `SELECT id, title, description, shape, length, colors, style, decor, materials,
               technique, design_types, image_path, source_type, created_at, catalog_kind
-       FROM designs WHERE status='опубликован' AND catalog_kind=? ORDER BY id DESC`
-    ).bind(kind).all();
-    const response = json({ designs: (rows.results || []).map(row => designToPublicPayload(row)) }, 200, request);
+       FROM designs WHERE status='опубликован' AND catalog_kind=? ORDER BY id DESC LIMIT ? OFFSET ?`
+    ).bind(kind, limit, offset).all();
+    const totalRow = await env.DB.prepare(
+      "SELECT COUNT(*) AS n FROM designs WHERE status='опубликован' AND catalog_kind=?"
+    ).bind(kind).first();
+    const response = json({ designs: (rows.results || []).map(row => designToPublicPayload(row)), total: totalRow?.n || 0 }, 200, request);
     response.headers.set("cache-control", "public, max-age=0, s-maxage=60, stale-while-revalidate=120");
     if (cache && executionCtx?.waitUntil) executionCtx.waitUntil(cache.put(cacheKey, response.clone()));
     return response;
@@ -1118,6 +1130,7 @@ export default {
   async scheduled(event, env, ctx) {
     if (event?.cron === "* * * * *") {
       await processQueuedGenerations(env);
+      await processNotificationOutbox(env);
       // Свип обращений с сайта — раз в час (не каждую минуту: инлайн-импорт
       // в /me/support закрывает 99%, здесь только довеска провалившихся).
       if (new Date().getUTCMinutes() === 13) {
@@ -1195,6 +1208,46 @@ function botDeps(env) {
 // (сапорт-бот не отвечал, транзиентный сбой Telegram), импортируются в
 // bot_support_requests здесь. Заменяет website_support_sync_job удалённого
 // Python-контура (08.11). Батч ограничен 20 строками за тик.
+// Минутный свип очереди уведомлений (notification_outbox, миграция 0024).
+// Ставим строку в "отправляем" через guarded UPDATE до реальной попытки:
+// следующий тик увидит либо status='sent', либо оставшуюся 'pending' (которая
+// теперь due) — попытки не сливаются и retry не теряется при падении между
+// UPDATE и sendMessage. Экспоненциальная задержка в next_attempt_at растёт
+// с каждой попыткой (1,2,4,8,16,32,64,128,256,512 мин).
+export async function processNotificationOutbox(env) {
+  if (!env.DB) return;
+  const rows = await env.DB.prepare(
+    "SELECT id,kind,request_id,payload_json FROM notification_outbox WHERE status='pending' AND next_attempt_at<=datetime('now') ORDER BY created_at LIMIT 5"
+  ).all();
+  for (const row of rows.results || []) {
+    const claimed = await env.DB.prepare(
+      "UPDATE notification_outbox SET attempts=attempts+1, next_attempt_at=datetime('now','+' || MAX(1, attempts*2) || ' minutes') WHERE id=? AND status='pending'"
+    ).bind(row.id).run();
+    if (!claimed.meta?.changes) continue;
+    let payload = {};
+    try {
+      payload = JSON.parse(row.payload_json || "{}");
+    } catch (error) { console.error("outbox payload parse failed", row.id, error?.message || error); }
+    try {
+      await sendReviewNotification({ env, tokenFor: botInternals.tokenFor }, row.kind, { text: payload.text || "", keyboard: payload.keyboard });
+      await env.DB.prepare("UPDATE notification_outbox SET status='sent',sent_at=datetime('now') WHERE id=?").bind(row.id).run();
+    } catch (error) {
+      // attempts был уже инкрементирован; dead если он достиг max_attempts.
+      const attemptsRow = await env.DB.prepare("SELECT attempts,max_attempts FROM notification_outbox WHERE id=?").bind(row.id).first();
+      const dead = (attemptsRow?.attempts || 0) >= (attemptsRow?.max_attempts || 10);
+      await env.DB.prepare(
+        "UPDATE notification_outbox SET status=?,last_error=? WHERE id=?"
+      ).bind(dead ? "dead" : "pending", String(error?.message || error).slice(0, 300), row.id).run();
+      if (dead) {
+        console.error("notification outbox dead (max attempts)", row.kind, row.request_id);
+        try { await reportCriticalEvent(env.DB, env, "notification_outbox_dead", { kind: row.kind, requestId: row.request_id }); } catch (alertError) { console.error("critical alert failed", alertError?.message || alertError); }
+      }
+    }
+  }
+  // Отчищаем давно отправленные и мёртвые (оставляем 30 дней истории).
+  await env.DB.prepare("DELETE FROM notification_outbox WHERE status IN ('sent','dead') AND created_at < datetime('now','-30 days')").run();
+}
+
 export async function importPendingWebsiteSupport(env) {
   const rows = await env.DB.prepare(
     "SELECT id,telegram_id,category,text FROM website_support_requests WHERE status='pending' ORDER BY created_at LIMIT 20"

@@ -59,14 +59,15 @@ describe("public catalog API (фаза 5: designs — единственный �
     // Читаем designs, а не public_catalog.
     const query = db.calls.find(call => String(call.sql).includes("FROM designs"));
     expect(query.sql).toContain("status='опубликован'");
-    expect(query.args).toEqual(["общий"]);
+    // limit/offset добавлены в серверную пагинацию (перф-пасс 15.11.2026).
+    expect(query.args).toEqual(["общий", 60, 0]);
   });
 
   it("maps kind=masters to catalog_kind «мастера»", async () => {
     const db = catalogDb();
     await worker.fetch(new Request("https://api.example/catalog?kind=masters"), { DB: db });
     const query = db.calls.find(call => String(call.sql).includes("FROM designs"));
-    expect(query.args).toEqual(["мастера"]);
+    expect(query.args).toEqual(["мастера", 60, 0]);
   });
 
   it("defaults malformed list fields to an empty array (F-019: битый JSON не роняет витрину)", async () => {

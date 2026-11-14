@@ -217,8 +217,14 @@ function setupSentinel(total) {
 
   catalogObserver = new IntersectionObserver(entries => {
     if (!entries[0].isIntersecting) return;
-    visibleCount += PAGE_SIZE;
-    renderBatch();
+    // Сначала показываем уже загруженные карточки; когда они кончились —
+    // тянем следующую порцию с API и рендерим её.
+    if (visibleCount < state.designs.length) {
+      visibleCount += PAGE_SIZE;
+      renderBatch();
+    } else {
+      loadMoreCatalogs().then(renderBatch).catch(() => {});
+    }
   }, { rootMargin: "200px" });
   catalogObserver.observe(catalogSentinel);
 }
@@ -343,16 +349,43 @@ async function runGeneration(event) {
 
 async function loadCatalogs() {
   setLoadNotice("catalog", "", false);
+  // Загружаем первую страницу каждого каталога; остальное довозит sentinel
+  // (loadMoreCatalogs) при скролле. shuffleDesigns применяется в рамках
+  // загруженной порции (обезличивает порядок, порядок страниц стабилен).
   const load = async kind => {
-    const response = await fetch(`${API}/catalog?kind=${kind}`);
+    const response = await fetch(`${API}/catalog?kind=${kind}&limit=60&offset=0`);
     if (!response.ok) throw new Error("catalog");
     return response.json();
   };
   const [ideas, masters] = await Promise.all([load("ideas"), load("masters")]);
   const withSiteImages = design => { const normalized = normalizeDesign(design); return { ...normalized, image: normalized.image ? new URL(normalized.image, location.href).href : "", thumbnail: normalized.thumbnail ? new URL(normalized.thumbnail, location.href).href : "", thumbnailSrcset: normalized.thumbnailSrcset ? normalized.thumbnailSrcset.split(", ").map(item => { const [path, size] = item.split(" "); return `${new URL(path, location.href).href} ${size}`; }).join(", ") : "" }; };
-  state.catalogs.ideas = shuffleDesigns(ideas.designs.map(withSiteImages)); state.catalogs.masters = shuffleDesigns(masters.designs.map(withSiteImages)); state.designs = state.catalogs.ideas; render();
+  state.catalogs.ideas = shuffleDesigns(ideas.designs.map(withSiteImages));
+  state.catalogs.masters = shuffleDesigns(masters.designs.map(withSiteImages));
+  state.catalogTotals = { ideas: Number(ideas.total) || 0, masters: Number(masters.total) || 0 };
+  state.catalogOffsets = { ideas: ideas.designs.length, masters: masters.designs.length };
+  state.catalogLoading = { ideas: false, masters: false };
+  state.designs = state.catalogs.ideas; render();
   try { await loadAccount(); } catch (error) { /* The catalog is usable without account synchronization. */ }
   track("site_opened"); track("catalog_viewed");
+}
+
+async function loadMoreCatalogs() {
+  const name = state.activeCatalog;
+  const loaded = state.catalogs[name]?.length || 0;
+  const total = state.catalogTotals?.[name] || 0;
+  if (state.catalogLoading?.[name] || loaded >= total) return;
+  state.catalogLoading[name] = true;
+  try {
+    const response = await fetch(`${API}/catalog?kind=${name === "masters" ? "masters" : "ideas"}&limit=60&offset=${loaded}`);
+    if (!response.ok) throw new Error("catalog");
+    const data = await response.json();
+    const withSiteImages = design => { const normalized = normalizeDesign(design); return { ...normalized, image: normalized.image ? new URL(normalized.image, location.href).href : "", thumbnail: normalized.thumbnail ? new URL(normalized.thumbnail, location.href).href : "", thumbnailSrcset: normalized.thumbnailSrcset ? normalized.thumbnailSrcset.split(", ").map(item => { const [path, size] = item.split(" "); return `${new URL(path, location.href).href} ${size}`; }).join(", ") : "" }; };
+    state.catalogs[name].push(...data.designs.map(withSiteImages));
+    state.catalogOffsets[name] = state.catalogs[name].length;
+    if (state.activeCatalog === name) { state.designs = state.catalogs[name]; renderBatch(); }
+  } finally {
+    state.catalogLoading[name] = false;
+  }
 }
 loadCatalogs().catch(() => {
   document.querySelector("#resultCount").textContent = "Не удалось загрузить каталог.";

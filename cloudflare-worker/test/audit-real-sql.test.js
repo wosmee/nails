@@ -186,7 +186,10 @@ describe("migration 0017 (F-001 abuse alerts, F-013 orders index)", () => {
     insertAlert(sqlite, "a1", "generation_failure");
     sqlite.prepare("INSERT INTO critical_alert_cooldowns (id,event_type,alerted_at) VALUES (?,?,?)").run("c1", "webhook_failure", "2026-10-01 00:00:00");
     // The pre-0017 CHECK is exactly the F-001 bug: abuse events cannot be stored.
-    expect(() => insertAlert(sqlite, "a2", "generation_abuse")).toThrow();
+    // NB: с 15.11.2026 есть 0025, расширяющая CHECK под notification_outbox_dead —
+    // pre-0017-проверка держит строгий список, если 0025 тоже убрать из цепочки.
+    const sqlitePre0017 = createSqlite(migrationFiles().filter(name => name !== MIGRATION_0017 && name !== "0025_critical_alerts_outbox.sql"));
+    expect(() => insertAlert(sqlitePre0017, "a2", "generation_abuse")).toThrow();
 
     sqlite.exec(fs.readFileSync(path.join(MIGRATIONS_DIR, MIGRATION_0017), "utf8"));
 
