@@ -442,6 +442,17 @@ async function trackAnalyticsEvent(db, userId, eventType) {
 // Фаза 5 миграции: витрина читает designs напрямую — public_catalog как вторая
 // копия каталога исчезает (рассинхрон F-028/F-N1-03 невозможен структурно:
 // правка карточки в админке мгновенно видна и на сайте, и в боте).
+// При этом edge-кэш /catalog надо инвалидировать, иначе "мгновенно" превращается
+// в "через минуту". Общий helper чистит оба варианта kind (ideas/masters).
+async function invalidateCatalogCache() {
+  if (typeof caches === "undefined") return;
+  try {
+    for (const origin of ["https://nailmood.pages.dev", "https://api.internal"]) {
+      await caches.default.delete(new Request(`${origin}/catalog?kind=ideas`));
+      await caches.default.delete(new Request(`${origin}/catalog?kind=masters`));
+    }
+  } catch (error) { console.error("catalog cache invalidation failed", error?.message || error); }
+}
 const parseList = (value) => {
   try {
     const parsed = JSON.parse(value || "[]");
@@ -481,6 +492,16 @@ export default {
   const json = (data, status = 200, req = request) => jsonWith(data, status, req, env);
   if (request.method === "GET" && url.pathname === "/catalog") {
     const kind = url.searchParams.get("kind") === "masters" ? "мастера" : "общий";
+    // Витрина тянет весь каталог одним запросом (~236 КБ сжатого JSON) при
+    // каждом открытии. Кэш на edge на 60 с снимает нагрузку с D1 и разгружает
+    // CPU воркера на повторных запросах; правки каталога инвалидируют кэш
+    // явно (invalidateCatalogCache), поэтому минута — только страховка.
+    const cache = typeof caches !== "undefined" ? caches.default : null;
+    const cacheKey = new Request(url.toString(), { method: "GET" });
+    if (cache) {
+      const cached = await cache.match(cacheKey);
+      if (cached) return cached;
+    }
     // Явные колонки вместо SELECT *: витрина берёт из строки только поля
     // payload'а ниже; тяжёлые служебные (image_path оригинала и прочие)
     // не гоняются по сети D1 → воркер. Покрытие — idx_designs_kind_status
@@ -490,7 +511,10 @@ export default {
               technique, design_types, image_path, source_type, created_at, catalog_kind
        FROM designs WHERE status='опубликован' AND catalog_kind=? ORDER BY id DESC`
     ).bind(kind).all();
-    return json({ designs: (rows.results || []).map(row => designToPublicPayload(row)) }, 200, request);
+    const response = json({ designs: (rows.results || []).map(row => designToPublicPayload(row)) }, 200, request);
+    response.headers.set("cache-control", "public, max-age=0, s-maxage=60, stale-while-revalidate=120");
+    if (cache && executionCtx?.waitUntil) executionCtx.waitUntil(cache.put(cacheKey, response.clone()));
+    return response;
   }
   // Фаза 3.5: раздача новых загрузок (media_blobs). Байты Telegram как есть;
   // контент неизменяемый (id — автоинкремент, строка не перезаписывается),
@@ -630,6 +654,7 @@ export default {
       }
       if (request.method === "DELETE") {
         const deleted = await env.DB.prepare("DELETE FROM designs WHERE id=?").bind(designId).run();
+        if (Number(deleted.meta?.changes || 0) && executionCtx?.waitUntil) executionCtx.waitUntil(invalidateCatalogCache());
         return Number(deleted.meta?.changes || 0)
           ? json({ ok: true }, 200, request)
           : json({ error: "card not found" }, 404, request);
@@ -667,6 +692,7 @@ export default {
       if (updates.includes("catalog_kind=?") && !["общий", "мастера"].includes(received.catalog_kind)) return json({ error: "invalid catalog kind" }, 400, request);
       args.push(designId);
       const updated = await env.DB.prepare(`UPDATE designs SET ${updates.join(", ")} WHERE id=?`).bind(...args).run();
+      if (Number(updated.meta?.changes || 0) && executionCtx?.waitUntil) executionCtx.waitUntil(invalidateCatalogCache());
       return Number(updated.meta?.changes || 0)
         ? json({ ok: true, id: designId }, 200, request)
         : json({ error: "card not found" }, 404, request);
@@ -1003,6 +1029,7 @@ export default {
         }
       }
       const summary = results.reduce((acc, item) => { acc[item.status] = (acc[item.status] || 0) + 1; return acc; }, {});
+      if (summary.imported && executionCtx?.waitUntil) executionCtx.waitUntil(invalidateCatalogCache());
       return json({ ok: true, summary, results }, 200, request);
     }
     // Разовый синк карточек из локальной SQLite в D1 (F2-001, T1-A): владелец
