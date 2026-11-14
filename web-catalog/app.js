@@ -6,6 +6,10 @@ const state = {
   generationToggle: null, favoritesOnly: false, openDesign: null, get authenticated() { return Boolean(getTelegram()?.initData); }, generationAccess: false, trialUsed: false,
 };
 const LENGTHS = ['короткие', 'средние', 'длинные'];
+const PAGE_SIZE = 30;
+let visibleCount = PAGE_SIZE;
+let catalogSentinel = null;
+let catalogObserver = null;
 const groups = [
   ['shape', 'Форма', design => design.shape ? [design.shape] : []], ['length', 'Длина', design => LENGTHS.includes(design.length) ? [design.length] : []],
   ['colors', 'Цвет', design => design.colors], ['style', 'Стиль', design => design.style ? [design.style] : []],
@@ -159,13 +163,65 @@ function openDesign(design) {
   favBtn.setAttribute("aria-label", state.favorites.has(design.id) ? "Убрать из избранного" : "Добавить в избранное"); favBtn.setAttribute("aria-pressed", String(state.favorites.has(design.id)));
   renderSimilarDesigns(design); showDialog(dialog); // if (!dialog.open) dialog.showModal();
 }
-function renderCards() { const designs = filteredDesigns(); const root = document.querySelector("#cards"); root.replaceChildren(); document.querySelector("#resultCount").textContent = `Найдено: ${designs.length}`; const favBadge = document.querySelector("#favoriteCountBadge");
+function renderCards() {
+  visibleCount = PAGE_SIZE;
+  renderBatch();
+}
+
+function renderBatch() {
+  const designs = filteredDesigns();
+  const visible = designs.slice(0, visibleCount);
+  const root = document.querySelector("#cards");
+  root.replaceChildren();
+  document.querySelector("#resultCount").textContent = `Найдено: ${designs.length}`;
+  const favBadge = document.querySelector("#favoriteCountBadge");
   favBadge.textContent = state.favorites.size;
-  favBadge.hidden = !state.favorites.size; document.querySelector("#favoritesDock").setAttribute("aria-pressed", String(state.favoritesOnly));
-  // Первые две карточки грузим сразу: одна из них — LCP-элемент, а `lazy` на ней
-  // откладывал загрузку до расчёта layout (−1.0 с в Lighthouse 10.11). Остальные
-  // остаются lazy: в каталоге 250 карточек, и жадная загрузка съела бы трафик.
-  designs.forEach((design, index) => { const node = document.querySelector("#cardTemplate").content.firstElementChild.cloneNode(true); node.dataset.designId = String(design.id); const image = node.querySelector("img"); image.loading = index < 2 ? "eager" : "lazy"; image.decoding = "async"; if (index === 0) image.fetchPriority = "high"; image.src = design.thumbnail || design.image || ""; image.srcset = design.thumbnailSrcset || ""; image.sizes = "(max-width: 640px) 50vw, 280px"; image.alt = design.title; node.querySelector(".card-open").addEventListener("click", () => openDesign(design)); const heart = node.querySelector(".heart"); heart.dataset.active = String(state.favorites.has(design.id)); heart.setAttribute("aria-pressed", String(state.favorites.has(design.id))); heart.addEventListener("click", event => { event.stopPropagation(); const adding = !state.favorites.has(design.id); heart.classList.remove("fav-pop"); if (adding) { void heart.offsetWidth; heart.classList.add("fav-pop"); } toggleFavorite(design.id); }); node.querySelector(".meta").textContent = `№${design.id}`; node.querySelector("h2").textContent = design.title; node.querySelector(".description").textContent = design.description; [...design.colors, ...design.decor, ...design.technique, ...design.designTypes].slice(0, 5).forEach(value => { const tag = document.createElement("span"); tag.textContent = value; node.querySelector(".tags").append(tag); }); root.append(node); }); }
+  favBadge.hidden = !state.favorites.size;
+  document.querySelector("#favoritesDock").setAttribute("aria-pressed", String(state.favoritesOnly));
+
+  visible.forEach((design, index) => {
+    const node = document.querySelector("#cardTemplate").content.firstElementChild.cloneNode(true);
+    node.dataset.designId = String(design.id);
+    const image = node.querySelector("img");
+    image.loading = index < 2 ? "eager" : "lazy";
+    image.decoding = "async";
+    if (index === 0) image.fetchPriority = "high";
+    image.src = design.thumbnail || design.image || "";
+    image.srcset = design.thumbnailSrcset || "";
+    image.sizes = "(max-width: 640px) 50vw, 280px";
+    image.alt = design.title;
+    node.querySelector(".card-open").addEventListener("click", () => openDesign(design));
+    const heart = node.querySelector(".heart");
+    heart.dataset.active = String(state.favorites.has(design.id));
+    heart.setAttribute("aria-pressed", String(state.favorites.has(design.id)));
+    heart.addEventListener("click", event => { event.stopPropagation(); const adding = !state.favorites.has(design.id); heart.classList.remove("fav-pop"); if (adding) { void heart.offsetWidth; heart.classList.add("fav-pop"); } toggleFavorite(design.id); });
+    node.querySelector(".meta").textContent = `№${design.id}`;
+    node.querySelector("h2").textContent = design.title;
+    node.querySelector(".description").textContent = design.description;
+    [...design.colors, ...design.decor, ...design.technique, ...design.designTypes].slice(0, 5).forEach(value => { const tag = document.createElement("span"); tag.textContent = value; node.querySelector(".tags").append(tag); });
+    root.append(node);
+  });
+
+  setupSentinel(designs.length);
+}
+
+function setupSentinel(total) {
+  if (catalogObserver) { catalogObserver.disconnect(); catalogObserver = null; }
+  if (catalogSentinel) { catalogSentinel.remove(); catalogSentinel = null; }
+  if (visibleCount >= total) return;
+
+  catalogSentinel = document.createElement("div");
+  catalogSentinel.className = "catalog-sentinel";
+  catalogSentinel.style.cssText = "height:1px;width:100%";
+  document.querySelector("#cards").after(catalogSentinel);
+
+  catalogObserver = new IntersectionObserver(entries => {
+    if (!entries[0].isIntersecting) return;
+    visibleCount += PAGE_SIZE;
+    renderBatch();
+  }, { rootMargin: "200px" });
+  catalogObserver.observe(catalogSentinel);
+}
 function setCatalog(name) {
   state.activeCatalog = name; state.designs = state.catalogs[name]; state.filters = {}; state.favoritesOnly = false; state.openDesign = null;
   document.querySelector("#mastersDock").setAttribute("aria-pressed", String(name === "masters"));

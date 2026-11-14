@@ -137,7 +137,7 @@ class CatalogFrontendContractTests(unittest.TestCase):
         script = (WEB / "app.js").read_text(encoding="utf-8")
         self.assertIn('image.loading = index < 2 ? "eager" : "lazy"', script)
         self.assertIn('image.fetchPriority = "high"', script)
-        self.assertIn("designs.forEach((design, index)", script)
+        self.assertIn("visible.forEach((design, index)", script)
 
     def test_dock_navigation_and_trial_logic(self):
         script = (WEB / "app.js").read_text(encoding="utf-8")
