@@ -40,9 +40,21 @@ function corsHeaders(request, env) {
 
 const INIT_DATA_MAX_AGE_SECONDS = 900;
 
-const jsonWith = (data, status = 200, request, env) => new Response(JSON.stringify(data), {
-  status, headers: { "content-type": "application/json", ...corsHeaders(request, env) },
-});
+const jsonWith = (data, status = 200, request, env) => {
+  const body = JSON.stringify(data);
+  // Content-Length позволяет CDN/клиенту точно измерять объём и корректно
+  // обрабатывать проксирование (Pages Functions → service binding).
+  // Cloudflare сам сжимает JSON (br/gzip), поэтому Content-Encoding не нужен.
+  const bodyBytes = new TextEncoder().encode(body).length;
+  return new Response(body, {
+    status,
+    headers: {
+      "content-type": "application/json",
+      "content-length": String(bodyBytes),
+      ...corsHeaders(request, env),
+    },
+  });
+};
 // Вне fetch (вебхук ЮKassa и пр.) env нет: server-to-server, браузерных
 // origin там не бывает — базового списка corsHeaders достаточно.
 const json = (data, status = 200, request) => jsonWith(data, status, request);
@@ -486,18 +498,31 @@ export default {
   // витрины, как и webp на Pages.
   const imgMatch = request.method === "GET" && url.pathname.match(/^\/img\/(\d+)$/);
   if (imgMatch) {
+    // Edge-кэш (caches.default): картинки неизменяемы (id автоинкремент),
+    // поэтому повторные запросы обслуживаются без обращения к D1.
+    const cache = typeof caches !== "undefined" ? caches.default : null;
+    const cacheKey = new Request(url.toString(), request);
+    if (cache) {
+      const cached = await cache.match(cacheKey);
+      if (cached) return cached;
+    }
     const row = await env.DB.prepare("SELECT mime_type,data FROM media_blobs WHERE id=?").bind(Number(imgMatch[1])).first();
     if (!row || !row.data) return new Response("not found", { status: 404 });
     // D1 отдаёт BLOB числовым массивом, а не ArrayBuffer: Response из массива
     // дал бы пустое тело (найдено живой приёмкой 24.10). Приводим к байтам явно.
     const bytes = row.data instanceof Uint8Array ? row.data : Uint8Array.from(row.data);
-    return new Response(bytes, {
+    const response = new Response(bytes, {
       headers: {
         "content-type": row.mime_type || "image/jpeg",
-        "cache-control": "public, max-age=31536000, immutable",
+        // immutable для браузера; s-maxage для edge-кэша CF (1 год).
+        "cache-control": "public, max-age=31536000, s-maxage=31536000, immutable",
         ...corsHeaders(request, env),
       },
     });
+    if (cache && executionCtx?.waitUntil) {
+      executionCtx.waitUntil(cache.put(cacheKey, response.clone()));
+    }
+    return response;
   }
   // Фаза 2 миграции: вебхуки четырёх ботов (секрет в X-Telegram-Bot-Api-Secret-Token).
   if (url.pathname.startsWith("/tg/")) return handleBotRoute(request, env, url, executionCtx);
