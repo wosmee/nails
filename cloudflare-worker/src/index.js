@@ -1124,6 +1124,10 @@ export default {
       // queued-генераций, и чистку rate-лимитов — фоновые генерации навсегда
       // зависали в queued, результаты не доставлялись (репро tmp/repro-cron-batch.mjs).
       env.DB.prepare("DELETE FROM webhook_events WHERE received_at < datetime('now','-90 days')"),
+      // bot_states: диалоги завершены/брошены — состояние старше 30 дней мусор.
+      env.DB.prepare("DELETE FROM bot_states WHERE updated_at < datetime('now','-30 days')"),
+      // bot_menu_messages: ссылки на меню старше 30 дней тоже не нужны.
+      env.DB.prepare("DELETE FROM bot_menu_messages WHERE updated_at < datetime('now','-30 days')"),
       // F2-017: pending-заказы, не оплаченные за 30 дней, экспирируются —
       // статистика/человекочитаемые списки перестают тащить мёртвый август.
       env.DB.prepare("UPDATE orders SET status='cancelled' WHERE status='pending' AND created_at < datetime('now','-30 days')"),
