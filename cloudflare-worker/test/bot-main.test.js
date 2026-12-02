@@ -85,18 +85,14 @@ beforeAll(async () => {
         return res.end(JSON.stringify({ error: "broken" }));
       }
       if (req.url.endsWith("/chat/completions")) {
-        // Vision-модель — текст мудборда; image-модель — tokify-формат
-        // (markdown-ссылка на PNG в content, сам файл отдаём ниже).
-        if (String(payload.model || "") === "image") {
-          res.setHeader("content-type", "application/json");
-          return res.end(JSON.stringify({ choices: [{ message: { content: `Готово (2048x2048px):\n\n![image](${apiRoot}/media/generated.png)` } }] }));
-        }
+        // Vision-модель — текст мудборда (chat/completions остаётся за vision).
         res.setHeader("content-type", "application/json");
         return res.end(JSON.stringify({ choices: [{ message: { content: "нежный молочный вайб" } }] }));
       }
-      if (req.url.includes("/media/generated.png")) {
-        res.setHeader("content-type", "image/png");
-        return res.end(Buffer.from(PNG_BYTES));
+      if (req.url.endsWith("/images/generations")) {
+        // 02.12.2026: image-модель — tooken /images/generations, PNG байтами.
+        res.setHeader("content-type", "application/json");
+        return res.end(JSON.stringify({ data: [{ b64_json: Buffer.from(PNG_BYTES).toString("base64") }] }));
       }
       return reply(true);
     });
@@ -122,8 +118,6 @@ function envFor(db, extra = {}) {
     ADMIN_TELEGRAM_USER_ID: String(OWNER_ID),
     AI_API_KEY: "vision-key", AI_BASE_URL: `${apiRoot}/ai`, AI_MODEL: "vision",
     IMAGE_AI_API_KEY: "image-key", IMAGE_AI_BASE_URL: `${apiRoot}/ai`, IMAGE_AI_MODEL: "image",
-    // Провайдерская ссылка идёт через image-CDN; в тестах CDN — тот же мок-сервер.
-    IMAGE_PROXY_ROOT: `${apiRoot}/cdn`,
     ...extra,
   };
 }

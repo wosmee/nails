@@ -428,11 +428,12 @@ async function runGenerationBackground(bot, deps, info) {
       return fail("⚠️ Генерация не удалась. Списанная генерация возвращена — попробуй ещё раз.");
     }
     await db.prepare("UPDATE generations SET status='succeeded',completed_at=datetime('now') WHERE id=?").bind(generation.id).run();
-    // 08.11.2026: картинки приходят ССЫЛКАМИ (ai.js generateImages) — Telegram
-    // скачивает их сам, копия для архива снимается уже с Telegram (getFile).
+    // 02.12.2026: картинки приходят БАЙТАМИ (ai.js generateImages, tooken
+    // b64_json) — deliverGeneratedImages отправляет их multipart'ом и держит
+    // копию в media_blobs.
     await deliverGeneratedImages({
       db, env, token: tokenFor("main", env), apiRoot: env.TG_API_ROOT, chatId,
-      urls: images, generationId: generation.id,
+      images, generationId: generation.id,
     });
     // Состояние чистим после успеха: референсы больше не нужны.
     await db.prepare("DELETE FROM bot_media WHERE bot=? AND user_id=? AND kind='generation_ref'").bind(BOT, userId).run();

@@ -3,7 +3,6 @@
 // используют ОДИН код валидации референсов, резервирования entitlement и вызова
 // vision/image провайдеров. Поведение не изменено — чистое перемещение.
 import { randomUUID } from "node:crypto";
-import { normalizeGenerationMediaUrl } from "./generation-delivery.js";
 
 const REFERENCE_LIMITS = Object.freeze({ maxReferences: 6, maxBytes: 2 * 1024 * 1024, maxWidth: 8192, maxHeight: 8192, maxPixels: 25_000_000 });
 
@@ -147,21 +146,13 @@ async function fetchJsonWithTransientRetries(fetcher, url, options, attempts = 3
   throw lastError || new Error("fetchJsonWithTransientRetries failed");
 }
 
-// tokify отвечает текстом вида "Готово (2048x2048px):\n\n![image](http://…/media/x.png)".
-function extractImageUrl(content) {
-  const text = typeof content === "string" ? content : "";
-  const match = /!\[[^\]]*\]\(\s*(https?:\/\/[^\s)]+)\s*\)/.exec(text) || /(https?:\/\/[^\s)"'<>]+\.(?:png|jpe?g|webp)(?:\?[^\s)"'<>]*)?)/i.exec(text);
-  return match ? match[1].trim() : "";
-}
-
-// 08.11.2026: скачивание картинок провайдера из воркера снято ЦЕЛИКОМ. Медиа-хост
-// tokify перестал отдавать тела в CF: заголовки 200 за ~150 мс, тело рвётся
-// "Network connection lost" ровно на ~40 с (и на range-запросе 1 МБ тоже),
-// прямой IP режется 403 error 1003. Из Node те же ссылки качаются за секунду —
-// виноват исходящий канал воркера, а не провайдер. Ретраи вокруг чтения тела не
-// помогали: обрыв стабильный, а не транзиентный (tmp/gen-probe/probe-result2.json).
-// Теперь генерация возвращает ССЫЛКИ, а картинку тянет сам Telegram
-// (generation-delivery.js).
+// 02.12.2026 (решение владельца): единственный генератор — tooken.club
+// gpt-image-2.5-sunburst через /images/generations. Прежний конвейер tokify
+// (chat/completions -> markdown-ссылка -> Photon-обход из generation-delivery.js)
+// выведен из эксплуатации: tooken возвращает PNG СРАЗУ БАЙТАМИ (data[0].b64_json,
+// живая проба 02.12: 200 за ~30-66 с, b64 ~2-2.3 МБ декодированных, параметр
+// size провайдер игнорирует). История Photon-обхода 08.11 не актуальна: провайдерский
+// медиа-хост из воркера больше не читается вовсе.
 
 export async function generateImages(env, references, preferences) {
   const fetcher = env.FETCH || fetch;
@@ -169,11 +160,8 @@ export async function generateImages(env, references, preferences) {
   const visionKey = secret(env.AI_API_KEY);
   const visionBaseUrl = secret(env.AI_BASE_URL);
   const visionModel = secret(env.AI_MODEL);
-  // 26.10.2026: единственный генератор — tokify qwen-image-3.0-pro. Прежние
-  // два (ofox IMAGE_AI_* и tooken IMAGE_AI_*_2, ротация по ключу) заморожены:
-  // старые переменные больше не читаются, конфиг — IMAGE_AI_API_KEY/BASE_URL/MODEL.
-  // У tokify нет /images/generations — картинка генерится через chat/completions
-  // и возвращается markdown-ссылкой на временный PNG.
+  // 02.12.2026: конфиг генератора — IMAGE_AI_API_KEY/BASE_URL/MODEL (tooken).
+  // Прежняя ротация по двум ключам и tokify-конвейер больше не читаются кодом.
   const imageKey = secret(env.IMAGE_AI_API_KEY);
   const imageBaseUrl = secret(env.IMAGE_AI_BASE_URL);
   const imageModel = secret(env.IMAGE_AI_MODEL);
@@ -191,25 +179,24 @@ export async function generateImages(env, references, preferences) {
   const mood = vision.json?.choices?.[0]?.message?.content?.trim();
   if (!mood) throw new Error("Vision API returned no moodboard analysis");
   const prompt = `Create an original, realistic manicure concept image. Use this moodboard interpretation only as high-level inspiration: ${mood}. User preferences: ${typeof preferences === "string" && preferences.trim() ? preferences.trim() : "balanced original interpretation"}. Do not copy exact designs, logos, text, or identifiable artwork. Show a clean close-up of one hand with well-formed nails, natural anatomy and coherent lighting. No text, watermark, collage, or multiple hands.`;
-  // 08.11.2026: вариации по-прежнему ПОСЛЕДОВАТЕЛЬНО — провайдер отвечает
-  // 35–60 с на вызов, параллельные запросы чаще ловят "Upstream error".
-  // Возвращаем ССЫЛКИ провайдера (нормализованные на домен): байты тянет
-  // Telegram, воркер их не читает вовсе.
+  // Вариации ПОСЛЕДОВАТЕЛЬНО (транзиентные 4xx/5xx у шлюза ловятся реже, а
+  // fetchJsonWithTransientRetries ретраит каждый вызов). Возвращаем Uint8Array:
+  // байты уже в ответе, deliverGeneratedImages отправляет их multipart'ом и
+  // копирует в media_blobs (граница 2 МБ — там, см. comments).
   const images = [];
   for (let index = 1; index <= 3; index += 1) {
-    const response = await fetchJsonWithTransientRetries(fetcher, `${imageBaseUrl.replace(/\/$/, "")}/chat/completions`, {
+    const response = await fetchJsonWithTransientRetries(fetcher, `${imageBaseUrl.replace(/\/$/, "")}/images/generations`, {
       method: "POST",
       headers: { Authorization: `Bearer ${imageKey}`, "content-type": "application/json" },
       body: JSON.stringify({
         model: imageModel,
-        messages: [{ role: "user", content: `${prompt} Variation ${index}: make it clearly distinct from the other two.` }],
+        prompt: `${prompt} Variation ${index}: make it clearly distinct from the other two.`,
       }),
     });
     if (!response.ok) throw new Error(`Image API request failed: ${response.status} ${String(response.text || "").slice(0, 500)}`);
-    const content = response.json?.choices?.[0]?.message?.content;
-    const url = extractImageUrl(content);
-    if (!url) throw new Error("Image API returned no image");
-    images.push(normalizeGenerationMediaUrl(url));
+    const b64 = response.json?.data?.[0]?.b64_json;
+    if (!b64) throw new Error("Image API returned no image");
+    images.push(decodeBase64(String(b64)));
   }
   return images;
 }

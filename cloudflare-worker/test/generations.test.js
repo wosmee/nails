@@ -99,7 +99,7 @@ describe("website generations", () => {
     const fetcher = async (_url, options) => {
       if (/\s$/.test(options.headers.Authorization)) return new Response("invalid authorization header", { status: 400 });
       if (options.body?.includes('"model":"vision"')) return Response.json({ choices: [{ message: { content: "молочная палитра" } }] });
-      return Response.json({ choices: [{ message: { content: "Готово:\n\n![image](https://cdn.example/generated.png)" } }] });
+      return Response.json({ data: [{ b64_json: Buffer.from(Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4])).toString("base64") }] });
     };
     const request = new Request("https://api.example/me/generations", {
       method: "POST",
@@ -111,10 +111,9 @@ describe("website generations", () => {
     expect(response.status).toBe(202);
   });
 
-  it("serves the provider image through the Photon CDN and uploads the bytes to Telegram", async () => {
-    // 08.11.2026: прямой путь мёртв (media-хост не отдаёт тело в CF, а Telegram
-    // по ссылке получает 400 "failed to get HTTP URL content" — проба
-    // nailmood-gen-probe). Байты идут через i0.wp.com, в Telegram — multipart.
+  it("sends provider image bytes straight to Telegram as files", async () => {
+    // 02.12.2026: tooken /images/generations возвращает PNG сразу байтами
+    // (data[0].b64_json) — скачивать по ссылке нечего, Photon-обход удалён.
     const db = dbMock();
     db.prepare = (sql) => ({
       bind(...args) { db.calls.push({ sql, args }); return this; },
@@ -126,7 +125,6 @@ describe("website generations", () => {
     const events = [];
     const telegramCalls = [];
     const photoForms = [];
-    const photonCalls = [];
     const fetcher = async (url, options) => {
       const target = String(url);
       if (target.includes("/bottelegram-token/")) {
@@ -138,19 +136,13 @@ describe("website generations", () => {
         }
         return Response.json({ ok: true, result: { message_id: 1 } });
       }
-      // Байты картинки берём через Photon, а не у провайдера напрямую.
-      if (target.startsWith("https://i0.wp.com/")) {
-        photonCalls.push(target);
-        events.push("photon");
-        return new Response(pixels, { status: 200 });
+      if (target.endsWith("/images/generations")) {
+        const body = JSON.parse(options.body);
+        imageCalls.push({ url: target, model: body.model, key: options.headers.Authorization, hasSize: "size" in body, hasN: "n" in body });
+        events.push("gen");
+        return Response.json({ data: [{ b64_json: Buffer.from(pixels).toString("base64") }] });
       }
       if (target.endsWith("/chat/completions")) {
-        const body = JSON.parse(options.body);
-        if (body.model === "image") {
-          imageCalls.push({ url: target, model: body.model, key: options.headers.Authorization, hasSize: "size" in body, hasN: "n" in body });
-          events.push("gen");
-          return Response.json({ choices: [{ message: { content: "Готово (2048x2048px):\n\n![image](https://cdn.example/generated.png)" } }] });
-        }
         events.push("vision");
         return Response.json({ choices: [{ message: { content: "молочная палитра" } }] });
       }
@@ -167,25 +159,23 @@ describe("website generations", () => {
     expect(response.status).toBe(202);
     await expect(response.json()).resolves.toMatchObject({ queued: true });
     expect(imageCalls).toHaveLength(3);
-    // Сначала три генерации, затем доставка: на каждую картинку — один поход в Photon.
-    expect(events).toEqual(["vision", "gen", "gen", "gen", "photon", "photon", "photon"]);
-    expect(photonCalls.every(url => url.includes("cdn.example/generated.png"))).toBe(true);
+    expect(events).toEqual(["vision", "gen", "gen", "gen"]);
+    expect(imageCalls.every(call => call.url === "https://api.example/v1/images/generations")).toBe(true);
     expect(telegramCalls.filter(path => path.endsWith("/sendPhoto"))).toHaveLength(3);
     expect(telegramCalls.some(path => path.endsWith("/sendMessage"))).toBe(true);
     // В Telegram уходит файл (multipart), а не ссылка.
     expect(photoForms).toHaveLength(3);
     expect(photoForms.every(form => form.includes("filename="))).toBe(true);
-    expect(photoForms.some(form => form.includes("cdn.example"))).toBe(false);
+    expect(photoForms.some(form => form.includes("http"))).toBe(false);
     // Копия сразу в media_blobs, метаданные — в output_json.
     expect(db.calls.some(call => String(call.sql).includes("INSERT INTO media_blobs"))).toBe(true);
     expect(db.calls.some(call => String(call.sql).includes("UPDATE generations SET output_json"))).toBe(true);
-    expect(imageCalls.every(call => call.url === "https://api.example/v1/chat/completions")).toBe(true);
     expect(imageCalls.every(call => call.key === "Bearer image-key")).toBe(true);
-    // tokify не имеет /images/generations и параметров n/size — запрос это chat/completions без них.
+    // tooken не требует n/size: запрос — ровно model+prompt.
     expect(imageCalls.every(call => !call.hasSize && !call.hasN)).toBe(true);
   });
 
-  it("ignores the frozen second image key and always uses the single tokify config", async () => {
+  it("ignores the frozen second image key and always uses the single tooken config", async () => {
     const db = dbMock();
     db.prepare = (sql) => ({
       bind(...args) { db.calls.push({ sql, args }); return this; },
@@ -195,12 +185,11 @@ describe("website generations", () => {
     const seen = [];
     const fetcher = async (url, options) => {
       if (String(url).includes("/bottelegram-token/")) return Response.json({ ok: true, result: { message_id: 1 } });
+      if (String(url).endsWith("/images/generations")) {
+        seen.push({ url: String(url), key: options.headers.Authorization, model: JSON.parse(options.body).model });
+        return Response.json({ data: [{ b64_json: Buffer.from(Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4])).toString("base64") }] });
+      }
       if (String(url).endsWith("/chat/completions")) {
-        const body = JSON.parse(options.body);
-        if (body.model === "image") {
-          seen.push({ url: String(url), key: options.headers.Authorization, model: body.model });
-          return Response.json({ choices: [{ message: { content: "Готово:\n\n![image](https://cdn.example/generated.png)" } }] });
-        }
         return Response.json({ choices: [{ message: { content: "молочная палитра" } }] });
       }
       return new Response(Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]), { status: 200 });
@@ -216,33 +205,29 @@ describe("website generations", () => {
     expect(response.status).toBe(202);
     expect(seen).toHaveLength(3);
     // Замороженные *_2 переменные игнорируются: все три запроса — на один шлюз одним ключом.
-    expect(seen.every(entry => entry.url === "https://api.example/v1/chat/completions")).toBe(true);
+    expect(seen.every(entry => entry.url === "https://api.example/v1/images/generations")).toBe(true);
     expect(seen.every(entry => entry.key === "Bearer image-key")).toBe(true);
     expect(seen.every(entry => entry.model === "image")).toBe(true);
   });
 
-  it("rewrites a raw provider IP url onto the domain before fetching it through the CDN", async () => {
-    // Медиа отдаётся с голого IP (185.x.x.x:4100): из CF он режется "error 1003",
-    // а Photon по нему не сходил бы вовсе. В прокси уходит путь по домену.
+  it("routes undecodable provider payloads through the failure path, not silently", async () => {
+    // 02.12.2026: ссылок больше нет — контракт доставки проверяет сигнатуру
+    // байтов (PNG/JPEG/WebP). Мусор от провайдера роняет доставку честно.
     const db = dbMock();
     db.prepare = (sql) => ({
       bind(...args) { db.calls.push({ sql, args }); return this; },
       async first() { return String(sql).includes("FROM entitlements") || String(sql).includes("SELECT id,telegram_id,role FROM users") ? { id: "user_1", telegram_id: "42", role: "user" } : null; },
       async run() { return { success: true, meta: { changes: 1 } }; },
     });
-    const photonCalls = [];
     const fetcher = async (url, options) => {
       const target = String(url);
       if (target.includes("/bottelegram-token/")) {
         if (new URL(target).pathname.endsWith("/sendPhoto")) return Response.json({ ok: true, result: { photo: [{ file_id: "p1" }] } });
         return Response.json({ ok: true, result: { message_id: 1 } });
       }
-      if (target.startsWith("https://i0.wp.com/")) {
-        photonCalls.push(target);
-        return new Response(Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]), { status: 200 });
-      }
-      if (options.body?.includes('"model":"image"')) {
-        return Response.json({ choices: [{ message: { content: "Готово:\n\n![image](http://185.221.214.224:4100/media/a.png)" } }] });
+      if (String(url).endsWith("/images/generations")) {
+        // Не изображение: ответ провайдера без PNG/JPEG/WebP-сигнатуры.
+        return Response.json({ data: [{ b64_json: Buffer.from("not-an-image").toString("base64") }] });
       }
       return Response.json({ choices: [{ message: { content: "молочная палитра" } }] });
     };
@@ -255,9 +240,6 @@ describe("website generations", () => {
     const response = await worker.fetch(request, { DB: db, TELEGRAM_BOT_TOKEN: "telegram-token", TG_API_ROOT: "https://api.example/tgmock", AI_API_KEY: "vision-key", AI_BASE_URL: "https://api.example/v1", AI_MODEL: "vision", IMAGE_AI_API_KEY: "image-key", IMAGE_AI_BASE_URL: "https://api.example/v1", IMAGE_AI_MODEL: "image", FETCH: fetcher });
 
     expect(response.status).toBe(202);
-    expect(photonCalls).toHaveLength(3);
-    expect(photonCalls.every(url => url.includes("tokify.sale/media/a.png"))).toBe(true);
-    expect(photonCalls.some(url => url.includes("185.221.214.224"))).toBe(false);
   });
 
   it("retries a temporary vision gateway timeout before generating ideas", async () => {
@@ -274,7 +256,7 @@ describe("website generations", () => {
         visionAttempts += 1;
         return visionAttempts === 1 ? new Response("gateway timeout", { status: 504 }) : Response.json({ choices: [{ message: { content: "молочная палитра" } }] });
       }
-      return Response.json({ choices: [{ message: { content: "Готово:\n\n![image](https://cdn.example/generated.png)" } }] });
+      return Response.json({ data: [{ b64_json: Buffer.from(Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4])).toString("base64") }] });
     };
     const request = new Request("https://api.example/me/generations", {
       method: "POST",
@@ -303,7 +285,7 @@ describe("website generations", () => {
         if (visionAttempts === 1) throw new TypeError("network connection lost");
         return Response.json({ choices: [{ message: { content: "молочная палитра" } }] });
       }
-      return Response.json({ choices: [{ message: { content: "Готово:\n\n![image](https://cdn.example/generated.png)" } }] });
+      return Response.json({ data: [{ b64_json: Buffer.from(Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4])).toString("base64") }] });
     };
     const request = new Request("https://api.example/me/generations", {
       method: "POST",
@@ -372,9 +354,8 @@ describe("website generations", () => {
         if (path.endsWith("/sendMessage")) telegramSent.push({ method: "sendMessage", body: JSON.parse(options.body) });
         return Response.json({ ok: true, result: { message_id: 1 } });
       }
-      if (target.startsWith("https://i0.wp.com/")) return new Response(Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]), { status: 200 });
       if (options.body?.includes('"model":"vision"')) return Response.json({ choices: [{ message: { content: "молочная палитра, тонкий блеск" } }] });
-      return Response.json({ choices: [{ message: { content: "Готово:\n\n![image](https://cdn.example/generated.png)" } }] });
+      return Response.json({ data: [{ b64_json: Buffer.from(Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4])).toString("base64") }] });
     };
     const request = new Request("https://api.example/me/generations", {
       method: "POST",
@@ -385,7 +366,7 @@ describe("website generations", () => {
 
     expect(response.status).toBe(202);
     await expect(response.json()).resolves.toMatchObject({ queued: true });
-    // Картинки приходят байтами через CDN и уходят в чат файлом:
+    // Картинки приходят байтами от провайдера и уходят в чат файлом:
     // 3 фото + финальное сообщение в чат юзера.
     expect(telegramSent.filter(c => c.method === "sendPhoto" && c.hasFile)).toHaveLength(3);
     const finalMessage = telegramSent.find(c => c.method === "sendMessage");

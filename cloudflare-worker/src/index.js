@@ -296,14 +296,14 @@ function clientIp(request) {
 // (как notifyReviewBot из bot-main.js: fetch к Bot API, multipart для фото).
 // Пользователь мини-аппа может закрыть раздел сразу после запуска — результат
 // придёт сообщением бота, а не HTTP-ответом, который умрёт вместе с вкладкой.
-// 08.11.2026: images — ССЫЛКИ провайдера (не data URL): тела картинок из CF не
-// читаются вовсе, файл тянет Telegram (см. generation-delivery.js).
+// 02.12.2026: images — БАЙТЫ (Uint8Array) прямо из ответа tooken (b64_json),
+// скачивать по ссылке нечего (см. generation-delivery.js).
 export async function deliverGenerationToTelegram(env, telegramId, images, generationId = "") {
   const token = String(env.TELEGRAM_BOT_TOKEN || "").trim();
   if (!token) throw new Error("main bot token is not configured");
   await deliverGeneratedImages({
     db: env.DB, env, token, apiRoot: env.TG_API_ROOT, chatId: telegramId,
-    urls: images, generationId,
+    images, generationId,
   });
   const fetcher = env.FETCH || fetch;
   const apiRoot = String(env.TG_API_ROOT || "https://api.telegram.org");
