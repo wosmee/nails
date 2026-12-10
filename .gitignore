@@ -37,6 +37,7 @@ inbox/
 .planning/
 .serena/
 .codebase-memory/
+.workbuddy-ai/
 .wip-backup*/
 _extract.py
 _msg.txt
