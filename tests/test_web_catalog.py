@@ -141,6 +141,47 @@ class CatalogFrontendContractTests(unittest.TestCase):
         self.assertIn('image.fetchPriority = "high"', script)
         self.assertIn("visible.forEach((design, index)", script)
 
+    def test_generation_moodboard_accumulates_and_compresses_references(self):
+        """10.12.2026: мудборд копил только один файл, а фото с телефона >2 МБ
+        отсекались клиентом до запроса к воркеру."""
+        script = (WEB / "app.js").read_text(encoding="utf-8")
+        page = (WEB / "index.html").read_text(encoding="utf-8")
+        self.assertIn('id="generationMoodboard"', page)
+        self.assertIn("state.moodboard", script)
+        self.assertIn("function addMoodboardFiles", script)
+        self.assertIn('event.target.value = ""', script)
+        self.assertIn("MAX_MOODBOARD_FILES", script)
+        self.assertIn("function prepareReference", script)
+        self.assertIn("MAX_REFERENCE_BYTES", script)
+        self.assertIn('toDataURL("image/jpeg"', script)
+        self.assertIn("Добавлено:", script)
+        # Источник истины при отправке — накопленный мудборд, не input.files.
+        self.assertNotIn("document.querySelector(\"#generationFiles\").files]", script)
+
+    def test_favorites_sync_is_idempotent_and_tracks_remote_removals(self):
+        """Сайт не должен воскрешать удалённое в боте и не должен слать toggle
+        с неопределённым результатом при расхождении локального и серверного state."""
+        script = (WEB / "app.js").read_text(encoding="utf-8")
+        worker = (ROOT / "cloudflare-worker" / "src" / "index.js").read_text(encoding="utf-8")
+        storage = (ROOT / "cloudflare-worker" / "src" / "favorites.js").read_text(encoding="utf-8")
+        self.assertIn("nailmood-favorites-snapshot", script)
+        self.assertIn("function syncFavorites", script)
+        self.assertIn("visibilitychange", script)
+        self.assertIn("favorite: ", script)
+        self.assertIn("setFavorite", worker)
+        self.assertIn("INSERT OR IGNORE INTO favorites", storage)
+
+    def test_animations_are_compositor_friendly(self):
+        """Дёрганые анимации: бесконечные box-shadow/color/text-shadow → transform/opacity."""
+        styles = (WEB / "styles.css").read_text(encoding="utf-8")
+        self.assertIn("@media (prefers-reduced-motion: reduce)", styles)
+        self.assertNotIn("animation:generation-orb-pulse", styles)
+        self.assertNotIn("@keyframes btn-letter-anim", styles)
+        self.assertNotIn("text-shadow:0 0 3px #fff", styles)
+        # Текст кнопки «Сгенерировать» больше не перекрывается абсолютной иконкой.
+        self.assertIn(".generation-submit .txt-wrapper{position:relative", styles)
+        self.assertIn(".generation-submit .btn-svg{position:absolute", styles)
+
     def test_dock_navigation_and_trial_logic(self):
         script = (WEB / "app.js").read_text(encoding="utf-8")
         self.assertIn("function goToSection(name)", script)

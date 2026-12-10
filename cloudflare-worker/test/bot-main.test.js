@@ -625,9 +625,23 @@ describe("клиентский бот (фаза 3)", () => {
 
   it("owner: /grant_package с неверным именем — справка формата", async () => {
     const db = createDb();
+    // 10.12.2026: в подсказке короткая команда, длинная осталась алиасом.
     await post(db, textUpdate(1260, OWNER, `/grant_package ${USER_ID} Премиум`));
-    expect(lastSend("sendMessage").payload.text).toContain("Формат: /grant_package");
+    expect(lastSend("sendMessage").payload.text).toContain("Формат: /pkg");
     expect(await db.prepare("SELECT COUNT(*) AS n FROM entitlements").first()).toEqual({ n: 0 });
+  });
+
+  it("owner: короткие /pkg и /sub работают наравне с длинными алиасами", async () => {
+    const pkgDb = createDb();
+    await post(pkgDb, textUpdate(1261, OWNER, `/pkg ${USER_ID} Старт`), envFor(pkgDb));
+    expect(lastSend("sendMessage").payload.text).toContain("выдан пакет «Старт»");
+    expect((await pkgDb.prepare("SELECT product_name FROM entitlements").first()).product_name).toBe("Старт");
+
+    const subDb = createDb();
+    resetBotInfoCache(); // кэш bot-инстанса ключуется по токену, а не по БД
+    await post(subDb, textUpdate(1262, OWNER, `/sub ${USER_ID} Pro`), envFor(subDb));
+    expect(lastSend("sendMessage").payload.text).toContain("выдана подписка «Pro»");
+    expect((await subDb.prepare("SELECT daily_generations FROM entitlements").first()).daily_generations).toBe(8);
   });
 
   it("owner: /news рассылает только недоставленным и считает", async () => {

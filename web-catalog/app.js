@@ -3,9 +3,17 @@ function getTelegram() { return window.Telegram?.WebApp; }
 function loadFavorites() { try { const raw = localStorage.getItem("nailmood-favorites"); const parsed = raw ? JSON.parse(raw) : []; return new Set(Array.isArray(parsed) ? parsed.filter(Number.isSafeInteger) : []); } catch { localStorage.removeItem("nailmood-favorites"); return new Set(); } }
 const state = {
   designs: [], catalogs: { ideas: [], masters: [] }, activeCatalog: "ideas", filters: {}, catalogSearch: "", favorites: loadFavorites(),
-  generationToggle: null, favoritesOnly: false, openDesign: null, get authenticated() { return Boolean(getTelegram()?.initData); }, generationAccess: false, trialUsed: false,
+  moodboard: [], generationToggle: null, favoritesOnly: false, openDesign: null,
+  get authenticated() { return Boolean(getTelegram()?.initData); }, generationAccess: false, trialUsed: false,
 };
 const LENGTHS = ['короткие', 'средние', 'длинные'];
+const MAX_MOODBOARD_FILES = 6;
+// Воркер принимает <= 2*1024*1024 байт раскодированного референса; держим запас.
+const MAX_REFERENCE_BYTES = 1_900_000;
+const MAX_REFERENCE_EDGE = 2048;
+// Снимок последнего известного состояния сервера: нужен, чтобы отличить
+// «добавил на этом устройстве» от «удалили в боте/на другом устройстве».
+const FAVORITES_SNAPSHOT_KEY = "nailmood-favorites-snapshot";
 const PAGE_SIZE = 30;
 let visibleCount = PAGE_SIZE;
 let catalogSentinel = null;
@@ -55,6 +63,24 @@ function clearFilters(event) {
   render();
 }
 function persistFavorites() { try { localStorage.setItem("nailmood-favorites", JSON.stringify([...state.favorites])); } catch {} }
+function loadFavoriteSnapshot() {
+  try {
+    const raw = localStorage.getItem(FAVORITES_SNAPSHOT_KEY);
+    if (raw === null) return null;
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? new Set(parsed.filter(Number.isSafeInteger)) : null;
+  } catch { return null; }
+}
+function persistFavoriteSnapshot(ids) { try { localStorage.setItem(FAVORITES_SNAPSHOT_KEY, JSON.stringify([...ids])); } catch {} }
+function rememberServerFavorite(id, active) {
+  // Снимок отражает ТОЛЬКО известное состояние сервера: в обычном браузере
+  // (без initData) его создавать нельзя, иначе локальные избранные при первом
+  // входе через Telegram определятся как «удалённые где-то ещё» и пропадут.
+  if (!state.authenticated) return;
+  const snapshot = loadFavoriteSnapshot() || new Set();
+  snapshot[active ? "add" : "delete"](id);
+  persistFavoriteSnapshot(snapshot);
+}
 let searchTimer = null;
 function scheduleCatalogSearch() {
   clearTimeout(searchTimer);
@@ -81,6 +107,11 @@ function updateFavoritePresentation(id) {
   document.querySelector("#favoritesDock").setAttribute("aria-pressed", String(state.favoritesOnly));
 }
 const favoriteRequests = new Set();
+// Явное желаемое состояние, а не toggle: при расхождении локального и серверного
+// множеств toggle инвертировал бы чужое изменение (сайт «снимал» добавленное ботом).
+async function setFavorite(id, active) {
+  return api(`/me/favorites/${id}`, { method: "POST", body: JSON.stringify({ favorite: active }) });
+}
 async function toggleFavorite(id) {
   if (favoriteRequests.has(id)) return;
   favoriteRequests.add(id);
@@ -88,11 +119,8 @@ async function toggleFavorite(id) {
   state.favorites[wasFavorite ? "delete" : "add"](id);
   if (state.favoritesOnly) renderCards(); else updateFavoritePresentation(id);
   try {
-    if (state.authenticated) {
-      const result = await api(`/me/favorites/${id}`, { method: "POST" });
-      state.favorites[result.favorite ? "add" : "delete"](id);
-      if (state.favoritesOnly) renderCards(); else updateFavoritePresentation(id);
-    }
+    if (state.authenticated) await setFavorite(id, !wasFavorite);
+    rememberServerFavorite(id, !wasFavorite);
     persistFavorites();
   } catch (error) {
     state.favorites[wasFavorite ? "add" : "delete"](id);
@@ -101,6 +129,14 @@ async function toggleFavorite(id) {
   } finally {
     favoriteRequests.delete(id);
   }
+}
+function applyFavorites(next) {
+  const previous = new Set(state.favorites);
+  state.favorites = next;
+  persistFavorites();
+  const changed = new Set([...previous, ...next].filter(id => previous.has(id) !== next.has(id)));
+  if (state.favoritesOnly) { renderCards(); return; }
+  changed.forEach(updateFavoritePresentation);
 }
 function allValues(key, getter) { return [...new Set(state.designs.flatMap(getter).filter(Boolean))].sort((a, b) => a.localeCompare(b, "ru")); }
 function shuffleDesigns(designs) { const shuffled = [...designs]; for (let index = shuffled.length - 1; index > 0; index -= 1) { const randomIndex = Math.floor(Math.random() * (index + 1)); [shuffled[index], shuffled[randomIndex]] = [shuffled[randomIndex], shuffled[index]]; } return shuffled; }
@@ -239,16 +275,43 @@ function render() {
   renderFilters(); renderActiveFilters(); renderCards();
   if (openedDesign && dialogIsOpen) openDesign(openedDesign);
 }
-async function syncLocalFavorites(remoteIds) {
-  const favoriteIds = new Set(remoteIds);
-  for (const designId of state.favorites) {
-    if (!favoriteIds.has(designId)) {
-      await api(`/me/favorites/${designId}`, { method: "POST" });
-      favoriteIds.add(designId);
-    }
+async function syncFavorites(remoteIds) {
+  const remote = new Set((remoteIds || []).filter(Number.isSafeInteger));
+  const snapshot = loadFavoriteSnapshot();
+  const local = new Set(state.favorites);
+  // Без снимка (первый вход) считаем все локальные избранные новыми — сохраняем
+  // сделанное в обычном браузере до авторизации через Telegram (правило проекта).
+  const locallyAdded = snapshot ? [...local].filter(id => !snapshot.has(id)) : [...local];
+  const removedElsewhere = snapshot ? new Set([...snapshot].filter(id => !remote.has(id))) : new Set();
+  const merged = new Set(remote);
+  locallyAdded.forEach(id => merged.add(id));
+  removedElsewhere.forEach(id => merged.delete(id));
+  // Идемпотентная добавка: повторная синхронизация не инвертирует состояние.
+  for (const id of locallyAdded) {
+    if (remote.has(id)) continue;
+    await setFavorite(id, true);
+    remote.add(id);
   }
-  return favoriteIds;
+  persistFavoriteSnapshot(remote);
+  return merged;
 }
+let favoritesSyncing = false;
+async function resyncFavorites() {
+  if (!state.authenticated || favoritesSyncing || favoriteRequests.size) return;
+  favoritesSyncing = true;
+  try {
+    const favorites = await api("/me/favorites");
+    if (favoriteRequests.size) return; // не перетираем незавершённый тап
+    const merged = await syncFavorites(favorites.designIds);
+    if (favoriteRequests.size) return; // тап начался, пока сливали состояния
+    applyFavorites(merged);
+  } catch { /* каталог остаётся рабочим без синхронизации */ }
+  finally { favoritesSyncing = false; }
+}
+// WebApp часто не перезагружается, а сворачивается: избранное, изменённое ботом
+// или на другом устройстве, должно подъезжать при возврате в приложение.
+document.addEventListener("visibilitychange", () => { if (!document.hidden) resyncFavorites(); });
+window.addEventListener("focus", resyncFavorites);
 function applyTrialAvailability() {
   document.querySelectorAll('#plansDialog [data-plan="trial"]').forEach(button => { const card = button.closest(".plan"); if (card) card.hidden = state.trialUsed; });
 }
@@ -275,8 +338,7 @@ async function loadAccount() {
   const tg = getTelegram(); tg?.ready(); tg?.expand(); document.querySelector("#accountStatus").textContent = "Синхронизация подключена…";
   try {
     const [favorites, account] = await Promise.all([api("/me/favorites"), api("/me/account")]);
-    state.favorites = await syncLocalFavorites(favorites.designIds);
-    persistFavorites();
+    applyFavorites(await syncFavorites(favorites.designIds));
     state.trialUsed = Boolean(account.trial_used); applyTrialAvailability();
     updatePlanPrices(account.role);
     state.generationAccess = account.entitlements.some(item => Number(item.generations_remaining) > 0);
@@ -292,9 +354,81 @@ async function loadAccount() {
     throw error;
   }
 }
-async function fileToDataUrl(file) {
-  if (!/^(image\/jpeg|image\/png|image\/webp)$/.test(file.type) || file.size > 2_000_000) throw new Error("Подойдут JPEG, PNG или WebP до 2 МБ");
-  return new Promise((resolve, reject) => { const reader = new FileReader(); reader.onerror = () => reject(new Error("Не удалось прочитать фото")); reader.onload = () => resolve({ type: file.type, dataUrl: reader.result }); reader.readAsDataURL(file); });
+function declaredImageType(file) {
+  const type = String(file?.type || "").toLowerCase();
+  if (/^(image\/jpeg|image\/png|image\/webp)$/.test(type)) return type;
+  // Telegram WebView на Android часто отдаёт file.type="" — определяем по расширению.
+  const ext = String(file?.name || "").split(".").pop().toLowerCase();
+  if (ext === "jpg" || ext === "jpeg") return "image/jpeg";
+  if (ext === "png") return "image/png";
+  if (ext === "webp") return "image/webp";
+  return "";
+}
+function dataUrlBytes(dataUrl) {
+  const base64 = String(dataUrl).split(",")[1] || "";
+  return Math.max(0, Math.floor(base64.length * 3 / 4) - (base64.endsWith("==") ? 2 : base64.endsWith("=") ? 1 : 0));
+}
+function fileToDataUrl(file, type) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error("Не удалось прочитать фото"));
+    reader.onload = () => resolve({ type, dataUrl: reader.result });
+    reader.readAsDataURL(file);
+  });
+}
+async function loadBitmap(file, type) {
+  if (typeof createImageBitmap === "function") {
+    try { return await createImageBitmap(file); } catch { /* старый WebView — читаем через <img> */ }
+  }
+  // CSP разрешает data: для img-src, но не blob:— превью/декодирование идёт
+  // через data URL, а не createObjectURL.
+  const { dataUrl } = await fileToDataUrl(file, type);
+  return new Promise((resolve, reject) => {
+    const image = new Image();
+    image.onload = () => resolve(image);
+    image.onerror = () => reject(new Error("Не удалось прочитать фото"));
+    image.src = dataUrl;
+  });
+}
+function drawToJpeg(bitmap, scale, quality) {
+  const width = Math.max(1, Math.round((bitmap.width || 1) * scale));
+  const height = Math.max(1, Math.round((bitmap.height || 1) * scale));
+  const canvas = document.createElement("canvas");
+  canvas.width = width; canvas.height = height;
+  const context = canvas.getContext("2d");
+  if (!context) throw new Error("Не удалось подготовить фото");
+  context.fillStyle = "#fff"; // JPEG без альфы: прозрачный PNG не станет чёрным
+  context.fillRect(0, 0, width, height);
+  context.drawImage(bitmap, 0, 0, width, height);
+  return canvas.toDataURL("image/jpeg", quality);
+}
+function releaseBitmap(bitmap) { if (bitmap && typeof bitmap.close === "function") bitmap.close(); }
+async function prepareReference(file) {
+  const name = String(file?.name || "Фото");
+  const type = declaredImageType(file);
+  if (!type) throw new Error(`«${name}»: подойдут JPEG, PNG или WebP`);
+  let bitmap;
+  try {
+    bitmap = await loadBitmap(file, type);
+    const scale = Math.min(1, MAX_REFERENCE_EDGE / (Math.max(bitmap.width || 1, bitmap.height || 1)));
+    for (const [factor, quality] of [[1, 0.86], [1, 0.72], [1, 0.58], [0.75, 0.7], [0.5, 0.65]]) {
+      const dataUrl = drawToJpeg(bitmap, scale * factor, quality);
+      // Воркер проверяет РАСКОДИРОВАННЫЕ байты и совпадение MIME с сигнатурой.
+      if (dataUrlBytes(dataUrl) <= MAX_REFERENCE_BYTES) return { type: "image/jpeg", dataUrl };
+    }
+    throw new Error("Не удалось сжать фото до допустимого размера");
+  } catch (error) {
+    // Без canvas (редкие WebView) годится только уже небольшой корректный файл.
+    if (file.size <= MAX_REFERENCE_BYTES) {
+      try {
+        const fallback = await fileToDataUrl(file, type);
+        if (dataUrlBytes(fallback.dataUrl) <= MAX_REFERENCE_BYTES) return fallback;
+      } catch { /* ниже — общая ошибка */ }
+    }
+    throw new Error(`«${name}»: ${error?.message || "не удалось подготовить фото"}`);
+  } finally {
+    releaseBitmap(bitmap);
+  }
 }
 async function downloadGeneratedImage(event, source, index) {
   event.preventDefault();
@@ -324,22 +458,88 @@ function renderGenerationResults(images) {
 // Фоновая генерация: после запуска (202) кнопка остаётся заблокированной, пока
 // не закрыт диалог — вторую параллельную запускать нельзя (single-flight на
 // воркере всё равно откажет, но UI честнее). Закрытие раздела сбрасывает форму.
+function updateMoodboardStatus(extra = "") {
+  document.querySelector("#generationFileStatus").textContent = `Добавлено: ${state.moodboard.length}/${MAX_MOODBOARD_FILES}${extra}`;
+}
+function renderMoodboard() {
+  const root = document.querySelector("#generationMoodboard");
+  root.replaceChildren();
+  state.moodboard.forEach((item, index) => {
+    const figure = document.createElement("figure");
+    figure.className = "moodboard-item";
+    const preview = document.createElement("img");
+    preview.alt = item.name;
+    preview.hidden = !item.preview;
+    preview.src = item.preview || "";
+    const remove = document.createElement("button");
+    remove.type = "button";
+    remove.className = "moodboard-remove";
+    remove.textContent = "×";
+    remove.setAttribute("aria-label", `Убрать ${item.name}`);
+    remove.addEventListener("click", () => {
+      state.moodboard.splice(index, 1);
+      renderMoodboard(); updateMoodboardStatus();
+    });
+    figure.append(preview, remove);
+    root.append(figure);
+  });
+}
+function moodboardKey(file) { return `${file.name}|${file.size}|${file.lastModified || ""}`; }
+async function makeThumbnail(file, type) {
+  const bitmap = await loadBitmap(file, type);
+  try { return drawToJpeg(bitmap, Math.min(1, 120 / Math.max(bitmap.width || 1, bitmap.height || 1)), 0.7); }
+  finally { releaseBitmap(bitmap); }
+}
+// Нативный input заменяет выбор при каждом открытии, а Telegram WebView на
+// Android нередко отдаёт только один файл даже при multiple. Поэтому копим
+// выбранное в state.moodboard и сбрасываем input.value для следующего выбора.
+function addMoodboardFiles(files) {
+  const known = new Set(state.moodboard.map(item => item.key));
+  let overflow = 0, skipped = 0;
+  for (const file of files || []) {
+    const type = declaredImageType(file);
+    if (!type) { skipped += 1; continue; }
+    const key = moodboardKey(file);
+    if (known.has(key)) continue;
+    if (state.moodboard.length >= MAX_MOODBOARD_FILES) { overflow += 1; continue; }
+    known.add(key);
+    const item = { key, name: String(file.name || "Фото"), type, file, preview: "", reference: null };
+    state.moodboard.push(item);
+    makeThumbnail(file, type).then(preview => {
+      item.preview = preview;
+      const image = document.querySelectorAll("#generationMoodboard .moodboard-item")[state.moodboard.indexOf(item)]?.querySelector("img");
+      if (image) { image.src = preview; image.hidden = false; }
+    }).catch(() => {});
+  }
+  renderMoodboard();
+  updateMoodboardStatus(`${overflow ? " · больше 6 нельзя" : ""}${skipped ? " · неподходящие файлы пропущены" : ""}`);
+}
 function resetGenerationForm() {
   const submit = document.querySelector("#generationSubmit");
   const status = document.querySelector("#generationStatus");
   submit.disabled = false;
   status.textContent = "";
-  document.querySelector("#generationFileStatus").textContent = "";
+  state.moodboard = [];
+  document.querySelector("#generationFiles").value = "";
+  renderMoodboard();
+  updateMoodboardStatus();
 }
 async function runGeneration(event) {
   event.preventDefault();
   const status = document.querySelector("#generationStatus"); const submit = document.querySelector("#generationSubmit");
   try {
     if (!state.authenticated) throw new Error("Открой сайт кнопкой «🌐 Открыть сайт» в боте");
-    const files = [...document.querySelector("#generationFiles").files];
-    if (!files.length || files.length > 6) throw new Error("Выбери от одного до шести фото");
-    submit.disabled = true; status.textContent = "⏳ Генерация запущена — это не больше пяти минут.";
-    const references = await Promise.all(files.map(fileToDataUrl));
+    if (!state.moodboard.length) throw new Error("Добавь хотя бы одно фото в мудборд");
+    submit.disabled = true; status.textContent = "⏳ Готовим фото…";
+    const references = [];
+    for (const item of state.moodboard) {
+      if (!item.reference) {
+        try { item.reference = await prepareReference(item.file); }
+        catch (error) { throw new Error(error.message); }
+      }
+      references.push(item.reference);
+    }
+    status.textContent = "⏳ Генерация запущена — это не больше пяти минут.";
     await api("/me/generations", { method: "POST", body: JSON.stringify({ references, preferences: document.querySelector("#generationPreferences").value }) });
     // Фоновая генерация: результат приходит сообщением от бота в Telegram.
     document.querySelector("#generationResults").replaceChildren();
@@ -402,7 +602,7 @@ document.querySelector("#clearFilters").addEventListener("click", clearFilters);
 function showGenerationAccessError() {
   window.alert("На вашем аккаунте нет активного пакета или подписки для генерации идей. Оформите пакет или подписку в разделе «Пакеты и подписки».");
 }
-document.querySelector("#generationToggle").addEventListener("click", () => { const dialog = document.querySelector("#generationDialog"); if (state.generationAccess) { dialog.showModal(); dialog.classList.remove("generation-dialog-enter"); requestAnimationFrame(() => dialog.classList.add("generation-dialog-enter")); } else document.querySelector("#plansDialog").showModal(); }); document.querySelector("#closeGeneration").addEventListener("click", () => { document.querySelector("#generationDialog").close(); resetGenerationForm(); }); document.querySelector("#closeGenerationImage").addEventListener("click", () => document.querySelector("#generationImageDialog").close()); document.querySelector("#generationFiles").addEventListener("change", event => { const files = [...event.target.files]; document.querySelector("#generationFileStatus").textContent = files.length ? `Выбрано: ${files.length}/6` : ""; }); document.querySelector("#generationForm").addEventListener("submit", runGeneration);
+document.querySelector("#generationToggle").addEventListener("click", () => { const dialog = document.querySelector("#generationDialog"); if (state.generationAccess) { renderMoodboard(); updateMoodboardStatus(); showDialog(dialog); dialog.classList.remove("generation-dialog-enter"); requestAnimationFrame(() => dialog.classList.add("generation-dialog-enter")); } else showDialog(document.querySelector("#plansDialog")); }); document.querySelector("#closeGeneration").addEventListener("click", () => { document.querySelector("#generationDialog").close(); resetGenerationForm(); }); document.querySelector("#closeGenerationImage").addEventListener("click", () => document.querySelector("#generationImageDialog").close()); document.querySelector("#generationFiles").addEventListener("change", event => { addMoodboardFiles([...event.target.files]); event.target.value = ""; }); document.querySelector("#generationForm").addEventListener("submit", runGeneration);
 document.querySelector("#closePlans").addEventListener("click", () => document.querySelector("#plansDialog").close()); document.querySelectorAll(".plan-select").forEach(button => button.addEventListener("click", async () => { const status = document.querySelector("#planStatus"); if (button.dataset.plan === "trial") { try { const trial = await api("/me/trial", { method: "POST" }); status.textContent = `Пробный пакет активирован: осталось ${trial.generations_remaining} из 2 генераций.`; await loadAccount(); } catch (error) { status.textContent = state.authenticated ? "Пробный пакет уже был использован." : "Открой сайт через Telegram, чтобы получить пробный пакет."; } return; } try { button.disabled = true; status.textContent = "Переходим к безопасной оплате..."; const payment = await api("/payments", { method: "POST", body: JSON.stringify({ productId: button.dataset.plan }) }); const tg = getTelegram(); if (tg?.openLink) tg.openLink(payment.paymentUrl, { try_instant_view: false }); else window.location.assign(payment.paymentUrl); } catch (error) { status.textContent = error.message; button.disabled = false; } }));
 
 const dialogFavButton = document.querySelector("#dialogFavorite");

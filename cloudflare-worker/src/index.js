@@ -5,7 +5,7 @@ import { normalizeShape } from "./bot-catalog.js";
 import { generationRequest, generateImages, refundGeneration, refillDailyAllowances, todayUTC } from "./ai.js";
 import { deliverGeneratedImages } from "./generation-delivery.js";
 import { PRODUCTS } from "./products.js";
-import { toggleFavorite } from "./favorites.js";
+import { toggleFavorite, setFavorite } from "./favorites.js";
 import { enforceRateLimit, INTERNAL_GENERATION_LIMITS, internalGenerationGlobalLimit } from "./ratelimit.js";
 import { reportCriticalEvent } from "./alerts.js";
 import { analyzeWithPool, importWebsiteSupportRequest, sendReviewNotification } from "./bot-main.js";
@@ -86,7 +86,7 @@ const PUBLIC_ERROR_MESSAGES = new Set([
 const publicErrorMessage = (error, fallback) => (PUBLIC_ERROR_MESSAGES.has(error?.message || "") ? error.message : fallback);
 
 export { PRODUCTS } from "./products.js";
-export { toggleFavorite } from "./favorites.js";
+export { toggleFavorite, setFavorite } from "./favorites.js";
 
 async function sha256(value) {
   const bytes = new TextEncoder().encode(value);
@@ -793,8 +793,16 @@ export default {
       const favoriteSubjects = rateLimitSubjects(request, user);
       const favoritesAllowed = await Promise.all(favoriteSubjects.map(subject => enforceRateLimit(env.DB, "favorites", subject, 120, 600)));
       if (favoritesAllowed.includes(false)) return json({ error: "Слишком много попыток. Попробуйте позже." }, 429, request);
-      const result = await toggleFavorite(env.DB, user.id, designId);
-      if (result.favorite) await trackAnalyticsEvent(env.DB, user.id, "favorite_added");
+      // Явное состояние в теле ({favorite:true|false}) — идемпотентный путь сайта;
+      // запрос без тела остаётся совместимым toggle для старых клиентов.
+      const { data: favoriteBody = {} } = await safeJson(request);
+      const desired = favoriteBody.favorite;
+      const result = desired === true || desired === false
+        ? await setFavorite(env.DB, user.id, designId, desired)
+        : await toggleFavorite(env.DB, user.id, designId);
+      if (result.favorite && (desired === true ? result.changed : desired === undefined)) {
+        await trackAnalyticsEvent(env.DB, user.id, "favorite_added");
+      }
       return json(result, 200, request);
     }
     if (request.method === "POST" && url.pathname === "/me/support") {

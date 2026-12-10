@@ -20,6 +20,7 @@ function dbMock() {
         async all() { return { results: [] }; },
       };
     },
+    async batch() { return [{ meta: { changes: 1 } }]; },
   };
 }
 
@@ -35,6 +36,25 @@ describe("bot favorites", () => {
     expect(response.status, await response.text()).toBe(200);
     expect(db.calls.some(call => String(call.sql).includes("INSERT OR IGNORE INTO users"))).toBe(true);
     expect(db.calls.some(call => String(call.sql).includes("SELECT design_id FROM favorites"))).toBe(true);
+  });
+
+  it("explicit favorite state is idempotent (INSERT OR IGNORE, never toggle)", async () => {
+    const secret = "bot-secret";
+    for (const [active, expectedSql, forbiddenSql] of [
+      [true, "INSERT OR IGNORE INTO favorites", "DELETE FROM favorites"],
+      [false, "DELETE FROM favorites", "INSERT OR IGNORE INTO favorites"],
+    ]) {
+      const db = dbMock();
+      const request = new Request("https://api.example/me/favorites/17", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${signedBotToken(42, secret)}`, "content-type": "application/json" },
+        body: JSON.stringify({ favorite: active }),
+      });
+      const response = await worker.fetch(request, { DB: db, BOT_AUTH_SECRET: secret });
+      expect(response.status, await response.text()).toBe(200);
+      expect(db.calls.some(call => String(call.sql).includes(expectedSql))).toBe(true);
+      expect(db.calls.some(call => String(call.sql).includes(forbiddenSql))).toBe(false);
+    }
   });
 
   it("allows only the configured owner to change a target user's role", async () => {

@@ -921,37 +921,45 @@ export function registerMainHandlers(bot, deps) {
     await ctx.reply(formatFirstStartLog(results || []));
   });
 
-  bot.command("grant_package", async ctx => {
+  // 10.12.2026: короткие команды выдачи (/pkg, /sub) по просьбе владельца.
+  // Длинные /grant_package и /grant_subscription остаются алиасами — старые
+  // привычки и записанные инструкции продолжают работать.
+  const grantPackage = async ctx => {
     if (!await ownerOnly(ctx)) return;
     const parts = String(ctx.message.text || "").trim().split(/\s+/);
     const targetId = Number(parts[1]);
     const name = parts.slice(2).join(" ").trim();
     const productId = PACKAGE_PRODUCTS[name];
     if (!Number.isSafeInteger(targetId) || !productId) {
-      await ctx.reply(`Формат: /grant_package ID_пользователя Старт\nДоступно: ${Object.keys(PACKAGE_PRODUCTS).join(", ")}`);
+      await ctx.reply(`Формат: /pkg ID_пользователя Старт\nДоступно: ${Object.keys(PACKAGE_PRODUCTS).join(", ")}`);
       return;
     }
     const { product } = await grantEntitlement(db, env, targetId, productId, ctx.from.id);
     await ctx.reply(`✅ Пользователю ${targetId} выдан пакет «${product.name}».`);
     await bot.api.sendMessage(targetId, `🎁 Тебе вручную выдан пакет «${product.name}» — ${product.generations} генераций.`)
       .catch(error => console.error("Не удалось уведомить пользователя о пакете", error?.message || error));
-  });
+  };
 
-  bot.command("grant_subscription", async ctx => {
+  const grantSubscription = async ctx => {
     if (!await ownerOnly(ctx)) return;
     const parts = String(ctx.message.text || "").trim().split(/\s+/);
     const targetId = Number(parts[1]);
     const name = parts.slice(2).join(" ").trim();
     const productId = SUBSCRIPTION_PRODUCTS[name];
     if (!Number.isSafeInteger(targetId) || !productId) {
-      await ctx.reply(`Формат: /grant_subscription ID_пользователя Start\nДоступно: ${Object.keys(SUBSCRIPTION_PRODUCTS).join(", ")}`);
+      await ctx.reply(`Формат: /sub ID_пользователя Start\nДоступно: ${Object.keys(SUBSCRIPTION_PRODUCTS).join(", ")}`);
       return;
     }
     const { product } = await grantEntitlement(db, env, targetId, productId, ctx.from.id);
     await ctx.reply(`✅ Пользователю ${targetId} выдана подписка «${product.name}» на 30 дней.`);
     await bot.api.sendMessage(targetId, `🎁 Тебе вручную выдана подписка «${product.name}» на 30 дней — ${product.generations} генераций в день.`)
       .catch(error => console.error("Не удалось уведомить пользователя о подписке", error?.message || error));
-  });
+  };
+
+  bot.command("pkg", grantPackage);
+  bot.command("grant_package", grantPackage);
+  bot.command("sub", grantSubscription);
+  bot.command("grant_subscription", grantSubscription);
 
   // ----- callback'и -----
 

@@ -33,6 +33,19 @@ const BOT_LABELS = {
   receipt: "чеки",
 };
 
+// Меню команд Telegram (кнопка «Меню» у поля ввода) для сапорт-ревью бота:
+// админам не нужно помнить команды (10.12.2026). Инлайн-меню в чате остаётся.
+export const BOT_COMMANDS = {
+  support: [
+    { command: "start", description: "Открытые обращения" },
+    { command: "requests", description: "Список открытых обращений" },
+    { command: "my", description: "Взятые мной в работу" },
+    { command: "closed", description: "Закрытые мной" },
+    { command: "cancel", description: "Отменить начатый ответ" },
+    { command: "help", description: "Справка и порядок ответа" },
+  ],
+};
+
 // Кэш botInfo уровня isolate: getMe зовётся один раз на инстанс, а не на апдейт.
 const botInfoCache = new Map();
 
@@ -164,7 +177,19 @@ async function bootstrap(request, env, url) {
         webhook_url: webhookUrl,
         pending_update_count: info.pending_update_count,
         last_error_message: info.last_error_message || "",
+        commands: [],
       };
+      const commands = BOT_COMMANDS[kind];
+      if (commands) {
+        // Список команд — не критичная часть bootstrap: неудача не должна
+        // помечать вебхук как ошибочный (setWebhook уже выполнен).
+        try {
+          await bot.api.setMyCommands(commands);
+          results[kind].commands = commands.map(item => `/${item.command}`);
+        } catch (error) {
+          results[kind].commands_error = (error instanceof Error ? error.message : String(error)).slice(0, 200);
+        }
+      }
     } catch (error) {
       results[kind] = { error: (error instanceof Error ? error.message : String(error)).slice(0, 200) };
     }

@@ -183,6 +183,20 @@ describe("скелет вебхуков ботов (фаза 2)", () => {
     expect(body.bots.main.pending_update_count).toBe(3);
   });
 
+  it("bootstrap выставляет меню команд сапорт-ревью боту", async () => {
+    const db = createDb();
+    const res = await worker.fetch(post("/tg/bootstrap", {}, { "X-Admin-Key": "admin-key" }), envFor(db));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    const calls = sent.filter(c => c.method === "setMyCommands");
+    expect(calls.length).toBe(1);
+    const commands = calls[0].payload.commands.map(item => item.command);
+    for (const name of ["start", "requests", "my", "closed", "cancel", "help"]) expect(commands).toContain(name);
+    expect(body.bots.support.commands).toEqual(commands.map(name => `/${name}`));
+    // Остальным ботам меню не навязываем.
+    expect(body.bots.main.commands).toEqual([]);
+  });
+
   it("teardown без админ-ключа → 403 (fail-closed)", async () => {
     const db = createDb();
     const res = await worker.fetch(post("/tg/teardown", {}, { "X-Admin-Key": "wrong-key" }), envFor(db));

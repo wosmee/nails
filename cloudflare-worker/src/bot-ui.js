@@ -277,6 +277,9 @@ export function supportMenuKeyboard() {
       { text: "📁 Мои закрытые", callback_data: "support:menu:closed" },
       { text: "❓ Справка", callback_data: "support:menu:help" },
     ],
+    // /cancel — действие с состоянием, а не страница: вынесено отдельной строкой
+    // (10.12.2026, чтобы админам не нужно было помнить команды).
+    [{ text: "🛑 Отменить начатый ответ (/cancel)", callback_data: "support:cancel" }],
   ];
 }
 

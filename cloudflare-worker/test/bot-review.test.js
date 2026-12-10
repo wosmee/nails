@@ -448,6 +448,20 @@ describe("сапорт-ревью бот (фаза 4)", () => {
     expect((await db.prepare("SELECT status FROM bot_support_requests WHERE id=31").first()).status).toBe("закрыто");
   });
 
+  it("инлайн-меню содержит /cancel и отменяет начатый ответ по кнопке", async () => {
+    const db = createDb();
+    await seedSupportRequest(db, { id: 39, status: "в работе" });
+    const env = envFor(db);
+    const list = await post(db, "support", textUpdate(3055, OWNER, "/requests"), env);
+    expect(list.status).toBe(200);
+    expect(keyboardButtons(sendsTo("sendMessage", "3000:TESTSUPPORT")[0])).toContain("support:cancel");
+    await post(db, "support", callbackUpdate(3056, OWNER, "support:reply:39"), env);
+    await post(db, "support", callbackUpdate(3057, OWNER, "support:cancel"), env);
+    expect(lastSend("sendMessage").payload.text).toContain("отменён");
+    const state = await db.prepare("SELECT state_json FROM bot_states WHERE bot='support' AND user_id=?").bind(OWNER_ID).first();
+    expect(JSON.parse(state.state_json).supportReplyId).toBeUndefined();
+  });
+
   // ---------- пагинация (2026-10-28) ----------
 
   async function seedMany(db, count, extra = {}) {

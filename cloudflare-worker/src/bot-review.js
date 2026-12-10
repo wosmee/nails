@@ -321,14 +321,25 @@ export function registerSupportHandlers(bot, deps) {
     await renderSupportPage(ctx, deps, "my", 0);
   });
 
-  bot.command("cancel", async ctx => {
+  const cancelReply = async ctx => {
     const state = await stateOf(ctx);
     const requestId = state.supportReplyId;
     delete state.supportReplyId;
     await saveState(db, "support", ctx.from.id, state);
-    await ctx.reply(requestId
+    return requestId
       ? `Ответ на обращение #${requestId} отменён. Обращение осталось в работе.`
-      : "Нет активного ответа на обращение.");
+      : "Нет активного ответа на обращение.";
+  };
+  bot.command("cancel", async ctx => { await ctx.reply(await cancelReply(ctx)); });
+  // Та же операция с inline-кнопки меню: права проверяем на границе, как у /help.
+  bot.callbackQuery("support:cancel", async ctx => {
+    const role = await userRole(db, deps.env, ctx.from.id);
+    if (!hasPermission(role, "moderate_support")) {
+      await ctx.answerCallbackQuery({ text: "Нет доступа.", show_alert: true });
+      return;
+    }
+    await ctx.answerCallbackQuery();
+    await ctx.reply(await cancelReply(ctx));
   });
 
   bot.callbackQuery(/^support:menu:(open|my|closed|help)$/, async ctx => {
