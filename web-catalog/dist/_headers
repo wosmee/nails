@@ -18,3 +18,12 @@
 
 /styles.css
   Cache-Control: public, max-age=3600, must-revalidate
+
+# Сгенерировано build_catalog.py: имя ассета содержит хеш содержимого,
+# поэтому новый контент = новый URL (Telegram WebView не отдаст старое).
+
+/app.16afcedcd168.js
+  Cache-Control: public, max-age=31536000, immutable
+
+/styles.1dae39a5645c.css
+  Cache-Control: public, max-age=31536000, immutable

@@ -1,6 +1,7 @@
 // Фаза 2 миграции ботов на CF (docs/MIGRATION-PLAN-CF.md): grammY-скелет
 // вебхуков четырёх ботов. Маршруты /tg/<kind> принимают апдейты Telegram,
-// /tg/bootstrap (под админ-ключом) ставит вебхуки и diagnostирует их.
+// /tg/bootstrap (под админ-ключом) ставит вебхуки и diagnostирует их,
+// /tg/refresh-menu переотправляет меню с актуальным URL витрины.
 // Прод-боты не трогаются: при TG_TEST_MODE="true" используются тестовые токены,
 // а webhook ставится только тем ботам, чей токен задан.
 //
@@ -13,7 +14,8 @@
 // - §41: ошибка обработчика не должна ронять ответ в 500 — Telegram бесконечно
 //   ретраил бы битый апдейт; пишем console.error и отвечаем 200.
 import { Bot, webhookCallback } from "grammy";
-import { registerMainHandlers } from "./bot-main.js";
+import { registerMainHandlers, refreshUserMenu } from "./bot-main.js";
+import { WEB_CATALOG_URL } from "./bot-ui.js";
 import { registerMasterHandlers, registerSupportHandlers } from "./bot-review.js";
 import { registerReceiptHandlers } from "./bot-receipt.js";
 
@@ -202,6 +204,27 @@ async function bootstrap(request, env, url) {
 // не только отвечает не от того бота, но и делит с продом ключ идемпотентности
 // tg:<kind>:<update_id> — коллизия update_id проглотила бы легитимный апдейт.
 // Тот же роут — механизм отката (mode:"prod" + deleteWebhook прод-ботов).
+// Свежая кнопка меню после деплоя витрины (золотое правило, п.3): уже отправленные
+// сообщения Telegram хранят старый WebAppInfo URL, поэтому одного деплоя Pages
+// мало — владельцу надо переотправить меню с новым `?v=`. Роут под админ-ключом
+// вызывает ту же refreshUserMenu, что и смена роли: гасит кнопки старого меню,
+// шлёт новое и обновляет bot_menu_messages.
+async function refreshMenu(request, env) {
+  const adminKey = request.headers.get("X-Admin-Key");
+  if (!env?.TG_ADMIN_KEY || adminKey !== String(env.TG_ADMIN_KEY)) return textResponse("forbidden", 403);
+  let requested = null;
+  try { requested = (await request.clone().json())?.user_id ?? null; } catch { /* пустое тело = владелец */ }
+  const userId = Number(requested ?? env.ADMIN_TELEGRAM_USER_ID ?? 0);
+  if (!Number.isSafeInteger(userId) || userId <= 0) return jsonResponse({ error: "user_id не задан" }, 400);
+  const bot = makeBot("main", env);
+  try {
+    await refreshUserMenu(bot, env.DB, env, userId);
+    return jsonResponse({ ok: true, user_id: userId, url: WEB_CATALOG_URL });
+  } catch (error) {
+    return jsonResponse({ error: (error instanceof Error ? error.message : String(error)).slice(0, 200) }, 502);
+  }
+}
+
 async function teardown(request, env) {
   const adminKey = request.headers.get("X-Admin-Key");
   if (!env?.TG_ADMIN_KEY || adminKey !== String(env.TG_ADMIN_KEY)) return textResponse("forbidden", 403);
@@ -229,6 +252,7 @@ async function teardown(request, env) {
 export async function handleBotRoute(request, env, url, executionCtx = null) {
   if (request.method !== "POST") return textResponse("method not allowed", 405);
   if (url.pathname === "/tg/bootstrap") return bootstrap(request, env, url);
+  if (url.pathname === "/tg/refresh-menu") return refreshMenu(request, env);
   if (url.pathname === "/tg/teardown") return teardown(request, env);
 
   const kind = url.pathname.slice("/tg/".length);

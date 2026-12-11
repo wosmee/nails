@@ -13,6 +13,7 @@ Python-контуре, который удаляется вместе с бот�
 from __future__ import annotations
 
 import argparse
+import hashlib
 import shutil
 import sys
 from pathlib import Path
@@ -21,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUT = Path(__file__).resolve().parent / "dist"
 SOURCE = Path(__file__).resolve().parent
 
-# Статика витрины, копируемая как есть.
+# Статика витрины, копируемая в dist (HTML переписывается: см. ниже).
 STATIC_FILES = (
     "index.html",
     "styles.css",
@@ -31,10 +32,85 @@ STATIC_FILES = (
     "terms.html",
     "privacy.html",
 )
+HTML_FILES = ("index.html", "offer.html", "terms.html", "privacy.html")
+HASHED_ASSETS = {
+    "app.js": 'src="app.js"',
+    "styles.css": 'href="styles.css"',
+}
+HASH_LENGTH = 12
 
 # Данные витрины приходят из D1; статический список мастеров больше не собирается.
 # Картинки — уже готовые webp в images/.
 REQUIRED_IMAGES = True
+
+
+def content_hash(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()[:HASH_LENGTH]
+
+
+def hashed_name(name: str, digest: str) -> str:
+    stem, extension = name.rsplit(".", 1)
+    return f"{stem}.{digest}.{extension}"
+
+
+def build_stamp(source: Path = SOURCE, files: tuple[str, ...] = STATIC_FILES) -> str:
+    """Штамп сборки для `?v=` в WEB_CATALOG_URL (cloudflare-worker/src/bot-ui.js).
+
+    Telegram кэширует Mini App по URL кнопки: пока `?v=` тот же, свежий HTML с
+    телефона может не запрашиваться вовсе. Штамп обязан меняться при ЛЮБОЙ правке
+    исходной статики — контракт проверяется unittest и vitest.
+    """
+    digest = hashlib.sha256()
+    for name in files:
+        digest.update(name.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update((source / name).read_bytes())
+        digest.update(b"\0")
+    return digest.hexdigest()[:HASH_LENGTH]
+
+
+def rewrite_html(out: Path, hashes: dict[str, str]) -> None:
+    """Ссылки на ассеты в dist/HTML — только на версионированные имена."""
+    replacements = {
+        marker: marker.replace(name, hashed_name(name, hashes[name]))
+        for name, marker in HASHED_ASSETS.items()
+    }
+    for page_name in HTML_FILES:
+        page = out / page_name
+        html = page.read_text(encoding="utf-8")
+        for marker, replacement in replacements.items():
+            # Юридические страницы подключают только CSS; index.html — JS и CSS.
+            if page_name == "index.html" and marker not in html:
+                raise SystemExit(f"ERROR: {page_name} lost asset reference {marker}")
+            html = html.replace(marker, replacement)
+        if 'src="app.js"' in html or 'href="styles.css"' in html:
+            raise SystemExit(f"ERROR: {page_name} still references an unversioned asset")
+        page.write_text(html, encoding="utf-8")
+
+
+def write_hashed_assets(out: Path, hashes: dict[str, str]) -> None:
+    for name, digest in hashes.items():
+        (out / hashed_name(name, digest)).write_bytes((SOURCE / name).read_bytes())
+    # dist в git: старые хешированные копии иначе копились бы в репозитории.
+    for name in HASHED_ASSETS:
+        stem, extension = name.rsplit(".", 1)
+        current = hashed_name(name, hashes[name])
+        for stale in out.glob(f"{stem}.*.{extension}"):
+            if stale.name != current:
+                stale.unlink()
+
+
+def append_asset_headers(out: Path, hashes: dict[str, str]) -> None:
+    """Под контентный хеш в имени можно отдавать годовой immutable-кэш."""
+    headers = out / "_headers"
+    text = headers.read_text(encoding="utf-8").rstrip() + "\n\n"
+    text += (
+        "# Сгенерировано build_catalog.py: имя ассета содержит хеш содержимого,\n"
+        "# поэтому новый контент = новый URL (Telegram WebView не отдаст старое).\n"
+    )
+    for name, digest in hashes.items():
+        text += f"\n/{hashed_name(name, digest)}\n  Cache-Control: public, max-age=31536000, immutable\n"
+    headers.write_text(text, encoding="utf-8")
 
 
 def missing_image_report(images_dir: Path, minimum: int = 1) -> list[str]:
@@ -91,6 +167,16 @@ def main() -> None:
             target.unlink()
         shutil.copy2(source, target)
 
+    # Кэш-бастинг (11.12.2026): `?v=` на URL кнопки бил только кэш HTML, а
+    # `app.js`/`styles.css` подключались без версии и жили в WebView по часу
+    # (и дольше — в кэше Telegram Mini App). Ассеты получают контентный хеш в
+    # имени, HTML ссылается только на них, штамп сборки уходит в `?v=`.
+    hashes = {name: content_hash(SOURCE / name) for name in HASHED_ASSETS}
+    write_hashed_assets(out, hashes)
+    rewrite_html(out, hashes)
+    append_asset_headers(out, hashes)
+    stamp = build_stamp()
+
     # Картинки копируются, только если каталог назначения отличается от источника
     # (дефолт: сборка идёт поверх dist/images, копировать некуда и не нужно).
     if images != (out / "images").resolve():
@@ -99,7 +185,7 @@ def main() -> None:
     webp_count = len(list((out / "images").glob("*.webp")))
     # stdout на Windows — cp1251, и `→`/кириллица роняют print (UnicodeEncodeError).
     # Тот же приём, что был в старой сборке: прогон строки через её же кодировку.
-    message = f"Готово: статика витрины и {webp_count} webp-картинок → {out}"
+    message = f"Готово: статика витрины и {webp_count} webp-картинок → {out}; asset-version={stamp}"
     print(message.encode("utf-8", errors="replace").decode(sys.stdout.encoding or "utf-8", errors="replace"))
 
 

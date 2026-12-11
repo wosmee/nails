@@ -40,7 +40,7 @@ beforeAll(async () => {
       sent.push({ method, url: req.url, payload });
       const reply = (result) => { res.setHeader("content-type", "application/json"); res.end(JSON.stringify({ ok: true, result })); };
       if (method === "getMe") return reply(TEST_BOT_INFO);
-      if (method === "sendMessage") return reply({ message_id: sent.length, chat: payload.chat_id, text: payload.text });
+      if (method === "sendMessage") return reply({ message_id: sent.length, chat: { id: payload.chat_id, type: "private" }, text: payload.text });
       if (method === "setWebhook") return reply(true);
       if (method === "deleteWebhook") return reply(true);
       if (method === "getWebhookInfo") return reply({ url: "", has_custom_certificate: false, pending_update_count: 3 });
@@ -245,6 +245,34 @@ describe("скелет вебхуков ботов (фаза 2)", () => {
     const res = await worker.fetch(post("/tg/teardown", "", { "X-Admin-Key": "admin-key" }), envFor(db));
     const body = await res.json();
     expect(body.mode).toBe("test");
+  });
+
+  it("refresh-menu без админ-ключа → 403 (fail-closed)", async () => {
+    const db = createDb();
+    const res = await worker.fetch(post("/tg/refresh-menu", {}, { "X-Admin-Key": "wrong-key" }), envFor(db));
+    expect(res.status).toBe(403);
+    expect(sent.some(c => c.method === "sendMessage")).toBe(false);
+  });
+
+  it("refresh-menu шлёт свежее меню с актуальным URL витрины и обновляет bot_menu_messages", async () => {
+    const db = createDb();
+    const env = envFor(db, { ADMIN_TELEGRAM_USER_ID: "673947355" });
+    const res = await worker.fetch(post("/tg/refresh-menu", {}, { "X-Admin-Key": "admin-key" }), env);
+    const body = await res.json();
+    expect(res.status).toBe(200);
+    expect(body.ok).toBe(true);
+    expect(body.user_id).toBe(673947355);
+    expect(body.url).toMatch(/^https:\/\/nailmood\.pages\.dev\/\?v=[0-9a-f]{12}$/);
+    const send = sent.find(c => c.method === "sendMessage");
+    expect(send).toBeTruthy();
+    expect(send.payload.chat_id).toBe(673947355);
+    const keyboard = send.payload.reply_markup.inline_keyboard;
+    expect(keyboard[0]).toEqual([{ text: "🌐 Открыть сайт", web_app: { url: body.url } }]);
+    // Сохранённая ссылка на меню нужна будущим refreshUserMenu (смена роли).
+    const saved = await db.prepare("SELECT user_id, chat_id, message_id FROM bot_menu_messages WHERE user_id=?").bind(673947355).first();
+    expect(saved).not.toBeNull();
+    expect(saved.message_id).toBeGreaterThan(0);
+    expect(saved.chat_id).toBe(673947355);
   });
 
   it("bootstrap пропускает ботов без токена", async () => {

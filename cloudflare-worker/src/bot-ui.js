@@ -1,7 +1,11 @@
 // Чистые UI-функции бота, портированные с app/bot.py (фаза 3 миграции на CF).
 // Без I/O: только строки и plain-объекты клавиатур grammY.
 
-export const WEB_CATALOG_URL = "https://nailmood.pages.dev/?v=20261019-audit-wave2";
+// Штамп `?v=` — build_stamp() из web-catalog/build_catalog.py (хеш исходной статики).
+// Telegram кэширует Mini App по URL кнопки: без смены штампа свежий HTML на телефон
+// не доезжает, даже когда Pages отдаёт новый бандл. Контракт «штамп == сборка»
+// проверяют tests/test_web_catalog.py и cloudflare-worker/test/bot-ui.test.js.
+export const WEB_CATALOG_URL = "https://nailmood.pages.dev/?v=6a57cdd2cd54";
 // Адреса админки и API — секреты/var воркера (ADMIN_WEBAPP_URL, PUBLIC_ORIGIN):
 // workers.dev-поддомен аккаунта не светится ни в репозитории, ни в браузере.
 export function adminWebappUrl(env) {

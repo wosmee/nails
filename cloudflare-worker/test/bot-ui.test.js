@@ -1,4 +1,8 @@
 import { describe, expect, it } from "vitest";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   WEB_CATALOG_URL,
   adminWebappUrl,
@@ -30,9 +34,24 @@ function flat(keyboard) {
   return keyboard.inline_keyboard.flat();
 }
 
+// Штамп сборки витрины из web-catalog/build_catalog.py: URL кнопки обязан меняться
+// вместе со статикой, иначе Telegram отдаёт закэшированный Mini App по старому URL.
+function buildStamp() {
+  const source = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "web-catalog");
+  const files = ["index.html", "styles.css", "app.js", "_headers", "offer.html", "terms.html", "privacy.html"];
+  const digest = crypto.createHash("sha256");
+  for (const name of files) {
+    digest.update(name, "utf8");
+    digest.update("\0");
+    digest.update(fs.readFileSync(path.join(source, name)));
+    digest.update("\0");
+  }
+  return digest.digest("hex").slice(0, 12);
+}
+
 describe("константы", () => {
   it("совпадают с контрактом", () => {
-    expect(WEB_CATALOG_URL).toBe("https://nailmood.pages.dev/?v=20261019-audit-wave2");
+    expect(WEB_CATALOG_URL).toBe(`https://nailmood.pages.dev/?v=${buildStamp()}`);
     expect(CAPTION_LIMIT).toBe(1024);
     expect(FILTERS).toEqual([
       ["shape", "Форма"],

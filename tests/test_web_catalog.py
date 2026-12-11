@@ -6,6 +6,7 @@ git (`dist/images`), данные карточек приходят из D1 че
 """
 from __future__ import annotations
 
+import importlib.util
 import re
 import subprocess
 import sys
@@ -17,6 +18,13 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 WEB = ROOT / "web-catalog"
 IMAGES = WEB / "dist" / "images"
+
+# Каталог называется через дефис: импорт по имени пакета невозможен, грузим файл.
+_spec = importlib.util.spec_from_file_location("build_catalog", WEB / "build_catalog.py")
+_module = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_module)
+build_stamp, content_hash, hashed_name = _module.build_stamp, _module.content_hash, _module.hashed_name
+STAMP = build_stamp()
 
 
 class CatalogBuildTests(unittest.TestCase):
@@ -42,6 +50,79 @@ class CatalogBuildTests(unittest.TestCase):
             ):
                 self.assertTrue((output / name).is_file(), name)
             self.assertIn("Content-Security-Policy", (output / "_headers").read_text(encoding="utf-8"))
+
+    def test_build_emits_content_hashed_assets_and_only_versioned_html_links(self):
+        """11.12.2026: `?v=` бил кэш HTML, но app.js/styles.css подключались без версии.
+
+        Telegram WebView продолжал отдавать старый бандл даже после деплоя Pages.
+        Имя ассета обязано содержать хеш содержимого, HTML — ссылаться только на него.
+        """
+        with tempfile.TemporaryDirectory() as temporary:
+            result = subprocess.run(
+                [sys.executable, "build_catalog.py", "--output", temporary],
+                cwd=WEB,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"asset-version={STAMP}", result.stdout)
+            output = Path(temporary)
+            names = {
+                name: hashed_name(name, content_hash(WEB / name))
+                for name in ("app.js", "styles.css")
+            }
+            for name in names.values():
+                self.assertTrue((output / name).is_file(), name)
+            for page_name in ("index.html", "offer.html", "terms.html", "privacy.html"):
+                page = (output / page_name).read_text(encoding="utf-8")
+                self.assertIn(f'href="{names["styles.css"]}"', page, page_name)
+                self.assertNotIn('src="app.js"', page, page_name)
+                self.assertNotIn('href="styles.css"', page, page_name)
+                if page_name == "index.html":
+                    self.assertIn(f'src="{names["app.js"]}"', page, page_name)
+            headers = (output / "_headers").read_text(encoding="utf-8")
+            for name in names.values():
+                self.assertIn(f"/{name}\n  Cache-Control: public, max-age=31536000, immutable", headers)
+
+    def test_build_removes_stale_hashed_assets(self):
+        """dist в git: хешированные копии прошлых сборок не должны накапливаться."""
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            stale = output / "app.deadbeefdead.js"
+            stale.write_text("old bundle", encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, "build_catalog.py", "--output", temporary],
+                cwd=WEB,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertFalse(stale.exists())
+
+    def test_bot_webapp_url_stamp_matches_built_static(self):
+        """Золотое правило деплоя, п.3: URL кнопки меняется вместе со статикой.
+
+        Октябрьский `?v=20261019-audit-wave2` висел после деплоя 10.12 — Telegram
+        не запрашивал свежий HTML, и пять сайт-фиксов до телефона не доехали.
+        """
+        bot_ui = (ROOT / "cloudflare-worker" / "src" / "bot-ui.js").read_text(encoding="utf-8")
+        match = re.search(r'WEB_CATALOG_URL\s*=\s*"https://nailmood\.pages\.dev/\?v=([0-9a-f]{12})"', bot_ui)
+        self.assertIsNotNone(match, "URL кнопки должен указывать на прод-Pages nailmood с ?v=<штамп сборки>")
+        self.assertEqual(match.group(1), STAMP, "штамп сборки в bot-ui.js устарел — обновить ?v=")
+
+    def test_dist_matches_source_stamp(self):
+        """Собранная витрина в git обязана соответствовать исходной статике."""
+        dist_html = (WEB / "dist" / "index.html").read_text(encoding="utf-8")
+        app_hash = content_hash(WEB / "app.js")
+        css_hash = content_hash(WEB / "styles.css")
+        self.assertIn(f'src="app.{app_hash}.js"', dist_html)
+        self.assertIn(f'href="styles.{css_hash}.css"', dist_html)
+        self.assertNotIn('src="app.js"', dist_html)
+        dist_headers = (WEB / "dist" / "_headers").read_text(encoding="utf-8")
+        for name in (f"app.{app_hash}.js", f"styles.{css_hash}.css"):
+            self.assertIn(f"/{name}\n  Cache-Control: public, max-age=31536000, immutable", dist_headers)
 
     def test_build_stops_when_catalog_images_are_missing(self):
         """F2-010: без картинок карточки уйдут на витрину с image:"" — сборка падает."""
