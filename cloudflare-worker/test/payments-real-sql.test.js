@@ -61,6 +61,36 @@ describe("createYooKassaPayment against the real SQL schema", () => {
     expect(Number(pending.n)).toBe(1);
   });
 
+  it("refuses a subscription checkout while an active subscription exists (19.12)", async () => {
+    const db = createDb();
+    const { userId, telegramId } = await seedUser(db);
+    // Активная подписка: 8 генераций в день, живёт ещё 30 дней.
+    await db.prepare(
+      "INSERT INTO entitlements (id,user_id,product_type,product_name,generations_total,generations_remaining,expires_at,daily_generations,allowance_date,source) VALUES (?,?,?,?,?,?,?,?,?,?)"
+    ).bind(randomUUID(), userId, "subscription", "Pro", 8, 8, "2099-01-01 00:00:00", 8, "2026-01-01", "yookassa").run();
+
+    await expect(createYooKassaPayment(db, { telegramId, productId: "subscription-start" }, { ...CONFIG, fetcher: yookassaFetch() }))
+      .rejects.toThrow("Subscription already active");
+    // Ни заказа, ни списания с активной подписки не произошло.
+    const orders = await db.prepare("SELECT COUNT(*) AS n FROM orders WHERE product_type='subscription'").first();
+    expect(Number(orders.n)).toBe(0);
+    const subs = await db.prepare("SELECT COUNT(*) AS n FROM entitlements WHERE product_type='subscription'").first();
+    expect(Number(subs.n)).toBe(1);
+  });
+
+  it("still sells packages and a second subscription after the old one expired", async () => {
+    const db = createDb();
+    const { telegramId } = await seedUser(db);
+    // Пакет — без ограничений.
+    await createYooKassaPayment(db, { telegramId, productId: "package-starter" }, { ...CONFIG, fetcher: yookassaFetch() });
+    // Истёкшая подписка не мешает купить новую.
+    await createYooKassaPayment(db, { telegramId, productId: "subscription-start" }, { ...CONFIG, fetcher: yookassaFetch() });
+    const orders = await db.prepare("SELECT product_type, COUNT(*) AS n FROM orders WHERE status='pending' GROUP BY product_type").all();
+    const byType = Object.fromEntries((orders.results || []).map(r => [r.product_type, r.n]));
+    expect(byType.package).toBe(1);
+    expect(byType.subscription).toBe(1);
+  });
+
   it("fails loudly when the provider response is unusable — no ghost pending order left payable", async () => {
     const db = createDb();
     const { telegramId } = await seedUser(db);

@@ -342,6 +342,14 @@ async function loadAccount() {
     state.trialUsed = Boolean(account.trial_used); applyTrialAvailability();
     updatePlanPrices(account.role);
     state.generationAccess = account.entitlements.some(item => Number(item.generations_remaining) > 0);
+    // 19.12.2026: одна активная подписка на пользователя — кнопки подписок
+    // гасятся, пока активна хоть одна (воркер отказал бы 409, но честнее
+    // не давать нажать). product_type приходит из /me/account entitlements.
+    const activeSubscription = account.entitlements.some(item => item.product_type === "subscription" && Number(item.generations_remaining) > 0);
+    document.querySelectorAll('.plan-select[data-plan^="subscription"]').forEach(button => {
+      button.disabled = activeSubscription;
+      button.title = activeSubscription ? "У вас уже есть активная подписка" : "";
+    });
     const generationToggle = document.querySelector("#generationToggle");
     generationToggle.setAttribute("aria-disabled", String(!state.generationAccess));
     generationToggle.title = state.generationAccess ? "Создать 3 AI-идеи из своих референсов" : "Нет активного пакета или подписки";

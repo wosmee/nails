@@ -11,6 +11,7 @@ import { reportCriticalEvent } from "./alerts.js";
 import { analyzeWithPool, importWebsiteSupportRequest, sendReviewNotification } from "./bot-main.js";
 import { SHAPE_CANON_VALUES, LENGTH_CANON_VALUES, STYLE_CANON_VALUES } from "./analyze.js";
 import { scanPins, downloadPinImage, markSeen } from "./pinterest.js";
+import { hasActiveSubscription } from "./subscriptions.js";
 
 // Authentication is carried in a request header, never a browser cookie.
 // CORS is restricted to the deployed frontends instead of a wildcard origin.
@@ -79,6 +80,9 @@ const PUBLIC_ERROR_MESSAGES = new Set([
   "Unknown product",
   "Unknown user",
   "Trial package unavailable",
+  // 19.12.2026: одна активная подписка на пользователя — вторая не продаётся
+  // (request владельца), не выдаётся ботом и не выдаётся internal-роутом.
+  "Subscription already active",
   "YooKassa is not configured",
   "YooKassa payment creation failed",
 ]);
@@ -108,8 +112,15 @@ async function productForUser(db, telegramId, productId) {
   return { userId: user.id, ...product, amountMinor: user.role === "master" ? product.masterAmountMinor : product.amountMinor };
 }
 
+export { hasActiveSubscription } from "./subscriptions.js";
+
 export async function createYooKassaPayment(db, input, config) {
   const product = await productForUser(db, input.telegramId, input.productId);
+  // 19.12.2026: одна активная подписка — вторая не продаётся (ошибка попадает в
+  // /payments 502 с публичным текстом «Subscription already active»).
+  if (product.type === "subscription" && await hasActiveSubscription(db, product.userId)) {
+    throw new Error("Subscription already active");
+  }
   if (!config.shopId || !config.secretKey) throw new Error("YooKassa is not configured");
   const fetcher = config.fetcher || fetch;
   const existing = await db.prepare("SELECT id,checkout_url,amount_minor,created_at,provider_payment_id FROM orders WHERE user_id=? AND product_type=? AND product_name=? AND provider='yookassa' AND status='pending' ORDER BY created_at DESC LIMIT 1")
@@ -923,6 +934,10 @@ export default {
       if (!/^\d+$/.test(String(targetTelegramId || "")) || !product) return json({ error: "invalid product" }, 400, request);
       const target = await env.DB.prepare("SELECT id FROM users WHERE telegram_id=?").bind(String(targetTelegramId)).first();
       if (!target) return json({ error: "unknown user" }, 404, request);
+      // 19.12.2026: одна активная подписка — повторная выдача владельцем 409.
+      if (product.type === "subscription" && await hasActiveSubscription(env.DB, target.id)) {
+        return json({ error: "Subscription already active" }, 409, request);
+      }
       const entitlementId = randomUUID();
       const expires = product.durationDays === 3 ? "datetime('now','+3 days')" : "datetime('now','+30 days')";
       const isSubscription = product.type === "subscription";

@@ -644,6 +644,26 @@ describe("клиентский бот (фаза 3)", () => {
     expect((await subDb.prepare("SELECT daily_generations FROM entitlements").first()).daily_generations).toBe(8);
   });
 
+  it("owner: /sub при активной подписке отказывает и не создаёт вторую (19.12)", async () => {
+    const db = createDb();
+    const env = envFor(db);
+    // Первая подписка — выдаётся как обычно.
+    await post(db, textUpdate(1263, OWNER, `/sub ${USER_ID} Pro`), env);
+    expect(lastSend("sendMessage").payload.text).toContain("выдана подписка «Pro»");
+    resetBotInfoCache();
+    // Вторая — отказ: у пользователя уже есть живая подписка.
+    await post(db, textUpdate(1264, OWNER, `/sub ${USER_ID} Start`), env);
+    expect(lastSend("sendMessage").payload.text).toContain("уже есть активная подписка");
+    const subs = await db.prepare(
+      "SELECT COUNT(*) AS n FROM entitlements WHERE product_type='subscription'"
+    ).first();
+    expect(subs).toEqual({ n: 1 });
+    // Пакет при живой подписке по-прежнему выдаётся (ограничение только на подписки).
+    resetBotInfoCache();
+    await post(db, textUpdate(1265, OWNER, `/pkg ${USER_ID} Старт`), env);
+    expect(lastSend("sendMessage").payload.text).toContain("выдан пакет «Старт»");
+  });
+
   it("owner: /news рассылает только недоставленным и считает", async () => {
     const db = createDb();
     const env = envFor(db);

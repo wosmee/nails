@@ -56,9 +56,9 @@ function aiFetch(responses = [ANALYSIS, { visible: {}, confidence: {} }]) {
 const envFor = (db, extra = {}) => ({
   DB: db, BOT_AUTH_SECRET: SECRET, ADMIN_TELEGRAM_USER_ID: "99",
   AI_API_KEY: "k", AI_BASE_URL: "https://fake.local/v1", AI_ANALYZER_MODEL: "analyzer-x",
-  // Пул разметки — только tokify (04.11); в тестах направляем на мок-сервер,
-  // поэтому TOKIFY_AI_BASE_URL = fake.local.
-  TOKIFY_AI_API_KEY: "tokify-test-key", TOKIFY_AI_BASE_URL: "https://fake.local/v1",
+  // Пул разметки — tooken.club (19.12.2026); в тестах направляем на мок-сервер,
+  // поэтому TOOKEN_ANALYZER_BASE_URL = fake.local.
+  TOOKEN_ANALYZER_KEY: "tooken-test-key", TOOKEN_ANALYZER_BASE_URL: "https://fake.local/v1",
   ...extra,
 });
 

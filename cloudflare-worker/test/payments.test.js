@@ -15,6 +15,9 @@ function dbMock(rows = {}) {
         },
         async first() {
           if (String(sql).includes("FROM orders") && String(sql).includes("status='pending'")) return rows.pendingOrder ?? null;
+          // 19.12.2026: hasActiveSubscription опрашивает entitlements; в моке
+          // активная подписка не выдаётся (rows.activeSubscription задаёт её явно).
+          if (String(sql).includes("product_type='subscription'")) return rows.activeSubscription ?? null;
           return rows.first ?? null;
         },
         async all() { return rows.all ?? { results: [] }; },

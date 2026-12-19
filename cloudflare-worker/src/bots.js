@@ -35,9 +35,24 @@ const BOT_LABELS = {
   receipt: "чеки",
 };
 
-// Меню команд Telegram (кнопка «Меню» у поля ввода) для сапорт-ревью бота:
-// админам не нужно помнить команды (10.12.2026). Инлайн-меню в чате остаётся.
+// Меню команд Telegram (кнопка «Меню» у поля ввода) для ботов: актуальные
+// команды выдачи — /pkg и /sub (10.12.2026, длинные /grant_* остаются алиасами,
+// но в меню не показываются как устаревшие). Клиентскому боту — только то, чем
+// он реально пользуется (owner-команды /roles /news /starts не в меню: они для
+// владельца и описаны в /roles). Инлайн-меню в чате остаётся.
 export const BOT_COMMANDS = {
+  main: [
+    { command: "start", description: "Открыть меню NailMood" },
+    { command: "menu", description: "Главное меню" },
+    { command: "catalog", description: "Каталог дизайнов" },
+    { command: "favorites", description: "Избранное" },
+    { command: "ideas", description: "AI-генерация идей" },
+    { command: "support", description: "Поддержка" },
+  ],
+  master: [
+    { command: "start", description: "Заявки мастеров" },
+    { command: "requests", description: "Список заявок" },
+  ],
   support: [
     { command: "start", description: "Открытые обращения" },
     { command: "requests", description: "Список открытых обращений" },
@@ -45,6 +60,10 @@ export const BOT_COMMANDS = {
     { command: "closed", description: "Закрытые мной" },
     { command: "cancel", description: "Отменить начатый ответ" },
     { command: "help", description: "Справка и порядок ответа" },
+  ],
+  receipt: [
+    { command: "start", description: "Как отправить чек" },
+    { command: "cancel", description: "Отменить отправку чека" },
   ],
 };
 

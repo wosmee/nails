@@ -189,12 +189,31 @@ describe("скелет вебхуков ботов (фаза 2)", () => {
     expect(res.status).toBe(200);
     const body = await res.json();
     const calls = sent.filter(c => c.method === "setMyCommands");
-    expect(calls.length).toBe(1);
-    const commands = calls[0].payload.commands.map(item => item.command);
+    // 19.12.2026: меню есть у всех четырёх ботов (см. следующий тест).
+    expect(calls.length).toBe(4);
+    const supportCall = calls.find(c => c.url.includes("3000:TESTSUPPORT"));
+    const commands = supportCall.payload.commands.map(item => item.command);
     for (const name of ["start", "requests", "my", "closed", "cancel", "help"]) expect(commands).toContain(name);
     expect(body.bots.support.commands).toEqual(commands.map(name => `/${name}`));
-    // Остальным ботам меню не навязываем.
-    expect(body.bots.main.commands).toEqual([]);
+    // 19.12.2026: у каждого бота своё меню (см. следующий тест) — main не пустой.
+    expect(body.bots.main.commands.length).toBeGreaterThan(0);
+  });
+
+  it("bootstrap выставляет актуальное меню команд всем ботам (19.12)", async () => {
+    const db = createDb();
+    const res = await worker.fetch(post("/tg/bootstrap", {}, { "X-Admin-Key": "admin-key" }), envFor(db));
+    expect(res.status).toBe(200);
+    const body = await res.json();
+    const byBot = {};
+    for (const call of sent.filter(c => c.method === "setMyCommands")) byBot[call.url.match(/bot(\d+):/)[1]] = call.payload.commands.map(c => c.command);
+    // Клиентский бот: базовые команды, /pkg /sub в меню НЕ попадают (owner-only).
+    expect(body.bots.main.commands).toEqual(["/start", "/menu", "/catalog", "/favorites", "/ideas", "/support"]);
+    // Ревью-боты: свои минимальные списки.
+    expect(body.bots.master.commands).toEqual(["/start", "/requests"]);
+    expect(body.bots.support.commands).toEqual(["/start", "/requests", "/my", "/closed", "/cancel", "/help"]);
+    expect(body.bots.receipt.commands).toEqual(["/start", "/cancel"]);
+    // Каждому боту setMyCommands ушёл ровно один раз.
+    expect(Object.keys(byBot).length).toBe(4);
   });
 
   it("teardown без админ-ключа → 403 (fail-closed)", async () => {

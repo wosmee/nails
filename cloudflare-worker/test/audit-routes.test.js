@@ -177,6 +177,22 @@ describe("F-N3-05 previously untested routes", () => {
     expect(response.status).toBe(401);
   });
 
+  it("POST /internal/generation-entitlement refuses a second active subscription (19.12)", async () => {
+    // firstBySql: users-lookup даёт цель, hasActiveSubscription находит живую подписку.
+    const db = dbMock({ firstBySql: (sql) => {
+      if (sql.includes("SELECT id FROM users WHERE telegram_id=?")) return { id: "target_user" };
+      if (sql.includes("product_type='subscription'")) return { id: "active-sub" };
+      return undefined;
+    } });
+    const response = await worker.fetch(new Request("https://api.example/internal/generation-entitlement", {
+      method: "POST", headers: { ...auth(99), "content-type": "application/json" },
+      body: JSON.stringify({ telegram_id: "777", product_id: "subscription-start" }),
+    }), ownerEnv(db));
+    expect(response.status).toBe(409);
+    await expect(response.json()).resolves.toEqual({ error: "Subscription already active" });
+    expect(db.calls.some(call => String(call.sql).includes("INSERT INTO entitlements"))).toBe(false);
+  });
+
   it("POST /internal/me/generation-access/:id/complete marks a running generation succeeded", async () => {
     const generationId = randomUUID();
     const db = authedDb();

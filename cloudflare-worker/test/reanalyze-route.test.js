@@ -58,7 +58,7 @@ const envFor = (db, extra = {}) => ({
   DB: db, BOT_AUTH_SECRET: SECRET, ADMIN_TELEGRAM_USER_ID: "99",
   AI_API_KEY: "k", AI_BASE_URL: "https://fake.local/v1", AI_ANALYZER_MODEL: "analyzer-x",
   // Пул разметки — только tokify (04.11); в тестах направляем на мок.
-  TOKIFY_AI_API_KEY: "tokify-test-key", TOKIFY_AI_BASE_URL: "https://fake.local/v1",
+  TOOKEN_ANALYZER_KEY: "tooken-test-key", TOOKEN_ANALYZER_BASE_URL: "https://fake.local/v1",
   FETCH: fakeProviderFetch([ANALYSIS, { visible: {}, confidence: {} }]),
   ...extra,
 });

@@ -1,6 +1,6 @@
 // Каталог продуктов (пакеты и подписки) — единый источник для сайта
 // (/payments, /internal/generation-entitlement) и owner-грантов клиентского
-// бота (/grant_package, /grant_subscription) с фазы 3 миграции.
+// бота (/pkg, /sub; длинные /grant_* — алиасы) с фазы 3 миграции.
 export const PRODUCTS = {
   "package-starter": { type: "package", name: "Старт", amountMinor: 3500, masterAmountMinor: 2500, generations: 5, durationDays: 3 },
   "package-fan": { type: "package", name: "Любитель", amountMinor: 5000, masterAmountMinor: 3500, generations: 10, durationDays: 3 },
@@ -13,5 +13,5 @@ export const PRODUCTS = {
 // и идентификаторов продуктов сайта.
 export const PACKAGE_PRODUCTS = { "Старт": "package-starter", "Любитель": "package-fan" };
 
-// Подписки бота: /grant_subscription ID Start|Pro|Premium (app/billing.py SUBSCRIPTIONS).
+// Подписки бота: /sub ID Start|Pro|Premium (алиас /grant_subscription).
 export const SUBSCRIPTION_PRODUCTS = { "Start": "subscription-start", "Pro": "subscription-pro", "Premium": "subscription-premium" };

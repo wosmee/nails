@@ -40,6 +40,7 @@ import { deliverGeneratedImages } from "./generation-delivery.js";
 import { enforceRateLimit, internalGenerationGlobalLimit } from "./ratelimit.js";
 import { reportCriticalEvent } from "./alerts.js";
 import { PRODUCTS, PACKAGE_PRODUCTS, SUBSCRIPTION_PRODUCTS } from "./products.js";
+import { hasActiveSubscription } from "./subscriptions.js";
 
 const BOT = "main";
 const SITE_ORIGIN = new URL(WEB_CATALOG_URL).origin;
@@ -457,6 +458,11 @@ async function runGenerationBackground(bot, deps, info) {
 async function grantEntitlement(db, env, targetTelegramId, productId, grantedBy) {
   const product = PRODUCTS[productId];
   const target = await ensureWebsiteUser(db, targetTelegramId);
+  // 19.12.2026 (решение владельца): одна активная подписка на пользователя.
+  // /sub при живой подписке отвечает отказом, новая строка не создаётся.
+  if (product.type === "subscription" && await hasActiveSubscription(db, target.id)) {
+    throw new Error("У пользователя уже есть активная подписка — новая не выдаётся.");
+  }
   const isSubscription = product.type === "subscription";
   const expires = product.durationDays === 3 ? "datetime('now','+3 days')" : "datetime('now','+30 days')";
   const entitlementId = randomUUID();
@@ -516,23 +522,23 @@ async function insertUploadedDesign(db, { analysis, imageHash, imagePath, catalo
 // каждое фото размечает ровно одна модель — детерминированное назначение
 // (userId + номер фото в пакете) % размер пула, дубли исключены конструкцией
 // и дедупом по ai_image_hash. Размер пула растёт с числом фото пакета.
-// 04.11.2026: провайдер один — tokify (решение владельца); tooken-фолбэк из
-// пула убран. Ключ TOKIFY_AI_API_KEY, при 502 у tokify разметка недоступна
-// до восстановления апстрима (ретраи остаются в analyzeImage/fetch).
-const TOKIFY_AI_BASE_URL = "https://tokify.sale/v1";
+// 19.12.2026: провайдер и модель сменил владелец — tooken.club, gpt-6-luna.
+// Замер на 9 боевых фото (tmp/model-bench.cjs): luna 9/9 ~11с, deepseek-v4.1-
+// flash-1214 2/9 (reasoning до 10К символов рвёт JSON на двух проходах, 78с).
+// Ключ — секрет TOOKEN_ANALYZER_KEY (tooken-ключ Ильи), TOOKEN_ANALYZER_BASE_URL
+// переопределяет прод-адрес в тестах с мок-сервером (как TG_API_ROOT).
+const TOOKEN_ANALYZER_BASE_URL = "https://tooken.club/v1";
 
 function analyzerPool(env) {
   const pool = [];
-  const tokifyKey = String(env?.TOKIFY_AI_API_KEY || "").trim();
-  // TOKIFY_AI_BASE_URL (env) переопределяет прод-адрес — для локальных прогонов
-  // и тестов с мок-сервером (как TG_API_ROOT для Telegram).
-  const tokifyBaseUrl = String(env?.TOKIFY_AI_BASE_URL || TOKIFY_AI_BASE_URL).trim();
-  if (tokifyKey) {
-    pool.push({ model: "gpt-5.6-sol", baseUrl: tokifyBaseUrl, apiKey: tokifyKey, maxTokens: 4000, verifMaxTokens: 1000 });
-    pool.push({ model: "gpt-5.6-luna", baseUrl: tokifyBaseUrl, apiKey: tokifyKey, maxTokens: 4000, verifMaxTokens: 1000 });
+  const tookenKey = String(env?.TOOKEN_ANALYZER_KEY || "").trim();
+  const tookenBaseUrl = String(env?.TOOKEN_ANALYZER_BASE_URL || TOOKEN_ANALYZER_BASE_URL).trim();
+  if (tookenKey) {
+    // Одна модель в пуле: распределение по фото вырождается в детерминированный
+    // выбор, механизм пула и фолбэков не трогаем — владельцу проще вернуть
+    // вторую модель, просто дописав в пул.
+    pool.push({ model: "gpt-6-luna", baseUrl: tookenBaseUrl, apiKey: tookenKey, maxTokens: 4000, verifMaxTokens: 1000 });
   }
-  // 04.11.2026: tooken-фолбэк (AI_API_KEY/AI_ANALYZER_MODEL) убран из пула по
-  // решению владельца — весь AI-конвейер идёт через tokify.
   return pool;
 }
 
@@ -547,7 +553,7 @@ export function analyzerPoolSize(position) {
 // IrrelevantImageError — окончательный ответ («не маникюр»), не фолбэчим.
 export async function analyzeWithPool(env, { bytes, mimeType, userId, count }) {
   const pool = analyzerPool(env);
-  if (!pool.length) throw new Error("Для AI-разметки нужен секрет TOKIFY_AI_API_KEY (провайдер tokify, 04.11.2026)");
+  if (!pool.length) throw new Error("Для AI-разметки нужен секрет TOOKEN_ANALYZER_KEY (провайдер tooken.club, 19.12.2026)");
   const position = (Number(count) || 0) + 1;
   const size = Math.min(analyzerPoolSize(position), pool.length);
   const start = Math.abs((Number(userId) || 0) + (Number(count) || 0)) % size;
@@ -950,10 +956,15 @@ export function registerMainHandlers(bot, deps) {
       await ctx.reply(`Формат: /sub ID_пользователя Start\nДоступно: ${Object.keys(SUBSCRIPTION_PRODUCTS).join(", ")}`);
       return;
     }
-    const { product } = await grantEntitlement(db, env, targetId, productId, ctx.from.id);
-    await ctx.reply(`✅ Пользователю ${targetId} выдана подписка «${product.name}» на 30 дней.`);
-    await bot.api.sendMessage(targetId, `🎁 Тебе вручную выдана подписка «${product.name}» на 30 дней — ${product.generations} генераций в день.`)
-      .catch(error => console.error("Не удалось уведомить пользователя о подписке", error?.message || error));
+    try {
+      const { product } = await grantEntitlement(db, env, targetId, productId, ctx.from.id);
+      await ctx.reply(`✅ Пользователю ${targetId} выдана подписка «${product.name}» на 30 дней.`);
+      await bot.api.sendMessage(targetId, `🎁 Тебе вручную выдана подписка «${product.name}» на 30 дней — ${product.generations} генераций в день.`)
+        .catch(error => console.error("Не удалось уведомить пользователя о подписке", error?.message || error));
+    } catch (error) {
+      // 19.12.2026: вторая активная подписка не выдаётся (hasActiveSubscription).
+      await ctx.reply(String(error?.message || error));
+    }
   };
 
   bot.command("pkg", grantPackage);

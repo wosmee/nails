@@ -5,7 +5,7 @@
 // Telegram кэширует Mini App по URL кнопки: без смены штампа свежий HTML на телефон
 // не доезжает, даже когда Pages отдаёт новый бандл. Контракт «штамп == сборка»
 // проверяют tests/test_web_catalog.py и cloudflare-worker/test/bot-ui.test.js.
-export const WEB_CATALOG_URL = "https://nailmood.pages.dev/?v=6a57cdd2cd54";
+export const WEB_CATALOG_URL = "https://nailmood.pages.dev/?v=1e6a640eeb20";
 // Адреса админки и API — секреты/var воркера (ADMIN_WEBAPP_URL, PUBLIC_ORIGIN):
 // workers.dev-поддомен аккаунта не светится ни в репозитории, ни в браузере.
 export function adminWebappUrl(env) {
