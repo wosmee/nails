@@ -373,7 +373,7 @@ export async function importWebsiteSupportRequest(deps, row) {
 async function notifyMasterRequest(deps, row, videoBytes) {
   try {
     await notifyReviewBot(deps, "master", {
-      text: 🧑‍🎨 Заявка мастера #\nОт: \nГород: \nЖест: ,
+      text: `🧑‍🎨 Заявка мастера #${row.id}\nОт: ${supportIdentity(row)}\nЖест: ${row.gesture}`,
       keyboard: { inline_keyboard: [[
         { text: "✅ Подтвердить", callback_data: `master:approve:${row.id}` },
         { text: "❌ Отклонить", callback_data: `master:reject:${row.id}` },
