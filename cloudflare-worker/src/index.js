@@ -495,6 +495,15 @@ export function designToPublicPayload(row, apiOrigin = "") {
     thumbnail: blobMatch ? image : `images/${row.id}-480.webp`,
     thumbnailSrcset: blobMatch ? "" : `images/${row.id}-320.webp 320w, images/${row.id}-480.webp 480w`,
     sourceType: row.source_type || "", createdAt: row.created_at || "", catalogKind: row.catalog_kind,
+    // v2.0: автор работы мастера (masters_profile). master = null для общего каталога
+    // и для работ, у которых мастер ещё не заполнил профиль. Аватар — /img/:id
+    // (media_blobs), относительный путь: витрина ходит через same-origin прокси.
+    master: row.master_name ? {
+      id: row.master_user_id,
+      name: row.master_name,
+      city: row.master_city || "",
+      avatar: row.master_avatar_blob_id ? `${apiOrigin}/img/${row.master_avatar_blob_id}` : "",
+    } : null,
   };
 }
 
@@ -526,10 +535,18 @@ export default {
     // payload'а ниже; тяжёлые служебные (image_path оригинала и прочие)
     // не гоняются по сети D1 → воркер. Покрытие — idx_designs_kind_status
     // (0018): filter+sort идут по индексу без full scan.
+    // v2.0: автор работы мастера подтягивается из masters_profile одним JOIN'ом
+    // (без N+1): имя, город и флаг наличия аватара. Для общего каталога
+    // master-колонки пустые.
     const rows = await env.DB.prepare(
-      `SELECT id, title, description, shape, length, colors, style, decor, materials,
-              technique, design_types, image_path, source_type, created_at, catalog_kind
-       FROM designs WHERE status='опубликован' AND catalog_kind=? ORDER BY id DESC LIMIT ? OFFSET ?`
+      `SELECT d.id, d.title, d.description, d.shape, d.length, d.colors, d.style, d.decor, d.materials,
+              d.technique, d.design_types, d.image_path, d.source_type, d.created_at, d.catalog_kind,
+              d.creator_id AS master_user_id, mp.name AS master_name, mp.city AS master_city,
+              CASE WHEN mp.avatar_blob_id IS NOT NULL AND mp.avatar_blob_id != 0 THEN 1 ELSE 0 END AS master_has_avatar,
+              mp.avatar_blob_id AS master_avatar_blob_id
+       FROM designs d
+       LEFT JOIN masters_profile mp ON mp.user_id = d.creator_id
+       WHERE d.status='опубликован' AND d.catalog_kind=? ORDER BY d.id DESC LIMIT ? OFFSET ?`
     ).bind(kind, limit, offset).all();
     const totalRow = await env.DB.prepare(
       "SELECT COUNT(*) AS n FROM designs WHERE status='опубликован' AND catalog_kind=?"

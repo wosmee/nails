@@ -27,4 +27,14 @@ describe("catalog pagination (incremental rendering)", () => {
     expect(script).toContain("limit=60&offset=");
     expect(script).toContain("catalogTotals");
   });
+
+  it("v2.0: страница мастера — клик по автору открывает профиль с работами", () => {
+    const page = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "web-catalog", "index.html"), "utf8");
+    expect(page).toContain('id="masterDialog"');
+    expect(page).toContain('id="masterWorks"');
+    expect(page).toContain('id="masterAvatar"');
+    expect(script).toContain("function openMasterProfile");
+    expect(script).toContain("card-author");
+    expect(script).toContain("openMasterProfile(design.master)");
+  });
 });

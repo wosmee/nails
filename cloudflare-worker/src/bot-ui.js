@@ -5,7 +5,7 @@
 // Telegram кэширует Mini App по URL кнопки: без смены штампа свежий HTML на телефон
 // не доезжает, даже когда Pages отдаёт новый бандл. Контракт «штамп == сборка»
 // проверяют tests/test_web_catalog.py и cloudflare-worker/test/bot-ui.test.js.
-export const WEB_CATALOG_URL = "https://nailmood.pages.dev/?v=1e6a640eeb20";
+export const WEB_CATALOG_URL = "https://nailmood.pages.dev/?v=11b0690c0ef6";
 // Адреса админки и API — секреты/var воркера (ADMIN_WEBAPP_URL, PUBLIC_ORIGIN):
 // workers.dev-поддомен аккаунта не светится ни в репозитории, ни в браузере.
 export function adminWebappUrl(env) {
@@ -128,6 +128,9 @@ export function menuKeyboard(role, env) {
   ];
   if (normalized === "пользователь") {
     rows.push([{ text: "🧑‍🎨 Стать мастером", callback_data: "master:apply" }]);
+  }
+  if (normalized === "мастер") {
+    rows.push([{ text: "📋 Профиль мастера", callback_data: "master:profile" }]);
   }
   // catalog_upload есть у владельца, администратора и мастера (PERMISSIONS).
   if (normalized === "владелец" || normalized === "администратор" || normalized === "мастер") {
@@ -253,6 +256,14 @@ export function masterDraftKeyboard(designId) {
       [{ text: "✏️ Изменить описание", callback_data: `mastercard:edit:${designId}` }],
       [{ text: "🗑 Не публиковать", callback_data: `mastercard:discard:${designId}` }],
     ],
+  };
+}
+
+// Онбординг мастера (v2.0): имя → город → аватар. Кнопка «Отмена» гасит
+// состояние диалога и возвращает в меню.
+export function onboardingCancelKeyboard() {
+  return {
+    inline_keyboard: [[{ text: "🚫 Отмена", callback_data: "master:onboard:cancel" }]],
   };
 }
 

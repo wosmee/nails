@@ -199,6 +199,36 @@ function openDesign(design) {
   favBtn.setAttribute("aria-label", state.favorites.has(design.id) ? "Убрать из избранного" : "Добавить в избранное"); favBtn.setAttribute("aria-pressed", String(state.favorites.has(design.id)));
   renderSimilarDesigns(design); showDialog(dialog); // if (!dialog.open) dialog.showModal();
 }
+
+// v2.0: профиль мастера — модалка с аватаром, городом и работами автора.
+// Работы берём из уже загруженного каталога мастеров (state.catalogs.masters),
+// поэтому клик работает без дополнительных запросов.
+function openMasterProfile(master) {
+  if (!master || !master.name) return;
+  const dialog = document.querySelector("#masterDialog");
+  const avatar = document.querySelector("#masterAvatar");
+  if (master.avatar) { avatar.src = master.avatar; avatar.hidden = false; } else { avatar.removeAttribute("src"); avatar.hidden = true; }
+  document.querySelector("#masterDialogTitle").textContent = master.name;
+  document.querySelector("#masterCity").textContent = master.city ? `Город: ${master.city}` : "";
+  const works = state.catalogs.masters.filter(design => design.master && design.master.name === master.name);
+  const root = document.querySelector("#masterWorks");
+  root.replaceChildren();
+  works.forEach(work => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "similar-design";
+    const image = document.createElement("img");
+    image.src = work.thumbnail || work.image || "";
+    image.alt = work.title;
+    image.loading = "lazy";
+    const title = document.createElement("span");
+    title.textContent = work.title;
+    button.append(image, title);
+    button.addEventListener("click", () => { document.querySelector("#masterDialog").close(); openDesign(work); });
+    root.append(button);
+  });
+  showDialog(dialog);
+}
 function renderCards() {
   visibleCount = PAGE_SIZE;
   renderBatch();
@@ -234,6 +264,15 @@ function renderBatch() {
     node.querySelector(".meta").textContent = `№${design.id}`;
     node.querySelector("h2").textContent = design.title;
     node.querySelector(".description").textContent = design.description;
+    // v2.0: автор работы мастера — строка «Работа мастера: Имя · Город».
+    if (design.master && design.master.name) {
+      const author = document.createElement("button");
+      author.type = "button";
+      author.className = "card-author";
+      author.textContent = `🧑‍🎨 ${design.master.name}${design.master.city ? " · " + design.master.city : ""}`;
+      author.addEventListener("click", event => { event.stopPropagation(); openMasterProfile(design.master); });
+      node.querySelector(".description").after(author);
+    }
     [...design.colors, ...design.decor, ...design.technique, ...design.designTypes].slice(0, 5).forEach(value => { const tag = document.createElement("span"); tag.textContent = value; node.querySelector(".tags").append(tag); });
     root.append(node);
   });
@@ -606,7 +645,8 @@ document.querySelector("#catalogRetry").addEventListener("click", () => loadCata
 document.querySelector("#accountRetry").addEventListener("click", () => loadAccount().catch(() => {}));
 
 document.querySelector("#clearFilters").addEventListener("click", clearFilters); document.querySelector("#catalogSearch").addEventListener("input", event => { state.catalogSearch = event.target.value; scheduleCatalogSearch(); }); document.querySelector("#catalogSearch").addEventListener("keydown", event => { if (event.key === "Enter" || event.key === "Search") { event.preventDefault(); event.target.blur(); } }); document.querySelector("#catalogSearch").addEventListener("search", event => { event.target.blur(); }); document.querySelector("#filterSearch").addEventListener("input", renderFilters); document.querySelector("#filterSearch").addEventListener("keydown", event => { if (event.key === "Enter" || event.key === "Search") { event.preventDefault(); event.target.blur(); } }); document.querySelector("#filtersToggle").addEventListener("click", () => showDialog(document.querySelector("#filtersDialog"))); document.querySelector("#closeFilters").addEventListener("click", () => closeDialog(document.querySelector("#filtersDialog"))); document.querySelector("#applyFilters").addEventListener("click", () => closeDialog(document.querySelector("#filtersDialog"))); document.querySelector("#sort").addEventListener("change", renderCards);
- document.querySelector("#closeDialog").addEventListener("click", () => document.querySelector("#designDialog").close());  
+document.querySelector("#closeDialog").addEventListener("click", () => document.querySelector("#designDialog").close());  
+document.querySelector("#closeMasterDialog").addEventListener("click", () => document.querySelector("#masterDialog").close());  
 function showGenerationAccessError() {
   window.alert("На вашем аккаунте нет активного пакета или подписки для генерации идей. Оформите пакет или подписку в разделе «Пакеты и подписки».");
 }

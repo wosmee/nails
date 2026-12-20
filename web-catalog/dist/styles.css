@@ -165,3 +165,13 @@ footer{border-top:1px solid var(--line);padding:27px max(24px,calc((100vw - 1180
 /* ===== плавность: только compositor-свойства + уважение к системной настройке ===== */
 .generation-dialog,.design-sheet,.generation-image-dialog{scroll-behavior:smooth}
 @media (prefers-reduced-motion: reduce){*,*::before,*::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important}}
+
+/* ===== v2.0: профиль мастера ===== */
+#masterDialog{width:min(560px,calc(100vw - 20px));height:min(720px,calc(100dvh - 20px));max-height:calc(100dvh - 20px);overflow-y:auto;border-radius:26px}
+.master-profile{padding:24px}
+.master-head{display:flex;align-items:center;gap:16px;margin-bottom:20px}
+.master-avatar{width:76px;height:76px;border-radius:50%;object-fit:cover;border:2px solid var(--accent);background:#e7ebe5}
+.master-identity h2{font:600 26px/1.15 'Playfair Display',serif;margin:0}
+.master-identity .meta{margin:6px 0 0;color:var(--muted)}
+.card-author{display:inline-block;margin:8px 0 0;padding:3px 10px;border:1px solid var(--line);border-radius:999px;background:#fff;color:var(--muted);font-size:12px;font-weight:600;cursor:pointer;text-align:left}
+.card-author:hover,.card-author:focus-visible{border-color:var(--accent);color:var(--ink);outline:0}

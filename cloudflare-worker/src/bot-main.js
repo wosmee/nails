@@ -29,7 +29,7 @@ import {
   formatDesign, truncateCaption, welcomeText, menuText, newsText, mdEscape,
   menuKeyboard, catalogKeyboard, favoritesKeyboard, filtersKeyboard,
   optionsKeyboard, generationKeyboard, supportCategoriesKeyboard, newsKeyboard,
-  uploadKeyboard, masterDraftKeyboard,
+  uploadKeyboard, masterDraftKeyboard, onboardingCancelKeyboard,
   formatRoleList, formatFirstStartLog,
 } from "./bot-ui.js";
 import { designPage, filterOptions, favoriteDesigns } from "./bot-catalog.js";
@@ -690,6 +690,78 @@ async function receiveUploadPhoto(bot, ctx, deps, state) {
   else await task;
 }
 
+// ---------- онбординг мастера (v2.0) ----------
+
+const MASTER_ONBOARDING_HINTS = {
+  name: "👤 Шаг 1 из 3. Как тебя зовут? Это имя увидят клиенты в каталоге работ.",
+  city: "🌆 Шаг 2 из 3. В каком городе ты работаешь? Город увидят клиенты рядом с твоим именем.",
+  avatar: "📸 Шаг 3 из 3. Отправь фото-аватар: портрет или логотип студии.",
+};
+
+export function masterOnboardingPrompt(step) {
+  return MASTER_ONBOARDING_HINTS[step] || MASTER_ONBOARDING_HINTS.name;
+}
+
+// Уведомление владельцу о новом профиле мастера: аватар (байтами — file_id
+// основного бота чужому боту не годится) и карточка с данными. Основной бот шлёт
+// владельцу напрямую: это не модераторская очередь, а просто «пришёл новый мастер».
+async function notifyAdminMasterProfile(deps, bot, profile, avatarBytes) {
+  const { env } = deps;
+  const ownerId = ownerIdFromEnv(env);
+  if (ownerId === null) return;
+  try {
+    await bot.api.sendPhoto(ownerId, new InputFile(avatarBytes, `master-${profile.user_id}.jpg`), {
+      caption: `🧑‍🎨 Новый профиль мастера\n\nИмя: ${profile.name}\nГород: ${profile.city}\nID: ${profile.user_id}${profile.username ? `\n@${profile.username}` : ""}`,
+    });
+  } catch (error) {
+    console.error("Не удалось отправить профиль мастера владельцу", error?.message || error);
+  }
+}
+
+// Завершение онбординга: фото-аватар → байты в media_blobs (для витрины, /img/:id)
+// → upsert masters_profile по user_id → сброс состояния → уведомление админа →
+// подтверждение мастеру. Идемпотентно: повторный онбординг перезаписывает профиль.
+async function finishMasterOnboarding(bot, ctx, deps, state, fileId) {
+  const { db } = deps;
+  const userId = ctx.from.id;
+  const onboarding = state.masterOnboarding || {};
+  if (!onboarding.name || !onboarding.city) {
+    delete state.masterOnboarding;
+    await saveState(db, BOT, userId, state);
+    await ctx.reply("Профиль не заполнен: не хватает имени или города. Начни заново из меню «Профиль мастера».");
+    return;
+  }
+  let avatarBytes = null;
+  try {
+    avatarBytes = (await downloadTelegramFile(deps, fileId)).bytes;
+  } catch (error) {
+    console.error("Не удалось скачать аватар мастера", error?.message || error);
+    await ctx.reply("Не удалось загрузить фото. Отправь аватар ещё раз.", { reply_markup: onboardingCancelKeyboard() });
+    return;
+  }
+  const username = ctx.from.username || "";
+  // Аватар для витрины: отдельный BLOB (media_blobs), раздача /img/:id.
+  // file_id Telegram витрине не годится (только тот же бот может отдать файл).
+  const avatarInsert = await db.prepare(
+    "INSERT INTO media_blobs (mime_type,data,size_bytes,file_name) VALUES (?,?,?,?)"
+  ).bind("image/jpeg", avatarBytes, avatarBytes.length, `master_avatar_${userId}.jpg`).run();
+  const avatarBlobId = Number(avatarInsert.meta?.last_row_id || 0);
+  await db.prepare(
+    "INSERT INTO masters_profile (user_id,name,city,avatar_file_id,avatar_blob_id,status,updated_at) VALUES (?,?,?,?,?,'ожидает',datetime('now')) " +
+    "ON CONFLICT(user_id) DO UPDATE SET name=excluded.name, city=excluded.city, avatar_file_id=excluded.avatar_file_id, avatar_blob_id=excluded.avatar_blob_id, status=excluded.status, updated_at=datetime('now')"
+  ).bind(userId, onboarding.name, onboarding.city, fileId, avatarBlobId).run();
+  delete state.masterOnboarding;
+  await saveState(db, BOT, userId, state);
+  const profile = { user_id: userId, username, name: onboarding.name, city: onboarding.city };
+  if (avatarBytes) await notifyAdminMasterProfile(deps, bot, profile, avatarBytes);
+  const role = await userRole(db, deps.env, userId);
+  await ctx.reply(
+    `✅ Профиль мастера сохранён!\nИмя: ${onboarding.name}\nГород: ${onboarding.city}\n\n` +
+    "Клиенты увидят твоё имя и город рядом с твоими работами в каталоге.",
+    { reply_markup: menuKeyboard(role, ctx.botEnv) },
+  );
+}
+
 // ---------- регистрация обработчиков ----------
 
 export function registerMainHandlers(bot, deps) {
@@ -740,23 +812,11 @@ export function registerMainHandlers(bot, deps) {
 
   bot.command("menu", async ctx => {
     const state = await stateOf(ctx);
-    // master_onboarding
+    // Онбординг мастера (v2.0): текстовые шаги обрабатываются в message:text,
+    // /menu во время онбординга только напоминает текущий шаг.
     if (state.masterOnboarding) {
-      const step = state.masterOnboarding.step;
-      if (step === 'name') {
-        state.masterOnboarding.name = String(ctx.message.text || '').trim();
-        state.masterOnboarding.step = 'city';
-        await saveState(db, BOT, ctx.from.id, state);
-        await ctx.reply('1');
-        return;
-      }
-      if (step === 'city') {
-        state.masterOnboarding.city = String(ctx.message.text || '').trim();
-        state.masterOnboarding.step = 'avatar';
-        await saveState(db, BOT, ctx.from.id, state);
-        await ctx.reply('2');
-        return;
-      }
+      await ctx.reply(masterOnboardingPrompt(state.masterOnboarding.step));
+      return;
     }
     exitPhotoModes(state);
     await saveState(db, BOT, ctx.from.id, state);
@@ -1119,6 +1179,34 @@ export function registerMainHandlers(bot, deps) {
 
   // ----- заявка мастера -----
 
+  // Профиль мастера (v2.0): вход в пошаговый онбординг имя → город → аватар.
+  bot.callbackQuery("master:profile", async ctx => {
+    const role = await userRole(db, env, ctx.from.id);
+    if (role !== ROLE_MASTER) {
+      await ctx.answerCallbackQuery({ text: "Профиль мастера доступен после подтверждения заявки.", show_alert: true });
+      return;
+    }
+    const state = await stateOf(ctx);
+    state.masterOnboarding = { step: "name" };
+    delete state.masterGesture;
+    exitPhotoModes(state);
+    // Состояние ДО ответа и ДО следующего шага (ViTuCoin §38).
+    await saveState(db, BOT, ctx.from.id, state);
+    await ctx.answerCallbackQuery();
+    await replaceWithText(ctx,
+      "👤 Шаг 1 из 3. Как тебя зовут? Это имя увидят клиенты в каталоге работ.",
+      onboardingCancelKeyboard());
+  });
+
+  bot.callbackQuery("master:onboard:cancel", async ctx => {
+    const state = await stateOf(ctx);
+    delete state.masterOnboarding;
+    await saveState(db, BOT, ctx.from.id, state);
+    await ctx.answerCallbackQuery({ text: "Заполнение профиля отменено." });
+    const role = await userRole(db, env, ctx.from.id);
+    await replaceWithText(ctx, menuText(), menuKeyboard(role, ctx.botEnv), { parseMode: "Markdown" });
+  });
+
   bot.callbackQuery("master:apply", async ctx => {
     const role = await userRole(db, env, ctx.from.id);
     if (role !== ROLE_USER) {
@@ -1370,9 +1458,9 @@ export function registerMainHandlers(bot, deps) {
     await ctx.reply(`✅ Заявка #${row.id} отправлена на рассмотрение. Ответ придёт после проверки.`, { reply_markup: menuKeyboard(role, ctx.botEnv) });
   });
 
-  // Обычный текст: описание черновика мастера (фаза 3.5) или диалог поддержки
-  // (receive_message в bot.py; Python-фильтр ~filters.COMMAND — команды сюда
-  // не попадают).
+  // Обычный текст: описание черновика мастера (фаза 3.5), онбординг мастера
+  // (v2.0) или диалог поддержки (receive_message в bot.py; Python-фильтр
+  // ~filters.COMMAND — команды сюда не попадают).
   bot.on("message:text", async ctx => {
     if (ctx.message.entities?.some(e => e.type === "bot_command" && e.offset === 0)) return;
     const state = await stateOf(ctx);
@@ -1409,6 +1497,45 @@ export function registerMainHandlers(bot, deps) {
       return;
     }
 
+    // Онбординг мастера: имя и город приходят текстом, аватар — фото
+    // (обработчик message:photo). Шаг аватара текстом не принимается: просим
+    // фото, чтобы диалог не завис на неправильном вводе.
+    if (state.masterOnboarding) {
+      const step = state.masterOnboarding.step;
+      const text = String(ctx.message.text || "").trim();
+      if (step === "name") {
+        if (text.length < 2 || text.length > 60) {
+          await ctx.reply("Имя должно быть от 2 до 60 символов. Попробуй ещё раз.", { reply_markup: onboardingCancelKeyboard() });
+          return;
+        }
+        state.masterOnboarding.name = text;
+        state.masterOnboarding.step = "city";
+        // Состояние ДО ответа (ViTuCoin §38): быстрый следующий ввод не должен
+        // прочитать старый шаг.
+        await saveState(db, BOT, ctx.from.id, state);
+        await ctx.reply("🌆 Шаг 2 из 3. В каком городе ты работаешь? Город увидят клиенты рядом с твоим именем.", { reply_markup: onboardingCancelKeyboard() });
+        return;
+      }
+      if (step === "city") {
+        if (text.length < 2 || text.length > 60) {
+          await ctx.reply("Название города должно быть от 2 до 60 символов. Попробуй ещё раз.", { reply_markup: onboardingCancelKeyboard() });
+          return;
+        }
+        state.masterOnboarding.city = text;
+        state.masterOnboarding.step = "avatar";
+        await saveState(db, BOT, ctx.from.id, state);
+        await ctx.reply("📸 Шаг 3 из 3. Отправь фото-аватар: портрет или логотип студии.", { reply_markup: onboardingCancelKeyboard() });
+        return;
+      }
+      if (step === "avatar") {
+        await ctx.reply("Аватар — это фото. Отправь изображение.", { reply_markup: onboardingCancelKeyboard() });
+        return;
+      }
+      // Неизвестный шаг — гасим диалог, чтобы не блокировать остальные ветки.
+      delete state.masterOnboarding;
+      await saveState(db, BOT, ctx.from.id, state);
+    }
+
     const category = state.supportCategory;
     if (!category) return;
     const text = String(ctx.message.text || "").trim();
@@ -1433,6 +1560,11 @@ export function registerMainHandlers(bot, deps) {
     const userId = ctx.from.id;
     const photo = ctx.message.photo?.[ctx.message.photo.length - 1];
     if (!photo) return;
+
+    // Онбординг мастера: шаг аватара перехватываем до остальных веток.
+    if (state.masterOnboarding?.step === "avatar") {
+      return finishMasterOnboarding(bot, ctx, deps, state, photo.file_id);
+    }
 
     if (state.supportCategory) {
       const row = await insertSupportRequest(

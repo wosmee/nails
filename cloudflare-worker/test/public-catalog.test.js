@@ -70,6 +70,40 @@ describe("public catalog API (фаза 5: designs — единственный �
     expect(query.args).toEqual(["мастера", 60, 0]);
   });
 
+  it("v2.0: карточки мастеров отдают автора из masters_profile, общий каталог — master=null", async () => {
+    const db = createDb();
+    // Мастер с профилем, работа мастера и общая карточка.
+    await db.prepare("INSERT INTO user_starts (user_id,username,display_name) VALUES (?,?,?)").bind(555, "master_nn", "Мастер").run();
+    await db.prepare(
+      "INSERT INTO masters_profile (user_id,name,city,avatar_file_id,avatar_blob_id,status) VALUES (?,?,?,?,?,'ожидает')"
+    ).bind(555, "Анастасия", "Нижний Новгород", "tg-file-1", 42).run();
+    await db.prepare(
+      "INSERT INTO designs (id,title,status,catalog_kind,creator_id,image_path) VALUES (?,?, 'опубликован','мастера',?, 'blob:42')"
+    ).bind(201, "Работа мастера", 555).run();
+    await db.prepare(
+      "INSERT INTO designs (id,title,status,catalog_kind,creator_id,image_path) VALUES (?,?, 'опубликован','общий',NULL,'images/x.webp')"
+    ).bind(202, "Общая карточка").run();
+
+    const masters = await worker.fetch(new Request("https://api.example/catalog?kind=masters"), { DB: db });
+    const masterBody = await masters.json();
+    expect(masterBody.designs).toHaveLength(1);
+    expect(masterBody.designs[0].master).toEqual({ id: 555, name: "Анастасия", city: "Нижний Новгород", avatar: "/img/42" });
+
+    const ideas = await worker.fetch(new Request("https://api.example/catalog?kind=ideas"), { DB: db });
+    const ideasBody = await ideas.json();
+    expect(ideasBody.designs[0].master).toBeNull();
+  });
+
+  it("v2.0: работа мастера без профиля — master=null, витрина не падает", async () => {
+    const db = createDb();
+    await db.prepare(
+      "INSERT INTO designs (id,title,status,catalog_kind,creator_id,image_path) VALUES (?,?, 'опубликован','мастера',?, 'blob:43')"
+    ).bind(203, "Без профиля", 999).run();
+    const response = await worker.fetch(new Request("https://api.example/catalog?kind=masters"), { DB: db });
+    const body = await response.json();
+    expect(body.designs[0].master).toBeNull();
+  });
+
   it("defaults malformed list fields to an empty array (F-019: битый JSON не роняет витрину)", async () => {
     const db = {
       prepare() {
