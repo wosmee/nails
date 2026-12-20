@@ -62,11 +62,34 @@ def build_stamp(source: Path = SOURCE, files: tuple[str, ...] = STATIC_FILES) ->
     """
     digest = hashlib.sha256()
     for name in files:
+        indexed = _git_blob_bytes(source / name)
+        if indexed is not None:
+            # Репозиторное содержимое (LF): CI и Windows-чекпоут с core.autocrlf
+            # обязаны считать ОДИН и тот же штамп (20.12.2026: v2.0, расхождение).
+            digest.update(name.encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(indexed)
+            digest.update(b"\0")
+            continue
         digest.update(name.encode("utf-8"))
         digest.update(b"\0")
         digest.update((source / name).read_bytes())
         digest.update(b"\0")
     return digest.hexdigest()[:HASH_LENGTH]
+
+
+def _git_blob_bytes(path: Path) -> bytes | None:
+    """Байты файла из git-индекса (stage 0, LF как в репозитории) или None."""
+    import subprocess
+
+    try:
+        relative = path.relative_to(ROOT).as_posix()
+        return subprocess.run(
+            ["git", "show", f":{relative}"],
+            cwd=ROOT, capture_output=True, check=True,
+        ).stdout
+    except Exception:
+        return None
 
 
 def rewrite_html(out: Path, hashes: dict[str, str]) -> None:

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -34,13 +35,22 @@ function flat(keyboard) {
   return keyboard.inline_keyboard.flat();
 }
 
-// Штамп сборки витрины из web-catalog/build_catalog.py: URL кнопки обязан меняться
-// вместе со статикой, иначе Telegram отдаёт закэшированный Mini App по старому URL.
+// Штамп сборки витрины: та же функция, что в build_catalog.py (хеширует
+// репозиторное содержимое через git show). Своё вычисление по байтам рабочей
+// копии на Windows с core.autocrlf расходилось бы с прод-сборкой и CI.
 function buildStamp() {
   const source = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "web-catalog");
   const files = ["index.html", "styles.css", "app.js", "_headers", "offer.html", "terms.html", "privacy.html"];
   const digest = crypto.createHash("sha256");
   for (const name of files) {
+    const indexed = gitBlobBytes(path.join(source, name));
+    if (indexed !== null) {
+      digest.update(name, "utf8");
+      digest.update("\0");
+      digest.update(indexed);
+      digest.update("\0");
+      continue;
+    }
     digest.update(name, "utf8");
     digest.update("\0");
     digest.update(fs.readFileSync(path.join(source, name)));
@@ -48,6 +58,18 @@ function buildStamp() {
   }
   return digest.digest("hex").slice(0, 12);
 }
+
+// Байты из git-индекса (LF); null вне репозитория — синхронная обёртка над git show.
+function gitBlobBytes(filePath) {
+  try {
+    const relative = path.relative(REPO_ROOT, filePath).split(path.sep).join("/");
+    return execFileSync("git", ["show", `:${relative}`], { cwd: REPO_ROOT });
+  } catch {
+    return null;
+  }
+}
+
+const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
 describe("константы", () => {
   it("совпадают с контрактом", () => {
