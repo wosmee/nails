@@ -5,7 +5,7 @@
 // Telegram кэширует Mini App по URL кнопки: без смены штампа свежий HTML на телефон
 // не доезжает, даже когда Pages отдаёт новый бандл. Контракт «штамп == сборка»
 // проверяют tests/test_web_catalog.py и cloudflare-worker/test/bot-ui.test.js.
-export const WEB_CATALOG_URL = "https://nailmood.pages.dev/?v=9e4b2b003448";
+export const WEB_CATALOG_URL = "https://nailmood.pages.dev/?v=ce34d5834d2b";
 // Адреса админки и API — секреты/var воркера (ADMIN_WEBAPP_URL, PUBLIC_ORIGIN):
 // workers.dev-поддомен аккаунта не светится ни в репозитории, ни в браузере.
 export function adminWebappUrl(env) {
@@ -90,7 +90,6 @@ export function formatDesign(item) {
   ];
   if (values("decor")) secondary.push(`🎀 _Декор: ${values("decor")}_`);
   if (values("design_types")) secondary.push(`🪄 _Вид: ${values("design_types")}_`);
-  if (item.ai_review_status === "нужна проверка") secondary.push("⚠️ _AI-разметке нужна ручная проверка_");
   if (item.catalog_kind === "мастера") {
     secondary.push(`_Работа мастера: ${mdEscape(item.creator_username || "мастер без username")}_`);
   }
@@ -142,9 +141,6 @@ export function menuKeyboard(role, env) {
   const adminUrl = adminWebappUrl(env);
   if ((normalized === "владелец" || normalized === "администратор") && adminUrl) {
     rows.push([{ text: "🛡 Управление", web_app: { url: adminUrl } }]);
-  }
-  if (normalized === "владелец") {
-    rows.push([{ text: "👥 Управление ролями", callback_data: "roles" }]);
   }
   rows.push(
     [{ text: "✨ Сгенерировать идеи", callback_data: "generate:start" }],

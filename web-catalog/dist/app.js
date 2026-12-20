@@ -210,6 +210,18 @@ function openMasterProfile(master) {
   if (master.avatar) { avatar.src = master.avatar; avatar.hidden = false; } else { avatar.removeAttribute("src"); avatar.hidden = true; }
   document.querySelector("#masterDialogTitle").textContent = master.name;
   document.querySelector("#masterCity").textContent = master.city ? `Город: ${master.city}` : "";
+  // v2.1 (20.12.2026): «Написать мастеру» — t.me-ссылка, если у мастера есть
+  // username. Без username кнопку не показываем (фейковый username дал бы
+  // нерабочую ссылку). Открываем через Telegram.WebApp.openTelegramLink —
+  // внутри Mini App target=_blank игнорируется, а это открывает чат в клиенте.
+  const contact = document.querySelector("#masterContact");
+  if (master.username) {
+    contact.href = `https://t.me/${encodeURIComponent(master.username)}`;
+    contact.hidden = false;
+  } else {
+    contact.removeAttribute("href");
+    contact.hidden = true;
+  }
   const works = state.catalogs.masters.filter(design => design.master && design.master.name === master.name);
   const root = document.querySelector("#masterWorks");
   root.replaceChildren();
@@ -647,6 +659,12 @@ document.querySelector("#accountRetry").addEventListener("click", () => loadAcco
 document.querySelector("#clearFilters").addEventListener("click", clearFilters); document.querySelector("#catalogSearch").addEventListener("input", event => { state.catalogSearch = event.target.value; scheduleCatalogSearch(); }); document.querySelector("#catalogSearch").addEventListener("keydown", event => { if (event.key === "Enter" || event.key === "Search") { event.preventDefault(); event.target.blur(); } }); document.querySelector("#catalogSearch").addEventListener("search", event => { event.target.blur(); }); document.querySelector("#filterSearch").addEventListener("input", renderFilters); document.querySelector("#filterSearch").addEventListener("keydown", event => { if (event.key === "Enter" || event.key === "Search") { event.preventDefault(); event.target.blur(); } }); document.querySelector("#filtersToggle").addEventListener("click", () => showDialog(document.querySelector("#filtersDialog"))); document.querySelector("#closeFilters").addEventListener("click", () => closeDialog(document.querySelector("#filtersDialog"))); document.querySelector("#applyFilters").addEventListener("click", () => closeDialog(document.querySelector("#filtersDialog"))); document.querySelector("#sort").addEventListener("change", renderCards);
 document.querySelector("#closeDialog").addEventListener("click", () => document.querySelector("#designDialog").close());  
 document.querySelector("#closeMasterDialog").addEventListener("click", () => document.querySelector("#masterDialog").close());  
+document.querySelector("#masterContact").addEventListener("click", event => {
+  const tg = getTelegram();
+  if (!tg?.openTelegramLink) return; // обычный браузер — работает href/target
+  event.preventDefault();
+  tg.openTelegramLink(event.currentTarget.href);
+});
 function showGenerationAccessError() {
   window.alert("На вашем аккаунте нет активного пакета или подписки для генерации идей. Оформите пакет или подписку в разделе «Пакеты и подписки».");
 }

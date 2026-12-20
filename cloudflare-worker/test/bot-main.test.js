@@ -708,7 +708,8 @@ describe("клиентский бот (фаза 3)", () => {
     // /start шлёт меню И новости (последним) — ищем сообщение именно с меню.
     const ownerMenu = sends("sendMessage").find(c => String(c.payload.text).includes("Добро пожаловать"));
     const ownerButtons = ownerMenu.payload.reply_markup.inline_keyboard.flat();
-    expect(ownerButtons.some(b => b.callback_data === "roles")).toBe(true);
+    // 20.12.2026: кнопка «Управление ролями» убрана — роли правятся в админке.
+    expect(ownerButtons.some(b => b.callback_data === "roles")).toBe(false);
     expect(ownerButtons.some(b => b.callback_data === "master:apply")).toBe(false);
     await post(db, textUpdate(1291, USER, "/start"), env);
     const userMenu = sends("sendMessage").filter(c => String(c.payload.text).includes("Добро пожаловать")).pop();

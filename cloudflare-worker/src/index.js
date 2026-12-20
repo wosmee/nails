@@ -503,6 +503,7 @@ export function designToPublicPayload(row, apiOrigin = "") {
       name: row.master_name,
       city: row.master_city || "",
       avatar: row.master_avatar_blob_id ? `${apiOrigin}/img/${row.master_avatar_blob_id}` : "",
+      username: String(row.master_username || "").trim(),
     } : null,
   };
 }
@@ -538,14 +539,19 @@ export default {
     // v2.0: автор работы мастера подтягивается из masters_profile одним JOIN'ом
     // (без N+1): имя, город и флаг наличия аватара. Для общего каталога
     // master-колонки пустые.
+    // «Написать мастеру» (20.12.2026): username для t.me-ссылки — из user_starts
+    // (обновляется на каждом /start), фолбэк на creator_username карточки
+    // (хранится с @, поэтому срезается).
     const rows = await env.DB.prepare(
       `SELECT d.id, d.title, d.description, d.shape, d.length, d.colors, d.style, d.decor, d.materials,
               d.technique, d.design_types, d.image_path, d.source_type, d.created_at, d.catalog_kind,
               d.creator_id AS master_user_id, mp.name AS master_name, mp.city AS master_city,
               CASE WHEN mp.avatar_blob_id IS NOT NULL AND mp.avatar_blob_id != 0 THEN 1 ELSE 0 END AS master_has_avatar,
-              mp.avatar_blob_id AS master_avatar_blob_id
+              mp.avatar_blob_id AS master_avatar_blob_id,
+              COALESCE(NULLIF(us.username, ''), NULLIF(REPLACE(d.creator_username, '@', ''), ''), '') AS master_username
        FROM designs d
        LEFT JOIN masters_profile mp ON mp.user_id = d.creator_id
+       LEFT JOIN user_starts us ON us.user_id = d.creator_id
        WHERE d.status='опубликован' AND d.catalog_kind=? ORDER BY d.id DESC LIMIT ? OFFSET ?`
     ).bind(kind, limit, offset).all();
     const totalRow = await env.DB.prepare(

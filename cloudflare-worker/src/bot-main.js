@@ -884,6 +884,9 @@ export function registerMainHandlers(bot, deps) {
     return false;
   };
 
+  // /roles (20.12.2026): команда оставлена владельцу (текст-шпаргалка по
+  // /setrole//rolelist//removerole), кнопка из меню убрана — роли правятся в
+  // админке. Не удалять вместе с кнопкой: owner-команды /setrole и т.д. живы.
   bot.command("roles", async ctx => {
     if (!await ownerOnly(ctx)) return;
     await ctx.reply(

@@ -162,7 +162,7 @@ describe("formatDesign", () => {
     decor: '["стразы"]',
     technique: '["градиент"]',
     design_types: '["френч"]',
-    ai_review_status: "нужна проверка",
+    ai_review_status: "нужна проверка", // статус в БД остаётся, но в подписи не показывается
     catalog_kind: "мастера",
     creator_username: "master_best",
   };
@@ -180,7 +180,6 @@ describe("formatDesign", () => {
       "✨ _Техника: градиент_",
       "🎀 _Декор: стразы_",
       "🪄 _Вид: френч_",
-      "⚠️ _AI-разметке нужна ручная проверка_",
       "_Работа мастера: master\\_best_",
     ].join("\n");
     expect(formatDesign(item)).toBe(expected);
@@ -205,6 +204,8 @@ describe("formatDesign", () => {
     expect(result).toContain("🌷 _Стиль: —_");
     expect(result).not.toContain("🎀 _Декор");
     expect(result).not.toContain("🪄 _Вид");
+    // 20.12.2026: подпись «нужна ручная проверка» убрана по просьбе владельца —
+    // статус остаётся в БД, пользователю не показывается.
     expect(result).not.toContain("⚠️");
     expect(result).not.toContain("Работа мастера");
   });
@@ -265,10 +266,11 @@ describe("menuKeyboard", () => {
     expect(buttons.find((b) => b.web_app?.url === ADMIN_WEBAPP_URL)).toBeUndefined();
   });
 
-  it("владелец: roles, админка, нет master:apply", () => {
+  it("владелец: админка есть, roles больше нет (роли в админке, 20.12.2026), нет master:apply", () => {
     const kb = menuKeyboard("владелец", env);
     const buttons = flat(kb);
-    expect(buttons).toContainEqual({ text: "👥 Управление ролями", callback_data: "roles" });
+    expect(buttons.find((b) => b.callback_data === "roles")).toBeUndefined();
+    expect(buttons.find((b) => b.text === "👥 Управление ролями")).toBeUndefined();
     expect(buttons).toContainEqual({ text: "🛡 Управление", web_app: { url: ADMIN_WEBAPP_URL } });
     expect(buttons.find((b) => b.callback_data === "master:apply")).toBeUndefined();
   });

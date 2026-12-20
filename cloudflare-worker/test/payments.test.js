@@ -87,17 +87,17 @@ describe("YooKassa payments and entitlements", () => {
     expect(fetcher).toHaveBeenCalledWith("https://api.yookassa.ru/v3/payments", expect.objectContaining({ method: "POST" }));
     const request = fetcher.mock.calls[0][1];
     expect(JSON.parse(request.body).metadata.order_id).toBe(result.orderId);
-    expect(JSON.parse(request.body).amount).toEqual({ value: "35.00", currency: "RUB" });
+    expect(JSON.parse(request.body).amount).toEqual({ value: "49.00", currency: "RUB" });
     const order = db.calls.find((call) => String(call.sql).includes("INSERT INTO orders"));
-    expect(order.args).toEqual([expect.any(String), "user_1", "package", "Старт", 3500, "RUB", "yookassa", expect.any(String)]);
+    expect(order.args).toEqual([expect.any(String), "user_1", "package", "Старт", 4900, "RUB", "yookassa", expect.any(String)]);
   });
 
   it.each([
-    ["package-starter", "Старт", 2500, "25.00"],
-    ["package-fan", "Любитель", 3500, "35.00"],
-    ["subscription-start", "Start", 9900, "99.00"],
-    ["subscription-pro", "Pro", 13900, "139.00"],
-    ["subscription-premium", "Premium", 17900, "179.00"],
+    ["package-starter", "Старт", 3500, "35.00"],
+    ["package-fan", "Любитель", 5500, "55.00"],
+    ["subscription-start", "Start", 16900, "169.00"],
+    ["subscription-pro", "Pro", 23900, "239.00"],
+    ["subscription-premium", "Premium", 29900, "299.00"],
   ])("charges the master price for %s", async (productId, productName, amountMinor, amountValue) => {
     const db = dbMock({ first: { id: "user_1", role: "master" } });
     const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({
@@ -131,7 +131,7 @@ describe("YooKassa payments and entitlements", () => {
     const insert = db.calls.find(call => String(call.sql).includes("INSERT INTO orders"));
     expect(insert.args[0]).not.toBe("order_stale");
     const update = db.calls.find(call => String(call.sql).includes("UPDATE orders SET provider_payment_id"));
-    expect(update.args).toEqual(["yk_new", "https://yookassa.test/new", 2500, result.orderId]);
+    expect(update.args).toEqual(["yk_new", "https://yookassa.test/new", 3500, result.orderId]);
   });
 
   it("accepts website support requests authenticated by Telegram initData", async () => {
@@ -204,12 +204,12 @@ describe("YooKassa payments and entitlements", () => {
     const insert = db.calls.find(call => String(call.sql).includes("INSERT INTO orders"));
     expect(insert.args[0]).not.toBe("order_old");
     const update = db.calls.find(call => String(call.sql).includes("UPDATE orders SET provider_payment_id"));
-    expect(update.args).toEqual(["yk_fresh", "https://yookassa.test/fresh", 3500, result.orderId]);
+    expect(update.args).toEqual(["yk_fresh", "https://yookassa.test/fresh", 4900, result.orderId]);
   });
 
   it.each([
-    ["package", "Старт", "package-starter", 3500],
-    ["subscription", "Start", "subscription-start", 14900],
+    ["package", "Старт", "package-starter", 4900],
+    ["subscription", "Start", "subscription-start", 24900],
   ])("allows a second paid %s purchase", async (productType, productName, productId, amountMinor) => {
     const db = dbMock({ first: { id: "user_1", role: "user" } });
     const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({

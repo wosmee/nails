@@ -34,7 +34,7 @@ describe("createYooKassaPayment against the real SQL schema", () => {
     expect(order.user_id).toBe(userId);
     expect(order.product_type).toBe("package");
     expect(order.product_name).toBe("Старт");
-    expect(order.amount_minor).toBe(3500);
+    expect(order.amount_minor).toBe(4900);
     expect(order.currency).toBe("RUB");
     expect(order.provider).toBe("yookassa");
     expect(order.provider_payment_id).toBeTruthy();
@@ -55,7 +55,7 @@ describe("createYooKassaPayment against the real SQL schema", () => {
     expect(firstOrder.checkout_url).toBeNull();
     const secondOrder = await db.prepare("SELECT status,amount_minor FROM orders WHERE id=?").bind(second.orderId).first();
     expect(secondOrder.status).toBe("pending");
-    expect(secondOrder.amount_minor).toBe(2500);
+    expect(secondOrder.amount_minor).toBe(3500);
     // 0012: только один pending-checkout на user+product+provider одновременно.
     const pending = await db.prepare("SELECT COUNT(*) AS n FROM orders WHERE status='pending' AND product_name='Старт' AND provider='yookassa'").first();
     expect(Number(pending.n)).toBe(1);

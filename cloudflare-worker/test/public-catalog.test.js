@@ -70,7 +70,7 @@ describe("public catalog API (фаза 5: designs — единственный �
     expect(query.args).toEqual(["мастера", 60, 0]);
   });
 
-  it("v2.0: карточки мастеров отдают автора из masters_profile, общий каталог — master=null", async () => {
+  it("v2.1: карточки мастеров отдают автора из masters_profile + username, общий каталог — master=null", async () => {
     const db = createDb();
     // Мастер с профилем, работа мастера и общая карточка.
     await db.prepare("INSERT INTO user_starts (user_id,username,display_name) VALUES (?,?,?)").bind(555, "master_nn", "Мастер").run();
@@ -87,7 +87,7 @@ describe("public catalog API (фаза 5: designs — единственный �
     const masters = await worker.fetch(new Request("https://api.example/catalog?kind=masters"), { DB: db });
     const masterBody = await masters.json();
     expect(masterBody.designs).toHaveLength(1);
-    expect(masterBody.designs[0].master).toEqual({ id: 555, name: "Анастасия", city: "Нижний Новгород", avatar: "/img/42" });
+    expect(masterBody.designs[0].master).toEqual({ id: 555, name: "Анастасия", city: "Нижний Новгород", avatar: "/img/42", username: "master_nn" });
 
     const ideas = await worker.fetch(new Request("https://api.example/catalog?kind=ideas"), { DB: db });
     const ideasBody = await ideas.json();
