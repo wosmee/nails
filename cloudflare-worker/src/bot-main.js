@@ -373,7 +373,7 @@ export async function importWebsiteSupportRequest(deps, row) {
 async function notifyMasterRequest(deps, row, videoBytes) {
   try {
     await notifyReviewBot(deps, "master", {
-      text: `🧑‍🎨 Заявка мастера #${row.id}\nОт: ${supportIdentity(row)}\nЖест: ${row.gesture}`,
+      text: 🧑‍🎨 Заявка мастера #\nОт: \nГород: \nЖест: ,
       keyboard: { inline_keyboard: [[
         { text: "✅ Подтвердить", callback_data: `master:approve:${row.id}` },
         { text: "❌ Отклонить", callback_data: `master:reject:${row.id}` },
@@ -740,6 +740,24 @@ export function registerMainHandlers(bot, deps) {
 
   bot.command("menu", async ctx => {
     const state = await stateOf(ctx);
+    // master_onboarding
+    if (state.masterOnboarding) {
+      const step = state.masterOnboarding.step;
+      if (step === 'name') {
+        state.masterOnboarding.name = String(ctx.message.text || '').trim();
+        state.masterOnboarding.step = 'city';
+        await saveState(db, BOT, ctx.from.id, state);
+        await ctx.reply('1');
+        return;
+      }
+      if (step === 'city') {
+        state.masterOnboarding.city = String(ctx.message.text || '').trim();
+        state.masterOnboarding.step = 'avatar';
+        await saveState(db, BOT, ctx.from.id, state);
+        await ctx.reply('2');
+        return;
+      }
+    }
     exitPhotoModes(state);
     await saveState(db, BOT, ctx.from.id, state);
     const role = await userRole(db, env, ctx.from.id);
