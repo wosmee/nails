@@ -45,7 +45,10 @@ REQUIRED_IMAGES = True
 
 
 def content_hash(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()[:HASH_LENGTH]
+    # Репозиторное содержимое (LF) — имена ассетов обязаны совпадать на Windows
+    # (core.autocrlf) и в CI/Linux. Не git — байты рабочей копии.
+    indexed = _git_blob_bytes(path)
+    return hashlib.sha256(indexed if indexed is not None else path.read_bytes()).hexdigest()[:HASH_LENGTH]
 
 
 def hashed_name(name: str, digest: str) -> str:
