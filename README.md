@@ -9,7 +9,7 @@
 [![D1](https://img.shields.io/badge/Cloudflare-D1-222?logo=cloudflare&logoColor=F38020)](https://developers.cloudflare.com/d1/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-4DA35B)](LICENSE)
 
-[Прод-витрина](https://nailmood.pages.dev/) · [v2026.11.0](https://github.com/wosmee/nails/releases/tag/v2026.11.0)
+[Прод-витрина](https://nailmood.pages.dev/) · [v2.0](https://github.com/wosmee/nails/releases/tag/v2.0)
 
 </div>
 
@@ -21,6 +21,8 @@
 
 - **Каталог дизайнов**: поиск по AI-тегам (форма, длина, цвет, стиль, покрытие)
 - **Витрина-сайт**: фильтрация, избранное, карточки дизайнов
+- **Система мастеров v2.0**: пошаговый онбординг мастера в боте (имя → город → аватар),
+  каталог работ мастеров с авторством и профиль мастера на витрине
 - **Четыре Telegram-бота**: каталог для клиентов, ревью для мастеров, саппорт, чеки
 - **AI-генерация**: создание концептов по описанию (GPT-4/DALL-E)
 - **Биллинг**: пакеты генераций и подписки (Start/Pro/Premium) через ЮKassa
