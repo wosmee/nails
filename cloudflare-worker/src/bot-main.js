@@ -486,7 +486,12 @@ async function grantEntitlement(db, env, targetTelegramId, productId, grantedBy)
 // executionCtx.waitUntil, как генерация.
 
 const MAX_BATCH_UPLOADS = 30;
-const AI_MARKUP_PROGRESS = "⏳ В процессе… AI размечает фото. Бот не завис — это не больше пяти минут.";
+// 21.12.2026: фото при отправке только сохраняется (blob + очередь разметки).
+// AI-разметка пачки стартует по кнопке «Завершить загрузку» (решение
+// владельца) и гоняется минутным кроном processMarkupQueue (index.js) с
+// ограничением одновременности — провайдер (tooken gpt-6-luna) держит ~16
+// одновременных запросов на ключ (дым-тест 21.12), а каждое фото = 2 запроса.
+const AI_MARKUP_QUEUED = "⏳ Сохранено. Разметка AI начнётся после «✅ Завершить загрузку».";
 
 async function sha256Hex(bytes) {
   const digest = await crypto.subtle.digest("SHA-256", bytes);
@@ -576,87 +581,112 @@ export async function analyzeWithPool(env, { bytes, mimeType, userId, count }) {
   throw lastError || new Error("Пул AI-разметки пуст");
 }
 
-async function runUploadMarkup(bot, deps, info) {
+// Разметка ОДНОЙ строки очереди markup_queue (её запускает минутный крон
+// processMarkupQueue). Логика = прежняя runUploadMarkup 1:1 (дедуп,
+// IrrelevantImageError-отказ, критический алерт), но байты берём из
+// media_blobs по blob_id, а результат фиксируется в markup_queue.
+export async function processMarkupRow(bot, deps, row) {
   const { db, env } = deps;
-  const { chatId, messageId, userId, bytes, mimeType, blobId, catalogKind, count } = info;
   const finish = async (text, keyboard) => {
     try {
-      await bot.api.editMessageText(chatId, messageId, text, { reply_markup: keyboard, parse_mode: "Markdown" });
+      await bot.api.editMessageText(row.chat_id, row.message_id, text, { reply_markup: keyboard, parse_mode: "Markdown" });
     } catch (error) {
       console.error("Не удалось обновить сообщение загрузки", error?.message || error);
     }
   };
   const discardBlob = async () => {
-    try { await db.prepare("DELETE FROM media_blobs WHERE id=?").bind(blobId).run(); } catch { /* уже удалён */ }
+    try { await db.prepare("DELETE FROM media_blobs WHERE id=?").bind(row.blob_id).run(); } catch { /* уже удалён */ }
+  };
+  const markStatus = (status, errorText = "") => db.prepare(
+    "UPDATE markup_queue SET status=?, last_error=?, completed_at=datetime('now') WHERE id=?"
+  ).bind(status, String(errorText).slice(0, 300), row.id).run();
+  // Ретрай: claim уже инкрементнул attempts, поэтому max_attempts достигнут,
+  // когда attempts >= max_attempts. Строка вернётся в queued (крон повторит).
+  const retryOrFail = async (error, userText) => {
+    console.error("AI-разметка из очереди не удалась", row.id, error?.message || error);
+    try { await reportCriticalEvent(db, env, "ai_markup_failure"); } catch (alertError) { console.error("critical alert failed", alertError?.message || alertError); }
+    const dead = Number(row.attempts) >= Number(row.max_attempts);
+    await db.prepare("UPDATE markup_queue SET status=?, last_error=?, completed_at=datetime('now') WHERE id=?")
+      .bind(dead ? "failed" : "queued", String(error?.message || error).slice(0, 300), row.id).run();
+    if (dead) {
+      await discardBlob();
+      return finish(`Не удалось обработать фото: ${String(error?.message || error).slice(0, 200)}`, uploadKeyboard());
+    }
+    return finish(userText, uploadKeyboard());
   };
   try {
     let analysis;
     try {
-      analysis = await analyzeWithPool(env, { bytes, mimeType, userId, count });
+      analysis = await analyzeWithPool(env, {
+        bytes: row.bytes, mimeType: row.mime_type || "image/jpeg",
+        userId: row.user_id, count: Number(row.position) - 1,
+      });
     } catch (error) {
-      await discardBlob();
       if (error instanceof IrrelevantImageError) {
+        await markStatus("skipped", "не маникюр");
+        await discardBlob();
         return finish(
           "🤖 AI не распознал маникюр на фото — карточка не создана, файл удалён. " +
           "Отправь снимок, где ногти видны крупно и чётко, либо другое фото.",
           uploadKeyboard(),
         );
       }
-      console.error("AI-разметка при загрузке не удалась", error?.message || error);
-      try { await reportCriticalEvent(db, env, "ai_markup_failure"); } catch (alertError) { console.error("critical alert failed", alertError?.message || alertError); }
-      return finish(`Не удалось обработать фото: ${String(error?.message || error).slice(0, 200)}`, uploadKeyboard());
+      // Любой сбой провайдера (429 queue_full / 5xx / сеть) — ретрай до
+      // max_attempts. Перегрузка (429) не сжигает фото: вернём в queued.
+      const quota = error?.name === "AIQuotaError" || /429|rate.?limit|queue_full/i.test(String(error?.message || error));
+      return retryOrFail(error, quota
+        ? "⚠️ Провайдер AI перегружен — фото вернётся в обработку автоматически."
+        : "⚠️ Временный сбой AI — фото вернётся в обработку автоматически.");
     }
-    const imageHash = await sha256Hex(bytes);
-    // Дедуп по содержимому: гонка альбома могла создать карточку, пока фон ждал
-    // провайдера (в Python то же проверял import_photo по ai_image_hash).
-    const duplicate = await db.prepare("SELECT id FROM designs WHERE ai_image_hash=? AND image_path != ?").bind(imageHash, `blob:${blobId}`).first();
+    const imageHash = await sha256Hex(row.bytes);
+    // Дедуп по содержимому: гонка пакета могла создать карточку, пока строка
+    // ждала провайдера (в Python то же проверял import_photo по ai_image_hash).
+    const duplicate = await db.prepare("SELECT id FROM designs WHERE ai_image_hash=? AND image_path != ?")
+      .bind(imageHash, `blob:${row.blob_id}`).first();
     if (duplicate) {
+      await markStatus("skipped", "дубликат");
       await discardBlob();
       return finish("♻️ Такое же фото уже есть в каталоге — новый AI-запрос не выполнялся, копия удалена.", uploadKeyboard());
     }
-    const imagePath = `blob:${blobId}`;
-    const creatorId = catalogKind === "мастера" ? Number(userId) : null;
-    const creatorUsername = catalogKind === "мастера" && info.username ? `@${info.username}` : "";
+    const catalogKind = row.catalog_kind === "мастера" ? "мастера" : "общий";
+    const imagePath = `blob:${row.blob_id}`;
+    const creatorId = catalogKind === "мастера" ? Number(row.user_id) : null;
+    const creatorUsername = catalogKind === "мастера" && row.username ? `@${row.username}` : "";
     const card = await insertUploadedDesign(db, { analysis, imageHash, imagePath, catalogKind, creatorId, creatorUsername });
-    const state = await loadState(db, BOT, userId);
-    state.uploadCount = Math.max(Number(state.uploadCount) || 0, count + 1);
-    await saveState(db, BOT, userId, state);
+    await markStatus("done");
     if (catalogKind === "мастера") {
-      // Черновик мастера: фото с подписью и кнопками публикации (Python слал
-      // photo.file_id; у нас байты уже скачаны — шлём их, сообщение то же).
-      try { await bot.api.deleteMessage(chatId, messageId); } catch { /* могло быть удалено */ }
+      // Черновик мастера: фото с подписью и кнопками публикации.
+      try { await bot.api.deleteMessage(row.chat_id, row.message_id); } catch { /* могло быть удалено */ }
       const caption = truncateCaption(
         "📝 *Черновик для каталога мастеров*\n\n" + formatDesign(card) +
         "\n\nПроверь AI-описание. Можешь опубликовать его, либо нажать «Изменить описание» и отправить свой текст.",
         CAPTION_LIMIT,
       );
-      await bot.api.sendPhoto(chatId, new InputFile(bytes, `draft-${card.id}.jpg`), {
+      await bot.api.sendPhoto(row.chat_id, new InputFile(row.bytes, `draft-${card.id}.jpg`), {
         caption, parse_mode: "Markdown", reply_markup: masterDraftKeyboard(card.id),
       });
       return;
     }
     return finish(
-      `✅ ${count + 1}/${MAX_BATCH_UPLOADS}: добавлено и AI-размечено\n*${mdEscape(card.title)}*\n${mdEscape(card.description)}`,
+      `✅ Фото ${Number(row.position)} размечено и добавлено в каталог\n*${mdEscape(card.title)}*\n${mdEscape(card.description)}`,
       uploadKeyboard(),
     );
   } catch (error) {
-    console.error("upload background failed", error?.message || error);
-    await discardBlob();
-    return finish("⚠️ Не удалось сохранить фото. Попробуй ещё раз.", uploadKeyboard());
+    console.error("markup queue row failed", row.id, error?.message || error);
+    const dead = Number(row.attempts) >= Number(row.max_attempts);
+    await db.prepare("UPDATE markup_queue SET status=?, last_error=?, completed_at=datetime('now') WHERE id=?")
+      .bind(dead ? "failed" : "queued", String(error?.message || error).slice(0, 300), row.id).run();
+    if (dead) {
+      await discardBlob();
+      return finish("⚠️ Не удалось обработать фото. Попробуй загрузить его ещё раз.", uploadKeyboard());
+    }
   }
 }
 
-async function receiveUploadPhoto(bot, ctx, deps, state) {
-  const { db, env } = deps;
-  const userId = ctx.from.id;
-  const role = await userRole(db, env, userId);
-  if (!hasPermission(role, "catalog_upload")) return;
-  const catalogKind = state.uploadKind === "мастера" ? "мастера" : "общий";
-  const count = Number(state.uploadCount) || 0;
-  if (count >= MAX_BATCH_UPLOADS) {
-    await ctx.reply(`Лимит одного пакета — ${MAX_BATCH_UPLOADS} фото. Нажми «Завершить загрузку».`, { reply_markup: uploadKeyboard() });
-    return;
-  }
+// Постановка фото в очередь разметки при получении (вместо мгновенной
+// waitUntil-разметки). Дедуп по содержимому — ДО blob: копия не хранится.
+async function enqueueUploadMarkup(bot, ctx, deps, state, { catalogKind, count }) {
+  const { db } = deps;
   const photo = ctx.message.photo?.[ctx.message.photo.length - 1];
   if (!photo) return;
   let bytes;
@@ -675,19 +705,35 @@ async function receiveUploadPhoto(bot, ctx, deps, state) {
   }
   const inserted = await db.prepare(
     "INSERT INTO media_blobs (mime_type,data,size_bytes,file_name) VALUES (?,?,?,?)"
-  ).bind("image/jpeg", bytes, bytes.length, `telegram_${userId}.jpg`).run();
+  ).bind("image/jpeg", bytes, bytes.length, `telegram_${ctx.from.id}.jpg`).run();
   const blobId = Number(inserted.meta?.last_row_id || 0);
   if (!blobId) {
     await ctx.reply("Не удалось сохранить фото. Попробуй ещё раз.");
     return;
   }
-  const progress = await ctx.reply(AI_MARKUP_PROGRESS);
-  const task = runUploadMarkup(bot, deps, {
-    chatId: progress.chat.id, messageId: progress.message_id, userId, bytes, mimeType: "image/jpeg",
-    blobId, catalogKind, count, username: ctx.from.username || "",
-  });
-  if (ctx.executionCtx?.waitUntil) ctx.executionCtx.waitUntil(task);
-  else await task;
+  await db.prepare(
+    "INSERT INTO markup_queue (blob_id,catalog_kind,user_id,username,chat_id,message_id,position,image_hash) VALUES (?,?,?,?,?,?,?,?)"
+  ).bind(blobId, catalogKind, ctx.from.id, ctx.from.username || "", ctx.chat.id, ctx.message.message_id, count + 1, imageHash).run();
+  // Счётчик пакета ведём и в состоянии (лимит 30 и текст «фото N»).
+  state.uploadCount = count + 1;
+  await saveState(db, BOT, ctx.from.id, state);
+  await ctx.reply(`${AI_MARKUP_QUEUED}\n📷 Фото ${count + 1}/${MAX_BATCH_UPLOADS} в пакете.`);
+}
+
+async function receiveUploadPhoto(bot, ctx, deps, state) {
+  const { db, env } = deps;
+  const userId = ctx.from.id;
+  const role = await userRole(db, env, userId);
+  if (!hasPermission(role, "catalog_upload")) return;
+  const catalogKind = state.uploadKind === "мастера" ? "мастера" : "общий";
+  const count = Number(state.uploadCount) || 0;
+  if (count >= MAX_BATCH_UPLOADS) {
+    await ctx.reply(`Лимит одного пакета — ${MAX_BATCH_UPLOADS} фото. Нажми «Завершить загрузку».`, { reply_markup: uploadKeyboard() });
+    return;
+  }
+  // 21.12.2026: фото при отправке только сохраняется и становится в очередь;
+  // AI-разметка пачки стартует по «Завершить загрузку» (минутный крон).
+  await enqueueUploadMarkup(bot, ctx, deps, state, { catalogKind, count });
 }
 
 // ---------- онбординг мастера (v2.0) ----------
@@ -842,8 +888,8 @@ export function registerMainHandlers(bot, deps) {
     state.uploadCount = 0;
     await saveState(db, BOT, ctx.from.id, state);
     await ctx.reply(
-      "Отправь до 30 фото — по одному или альбомом. Каждое новое фото сразу сохранится и будет размечено AI. " +
-      "Когда закончишь, нажми «Завершить загрузку».",
+      "Отправь до 30 фото — по одному или альбомом. Фото сохранятся, а AI-разметка " +
+      "запустится, когда нажмёшь «✅ Завершить загрузку».",
       { reply_markup: uploadKeyboard() },
     );
   });
@@ -1347,8 +1393,8 @@ export function registerMainHandlers(bot, deps) {
     await saveState(db, BOT, ctx.from.id, state);
     await ctx.answerCallbackQuery();
     await replaceWithText(ctx,
-      "Отправь до 30 фото — по одному или альбомом. Каждое новое фото сразу сохранится и будет размечено AI. " +
-      "Когда закончишь, нажми «Завершить загрузку».",
+      "Отправь до 30 фото — по одному или альбомом. Фото сохранятся, а AI-разметка " +
+      "запустится, когда нажмёшь «✅ Завершить загрузку».",
       uploadKeyboard());
   });
 
@@ -1363,16 +1409,35 @@ export function registerMainHandlers(bot, deps) {
     }
     const state = await stateOf(ctx);
     const count = Number(state.uploadCount) || 0;
+    // РЕЛИЗ очереди пользователя: крон больше не ждёт кнопки. Батч ограничен
+    // пакетом загрузки (≤30 строк). Фото без blob в теории нет (ставятся вместе).
+    const released = await db.prepare(
+      "UPDATE markup_queue SET released=1 WHERE user_id=? AND status='queued' AND released=0"
+    ).bind(ctx.from.id).run();
+    const queued = Math.max(count, Number(released.meta?.changes || 0));
     delete state.uploadActive; delete state.uploadKind; delete state.uploadCount;
     await saveState(db, BOT, ctx.from.id, state);
     await ctx.answerCallbackQuery();
     await replaceWithText(ctx,
-      `Готово: в каталог добавлено ${count} фото. AI-разметка сохранена, повторной оплаты при просмотре не будет.`,
+      queued > 0
+        ? `Готово: ${queued} фото в очереди разметки AI — по одному пришлю результат. Обычно это пара минут.`
+        : "Готово. Новых фото для разметки не было.",
       menuKeyboard(role, ctx.botEnv));
   });
 
   bot.callbackQuery("upload:cancel", async ctx => {
     const state = await stateOf(ctx);
+    // Отмена: сохранённые, но ещё НЕ размеченные фото убираем из очереди,
+    // blob удаляем; уже созданные карточки остаются (как раньше).
+    const pending = await db.prepare(
+      "SELECT id,blob_id FROM markup_queue WHERE user_id=? AND status='queued' AND released=0"
+    ).bind(ctx.from.id).all();
+    for (const row of pending.results || []) {
+      try { await db.prepare("DELETE FROM media_blobs WHERE id=?").bind(row.blob_id).run(); } catch { /* уже удалён */ }
+    }
+    await db.prepare(
+      "UPDATE markup_queue SET status='skipped', last_error='отменено пользователем', completed_at=datetime('now') WHERE user_id=? AND status='queued' AND released=0"
+    ).bind(ctx.from.id).run();
     delete state.uploadActive; delete state.uploadKind; delete state.uploadCount;
     await saveState(db, BOT, ctx.from.id, state);
     await ctx.answerCallbackQuery();

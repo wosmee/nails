@@ -3,7 +3,7 @@ function getTelegram() { return window.Telegram?.WebApp; }
 function loadFavorites() { try { const raw = localStorage.getItem("nailmood-favorites"); const parsed = raw ? JSON.parse(raw) : []; return new Set(Array.isArray(parsed) ? parsed.filter(Number.isSafeInteger) : []); } catch { localStorage.removeItem("nailmood-favorites"); return new Set(); } }
 const state = {
   designs: [], catalogs: { ideas: [], masters: [] }, activeCatalog: "ideas", filters: {}, catalogSearch: "", favorites: loadFavorites(),
-  moodboard: [], generationToggle: null, favoritesOnly: false, openDesign: null,
+  moodboard: [], generationToggle: null, favoritesOnly: false, openDesign: null, catalogTotals: { ideas: 0, masters: 0 }, catalogLoading: { ideas: false, masters: false },
   get authenticated() { return Boolean(getTelegram()?.initData); }, generationAccess: false, trialUsed: false,
 };
 const LENGTHS = ['короткие', 'средние', 'длинные'];
@@ -289,13 +289,23 @@ function renderBatch() {
     root.append(node);
   });
 
-  setupSentinel(designs.length);
+  setupSentinel();
 }
 
-function setupSentinel(total) {
+function setupSentinel() {
+  // Лента бесконечная (21.12.2026): раньше observer гасился при
+  // `visibleCount >= total`, где total = длина УЖЕ загруженного массива
+  // (60 — первая страница), и следующая страница API никогда не запрашивалась
+  // — лента вставала на 60 при 300 в каталоге. Теперь sentinel живёт, пока
+  // есть что показать или подгрузить (total каталога из API, не длина массива).
+  const loaded = state.catalogs[state.activeCatalog]?.length || 0;
+  const catalogTotal = state.catalogTotals?.[state.activeCatalog] || 0;
+  const filtersActive = state.favoritesOnly || String(state.catalogSearch || "").trim()
+    || Object.values(state.filters || {}).some(list => Array.isArray(list) && list.length);
+  const canFetchMore = loaded < catalogTotal && !filtersActive;
+  if (visibleCount >= state.designs.length && !canFetchMore) return;
   if (catalogObserver) { catalogObserver.disconnect(); catalogObserver = null; }
   if (catalogSentinel) { catalogSentinel.remove(); catalogSentinel = null; }
-  if (visibleCount >= total) return;
 
   catalogSentinel = document.createElement("div");
   catalogSentinel.className = "catalog-sentinel";
@@ -305,11 +315,11 @@ function setupSentinel(total) {
   catalogObserver = new IntersectionObserver(entries => {
     if (!entries[0].isIntersecting) return;
     // Сначала показываем уже загруженные карточки; когда они кончились —
-    // тянем следующую порцию с API и рендерим её.
+    // тянем следующую порцию с API (пока загружено меньше API-total каталога).
     if (visibleCount < state.designs.length) {
       visibleCount += PAGE_SIZE;
       renderBatch();
-    } else {
+    } else if (canFetchMore) {
       loadMoreCatalogs().then(renderBatch).catch(() => {});
     }
   }, { rootMargin: "200px" });

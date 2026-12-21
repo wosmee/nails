@@ -160,6 +160,24 @@ class CatalogFrontendContractTests(unittest.TestCase):
         self.assertNotIn('fetch("catalog.json")', script)
         self.assertNotIn("masters.json", script)
 
+    def test_catalog_feed_is_infinite_not_capped_at_first_page(self):
+        """21.12.2026: лента вставала на 60 карточек при 300 в каталоге.
+
+        Причина: setupSentinel гасил observer при `visibleCount >= total`, где
+        total = длина УЖЕ загруженного массива (60, первая страница), а не total
+        каталога из API. loadMoreCatalogs после первой страницы не звался.
+        Контракт: sentinel живёт, пока загружено меньше catalogTotals, и
+        подгрузка следующей страницы идёт по total, а не по длине массива.
+        """
+        script = (WEB / "app.js").read_text(encoding="utf-8")
+        self.assertIn("state.catalogTotals?.[state.activeCatalog]", script)
+        self.assertIn("const canFetchMore = loaded < catalogTotal && !filtersActive;", script)
+        self.assertIn("} else if (canFetchMore) {", script)
+        self.assertIn("loadMoreCatalogs().then(renderBatch)", script)
+        # Регресс-страховка: не возвращать гашение по длине массива.
+        self.assertNotIn("if (visibleCount >= total) return;", script)
+        self.assertNotIn("setupSentinel(designs.length)", script)
+
     def test_index_has_core_landmarks(self):
         page = (WEB / "index.html").read_text(encoding="utf-8")
         for landmark in (

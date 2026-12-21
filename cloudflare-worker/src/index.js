@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { handleBotRoute, BOT_KINDS, _internals as botInternals } from "./bots.js";
+import { handleBotRoute, makeBot, BOT_KINDS, _internals as botInternals } from "./bots.js";
 import { userRole as botUserRole, ROLE_ADMIN } from "./bot-roles.js";
 import { normalizeShape } from "./bot-catalog.js";
 import { generationRequest, generateImages, refundGeneration, refillDailyAllowances, todayUTC } from "./ai.js";
@@ -8,7 +8,7 @@ import { PRODUCTS } from "./products.js";
 import { toggleFavorite, setFavorite } from "./favorites.js";
 import { enforceRateLimit, INTERNAL_GENERATION_LIMITS, internalGenerationGlobalLimit } from "./ratelimit.js";
 import { reportCriticalEvent } from "./alerts.js";
-import { analyzeWithPool, importWebsiteSupportRequest, sendReviewNotification } from "./bot-main.js";
+import { analyzeWithPool, processMarkupRow, importWebsiteSupportRequest, sendReviewNotification } from "./bot-main.js";
 import { SHAPE_CANON_VALUES, LENGTH_CANON_VALUES, STYLE_CANON_VALUES } from "./analyze.js";
 import { scanPins, downloadPinImage, markSeen } from "./pinterest.js";
 import { hasActiveSubscription } from "./subscriptions.js";
@@ -1182,6 +1182,9 @@ export default {
     if (event?.cron === "* * * * *") {
       await processQueuedGenerations(env);
       await processNotificationOutbox(env);
+      // Очередь AI-разметки загрузок каталога (21.12.2026): фото, отпущенные
+      // кнопкой «Завершить загрузку», размечаются с ограничением одновременности.
+      await processMarkupQueue(env);
       // Свип обращений с сайта — раз в час (не каждую минуту: инлайн-импорт
       // в /me/support закрывает 99%, здесь только довеска провалившихся).
       if (new Date().getUTCMinutes() === 13) {
@@ -1258,6 +1261,56 @@ export default {
 // { env, tokenFor }; env.FETCH/DB подставляются как в handleBotRoute).
 function botDeps(env) {
   return { db: env.DB, env, tokenFor: botInternals.tokenFor };
+}
+
+// Очередь AI-разметки загрузок каталога (миграция 0029, 21.12.2026).
+// Фото при отправке сохраняется (media_blobs) и ставится в markup_queue
+// с released=0; кнопка «Завершить загрузку» ставит released=1, и минутный
+// крон гоняет разметку с ограничением одновременности: прод-лимит ключа
+// tooken — ~16 ОДНОВРЕМЕННЫХ запросов на ключ (дым-тест 21.12: 16 ок,
+// 24 → 429 queue_full), каждое фото = 2 запроса (analysis + verification),
+// поэтому дефолт AI_MARKUP_CONCURRENCY=8 фото (16 вызовов) — с запасом.
+// Один makeBot("main") на тик: инстанс кэшируется в bots.js.
+// Stuck-«running» старше 10 минут — isolate умер посреди разметки (лимит
+// CPU воркера): строка возвращается в queued для повторной попытки
+// (attempts уже посчитаны при claim).
+export async function processMarkupQueue(env) {
+  if (!env.DB) return;
+  await env.DB.prepare(
+    "UPDATE markup_queue SET status='queued', started_at=NULL WHERE status='running' AND started_at<=datetime('now','-10 minutes')"
+  ).run();
+  const concurrency = Math.max(1, Math.min(16, Math.floor(Number(env.AI_MARKUP_CONCURRENCY) || 8)));
+  const running = await env.DB.prepare("SELECT COUNT(*) AS n FROM markup_queue WHERE status='running'").first();
+  const slots = Math.max(0, concurrency - Number(running?.n || 0));
+  if (!slots) return;
+  const rows = await env.DB.prepare(
+    "SELECT q.id,q.blob_id,q.catalog_kind,q.user_id,q.username,q.chat_id,q.message_id,q.position,q.attempts,q.max_attempts," +
+    "b.data AS bytes,b.mime_type " +
+    "FROM markup_queue q JOIN media_blobs b ON b.id=q.blob_id " +
+    "WHERE q.status='queued' AND q.released=1 ORDER BY q.created_at LIMIT ?"
+  ).bind(slots).all();
+  if (!(rows.results || []).length) return;
+  const bot = makeBot("main", env);
+  // botInfo недоступен до init() (ViTuCoin §37): в кроне нет вебхук-init —
+  // инициализируем явно, чтобы editMessageText/sendPhoto ушли от живого бота.
+  try { await bot.init(); } catch (error) { console.error("markup bot init failed", error?.message || error); }
+  const deps = { db: env.DB, env, tokenFor: botInternals.tokenFor };
+  for (const row of rows.results || []) {
+    const claimed = await env.DB.prepare(
+      "UPDATE markup_queue SET status='running', attempts=attempts+1, started_at=datetime('now') WHERE id=? AND status='queued'"
+    ).bind(row.id).run();
+    if (!claimed.meta?.changes) continue;
+    // row прочитан ДО claim — attempts в нём на 1 меньше реального. Обновляем,
+    // иначе dead-check в processMarkupRow сработает на тик позже max_attempts.
+    row.attempts = Number(row.attempts) + 1;
+    // BLOB из D1 приходит массивом чисел — Uint8Array до analyzeImage.
+    const bytes = row.bytes instanceof Uint8Array ? row.bytes : Uint8Array.from(row.bytes || []);
+    try {
+      await processMarkupRow(bot, deps, { ...row, bytes, mime_type: row.mime_type || "image/jpeg" });
+    } catch (error) {
+      console.error("markup queue row crashed", row.id, error?.message || error);
+    }
+  }
 }
 
 // Свип pending-обращений с сайта: строки, которые инлайн-импорт не довёз
