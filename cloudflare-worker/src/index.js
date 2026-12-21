@@ -1224,7 +1224,8 @@ export default {
       env.DB.prepare("UPDATE orders SET status='cancelled' WHERE status='pending' AND created_at < datetime('now','-30 days')"),
       // Волна оптимизаций 21.12: sent/dead-строки outbox старше 30 дней чистились
       // В КАЖДЫЙ минутный тик (1440 бессмысленных DELETE в сутки) — переносим
-      // в ночной гигиенический батч рядом с остальными чистками.
+      // в гигиенический батч вне минутного тика (он общий для hourly 13 * и
+      // ночного 17 3 * прогонов, как и чистки выше).
       env.DB.prepare("DELETE FROM notification_outbox WHERE status IN ('sent','dead') AND created_at < datetime('now','-30 days')"),
     ]);
     // Гигиену rate-лимитов держим в ночном прогоне: очистка раз в полчаса
