@@ -18,6 +18,11 @@ const PAGE_SIZE = 30;
 let visibleCount = PAGE_SIZE;
 let catalogSentinel = null;
 let catalogObserver = null;
+// Привязка DOM к данным: какой каталог отрисован и сколько карточек уже в DOM.
+// Рендер дозаписывает карточки от renderedCount до visibleCount вместо полной
+// пересборки списка (меньше работы, лента не «дёргается» при подгрузке).
+let renderedCatalog = null;
+let renderedCount = 0;
 const groups = [
   ['shape', 'Форма', design => design.shape ? [design.shape] : []], ['length', 'Длина', design => LENGTHS.includes(design.length) ? [design.length] : []],
   ['colors', 'Цвет', design => design.colors], ['style', 'Стиль', design => design.style ? [design.style] : []],
@@ -243,22 +248,47 @@ function openMasterProfile(master) {
 }
 function renderCards() {
   visibleCount = PAGE_SIZE;
+  // Полная перерисовка списка: сбрасываем привязанный рендер и рисуем первую
+  // порцию с нуля (новый каталог, смена фильтров/поиска/сортировки, избранное).
+  renderedCatalog = state.activeCatalog;
+  renderedCount = 0;
+  const root = document.querySelector("#cards");
+  root.replaceChildren();
   renderBatch();
 }
 
 function renderBatch() {
   const designs = filteredDesigns();
-  const visible = designs.slice(0, visibleCount);
   const root = document.querySelector("#cards");
-  root.replaceChildren();
+  // Дописывание в конец корректно только для «Случайный» (порядок загруженных
+  // карточек стабилен, новые — в конце). «Новое»/«А–Я» пересортировывают ВЕСЬ
+  // список при подгрузке, поэтому там рисуем с нуля: иначе в DOM останутся
+  // дубли и/или пропуски (позиции сдвигаются). Плюс общий страж рассинхрона:
+  // сменился каталог или список стал короче — тоже полная перерисовка.
+  const sortMode = document.querySelector("#sort")?.value || "random";
+  if (renderedCatalog !== state.activeCatalog || renderedCount > designs.length
+    || (sortMode !== "random" && renderedCount > 0)) {
+    renderedCatalog = state.activeCatalog;
+    renderedCount = 0;
+    root.replaceChildren();
+  }
+  const visible = designs.slice(0, visibleCount);
   document.querySelector("#resultCount").textContent = `Найдено: ${designs.length}`;
   const favBadge = document.querySelector("#favoriteCountBadge");
   favBadge.textContent = state.favorites.size;
   favBadge.hidden = !state.favorites.size;
   document.querySelector("#favoritesDock").setAttribute("aria-pressed", String(state.favoritesOnly));
 
-  visible.forEach((design, index) => {
-    const node = document.querySelector("#cardTemplate").content.firstElementChild.cloneNode(true);
+  // 21.12.2026: карточки ДОПИСЫВАЮТСЯ, а не перерисовываются с нуля целиком.
+  // Раньше на каждую подгрузку пересобирался весь список (до 300 карточек):
+  // дорого и «дёргает» ленту. Теперь рендерим только новые карточки — к уже
+  // отрисованным (renderedCount) добавляем недостающие до visibleCount. Если
+  // сменился каталог (или список пересобран), renderedCount = 0 и рисуем всё.
+  const start = renderedCount;
+  const template = document.querySelector("#cardTemplate").content.firstElementChild;
+  visible.slice(start).forEach((design, offset) => {
+    const index = start + offset;
+    const node = template.cloneNode(true);
     node.dataset.designId = String(design.id);
     const image = node.querySelector("img");
     image.loading = index < 2 ? "eager" : "lazy";
@@ -288,42 +318,106 @@ function renderBatch() {
     [...design.colors, ...design.decor, ...design.technique, ...design.designTypes].slice(0, 5).forEach(value => { const tag = document.createElement("span"); tag.textContent = value; node.querySelector(".tags").append(tag); });
     root.append(node);
   });
+  renderedCatalog = state.activeCatalog;
+  renderedCount = visible.length;
 
   setupSentinel();
 }
 
 function setupSentinel() {
-  // Лента бесконечная (21.12.2026): раньше observer гасился при
-  // `visibleCount >= total`, где total = длина УЖЕ загруженного массива
-  // (60 — первая страница), и следующая страница API никогда не запрашивалась
-  // — лента вставала на 60 при 300 в каталоге. Теперь sentinel живёт, пока
-  // есть что показать или подгрузить (total каталога из API, не длина массива).
+  // Лента бесконечная (21.12.2026, переписано): один ПОСТОЯННЫЙ сентинел и
+  // наблюдатель на весь срок жизни страницы. Раньше sentinel и observer
+  // пересоздавались на каждый рендер; на границе страницы пересечение
+  // (in/out) не менялось — колбэк «засыпал», и лента могла встать на 210/240
+  // при 300 в каталоге (воспроизведено в браузере). Теперь pumpFeed() сам
+  // повторяет проверку, поэтому «застрять» невозможно: пока sentinel в
+  // вьюпорте и есть что показать/подгрузить — он продолжает работать.
+  if (!catalogSentinel || !catalogSentinel.isConnected) {
+    catalogSentinel = document.createElement("div");
+    catalogSentinel.className = "catalog-sentinel";
+    catalogSentinel.style.cssText = "height:1px;width:100%";
+    document.querySelector("#cards").after(catalogSentinel);
+  }
+  if (!catalogObserver) {
+    catalogObserver = new IntersectionObserver(entries => {
+      if (entries.some(entry => entry.isIntersecting)) pumpFeed();
+    }, { rootMargin: "600px" });
+    catalogObserver.observe(catalogSentinel);
+  }
+  pumpFeed();
+}
+
+// «Насос» ленты: показывает уже загруженные карточки, затем догружает
+// следующую страницу с API, и так по кругу — пока sentinel во вьюпорте,
+// есть что показать и не мешают фильтры/поиск/избранное.
+let feedPumping = false;
+function hasActiveFilters() {
+  return Boolean(state.favoritesOnly || String(state.catalogSearch || "").trim()
+    || Object.values(state.filters || {}).some(list => Array.isArray(list) && list.length));
+}
+function feedCanFetchMore() {
   const loaded = state.catalogs[state.activeCatalog]?.length || 0;
-  const catalogTotal = state.catalogTotals?.[state.activeCatalog] || 0;
-  const filtersActive = state.favoritesOnly || String(state.catalogSearch || "").trim()
-    || Object.values(state.filters || {}).some(list => Array.isArray(list) && list.length);
-  const canFetchMore = loaded < catalogTotal && !filtersActive;
-  if (visibleCount >= state.designs.length && !canFetchMore) return;
-  if (catalogObserver) { catalogObserver.disconnect(); catalogObserver = null; }
-  if (catalogSentinel) { catalogSentinel.remove(); catalogSentinel = null; }
-
-  catalogSentinel = document.createElement("div");
-  catalogSentinel.className = "catalog-sentinel";
-  catalogSentinel.style.cssText = "height:1px;width:100%";
-  document.querySelector("#cards").after(catalogSentinel);
-
-  catalogObserver = new IntersectionObserver(entries => {
-    if (!entries[0].isIntersecting) return;
-    // Сначала показываем уже загруженные карточки; когда они кончились —
-    // тянем следующую порцию с API (пока загружено меньше API-total каталога).
-    if (visibleCount < state.designs.length) {
-      visibleCount += PAGE_SIZE;
-      renderBatch();
-    } else if (canFetchMore) {
-      loadMoreCatalogs().then(renderBatch).catch(() => {});
+  const total = state.catalogTotals?.[state.activeCatalog] || 0;
+  return loaded < total && !hasActiveFilters();
+}
+async function pumpFeed() {
+  if (feedPumping) return;
+  if (!catalogSentinel || !catalogSentinel.isConnected) return;
+  if (!catalogSentinelInView()) return;
+  feedPumping = true;
+  try {
+    for (let guard = 0; guard < 20; guard += 1) {
+      if (!catalogSentinelInView()) break;
+      const designs = filteredDesigns();
+      if (visibleCount < designs.length) {
+        visibleCount = Math.min(visibleCount + PAGE_SIZE, designs.length);
+        renderBatch(); // дописывает только новые карточки
+        continue; // и сразу проверяем sentinel снова: вьюпорт мог ещё не заполниться
+      }
+      if (!feedCanFetchMore()) break;
+      try {
+        const name = state.activeCatalog;
+        const before = state.catalogs[name]?.length || 0;
+        await loadMoreCatalogs(); // сам вызывает renderBatch при активном каталоге
+        feedFailures = 0;
+        const after = state.catalogs[name]?.length || 0;
+        if (after === before) {
+          // Сервер вернул пустую/дублирующую страницу при loaded<total:
+          // total устарел — выравниваем, иначе насос долбил бы тот же offset.
+          // Сравнение с длиной ДО запроса устойчиво к смене каталога во время
+          // await (порция дописывается в «старый» каталог, новые данные — нет).
+          state.catalogTotals[name] = state.catalogs[name].length;
+          break;
+        }
+      } catch {
+        // Сеть/воркер моргнули: до трёх тихих повторов, дальше — по следующему
+        // пересечению сентинела (пользователь скроллит — IO стреляет снова).
+        if (feedFailures < 3) {
+          feedFailures += 1;
+          clearTimeout(feedRetryTimer);
+          feedRetryTimer = setTimeout(pumpFeed, 2000);
+        }
+        break;
+      }
     }
-  }, { rootMargin: "200px" });
-  catalogObserver.observe(catalogSentinel);
+  } finally {
+    feedPumping = false;
+  }
+  // guard — защита от вечного цикла внутри ОДНОГО прогона, не потолок ленты:
+  // если sentinel всё ещё во вьюпорте и есть работа, продолжаем следующим тиком.
+  // При сетевых сбоях продолжения нет — только 2s-ретраи и новые пересечения IO.
+  if (feedFailures === 0 && catalogSentinelInView()
+    && (visibleCount < filteredDesigns().length || feedCanFetchMore())) {
+    setTimeout(pumpFeed, 50);
+  }
+}
+let feedFailures = 0;
+let feedRetryTimer = null;
+function catalogSentinelInView() {
+  if (!catalogSentinel) return false;
+  const rect = catalogSentinel.getBoundingClientRect();
+  const viewport = window.innerHeight || document.documentElement.clientHeight || 0;
+  return rect.top <= viewport + 600;
 }
 function setCatalog(name) {
   state.activeCatalog = name; state.designs = state.catalogs[name]; state.filters = {}; state.favoritesOnly = false; state.openDesign = null;
@@ -642,16 +736,20 @@ async function loadMoreCatalogs() {
   const name = state.activeCatalog;
   const loaded = state.catalogs[name]?.length || 0;
   const total = state.catalogTotals?.[name] || 0;
-  if (state.catalogLoading?.[name] || loaded >= total) return;
+  if (state.catalogLoading?.[name] || loaded >= total) return false;
   state.catalogLoading[name] = true;
   try {
     const response = await fetch(`${API}/catalog?kind=${name === "masters" ? "masters" : "ideas"}&limit=60&offset=${loaded}`);
     if (!response.ok) throw new Error("catalog");
     const data = await response.json();
     const withSiteImages = design => { const normalized = normalizeDesign(design); return { ...normalized, image: normalized.image ? new URL(normalized.image, location.href).href : "", thumbnail: normalized.thumbnail ? new URL(normalized.thumbnail, location.href).href : "", thumbnailSrcset: normalized.thumbnailSrcset ? normalized.thumbnailSrcset.split(", ").map(item => { const [path, size] = item.split(" "); return `${new URL(path, location.href).href} ${size}`; }).join(", ") : "" }; };
-    state.catalogs[name].push(...data.designs.map(withSiteImages));
+    const batch = data.designs.map(withSiteImages);
+    state.catalogs[name].push(...batch);
     state.catalogOffsets[name] = state.catalogs[name].length;
+    // total мог измениться (сборка каталога / правки) — выравниваем.
+    if (Number(data.total) > 0 || batch.length) state.catalogTotals[name] = Number(data.total) || state.catalogTotals[name];
     if (state.activeCatalog === name) { state.designs = state.catalogs[name]; renderBatch(); }
+    return true;
   } finally {
     state.catalogLoading[name] = false;
   }

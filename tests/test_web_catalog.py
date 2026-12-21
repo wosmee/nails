@@ -161,22 +161,30 @@ class CatalogFrontendContractTests(unittest.TestCase):
         self.assertNotIn("masters.json", script)
 
     def test_catalog_feed_is_infinite_not_capped_at_first_page(self):
-        """21.12.2026: лента вставала на 60 карточек при 300 в каталоге.
+        """21.12.2026: лента вставала на 60, потом на 210/240 карточек при 300.
 
-        Причина: setupSentinel гасил observer при `visibleCount >= total`, где
-        total = длина УЖЕ загруженного массива (60, первая страница), а не total
-        каталога из API. loadMoreCatalogs после первой страницы не звался.
-        Контракт: sentinel живёт, пока загружено меньше catalogTotals, и
-        подгрузка следующей страницы идёт по total, а не по длине массива.
+        Две причины в истории: (1) observer гасился при visibleCount >= длине
+        УЖЕ загруженного массива; (2) после «фикса» sentinel и observer
+        пересоздавались на каждый рендер, и на границе страницы пересечение
+        не менялось — колбэк «засыпал» (воспроизведено в браузере: встала на
+        210 при загруженных 240). Контракт новой архитектуры: ПОСТОЯННЫЙ
+        sentinel и наблюдатель, «насос» pumpFeed сам повторяет проверку, пока
+        sentinel во вьюпорте; карточки ДОПИСЫВАЮТСЯ (renderedCount), а не
+        перерисовываются целиком.
         """
         script = (WEB / "app.js").read_text(encoding="utf-8")
+        self.assertIn("async function pumpFeed()", script)
+        self.assertIn("if (!catalogObserver) {", script)
+        self.assertIn("if (!catalogSentinel || !catalogSentinel.isConnected) {", script)
+        self.assertIn("renderedCount = 0;", script)
+        # Подгрузка следующей страницы — по total каталога из API.
         self.assertIn("state.catalogTotals?.[state.activeCatalog]", script)
-        self.assertIn("const canFetchMore = loaded < catalogTotal && !filtersActive;", script)
-        self.assertIn("} else if (canFetchMore) {", script)
-        self.assertIn("loadMoreCatalogs().then(renderBatch)", script)
-        # Регресс-страховка: не возвращать гашение по длине массива.
+        self.assertIn("return loaded < total && !hasActiveFilters();", script)
+        # Регресс-страховки:observer больше не пересоздаётся на каждый рендер
+        # и не гасится по длине массива; подгрузка не вешается на .then-цепочку.
         self.assertNotIn("if (visibleCount >= total) return;", script)
         self.assertNotIn("setupSentinel(designs.length)", script)
+        self.assertNotIn("loadMoreCatalogs().then(renderBatch)", script)
 
     def test_index_has_core_landmarks(self):
         page = (WEB / "index.html").read_text(encoding="utf-8")
@@ -238,7 +246,9 @@ class CatalogFrontendContractTests(unittest.TestCase):
         script = (WEB / "app.js").read_text(encoding="utf-8")
         self.assertIn('image.loading = index < 2 ? "eager" : "lazy"', script)
         self.assertIn('image.fetchPriority = "high"', script)
-        self.assertIn("visible.forEach((design, index)", script)
+        # 21.12.2026: карточки дозаписываются (append), а не перерисовываются
+        # целиком — цикл идёт по видимой части отрисованного списка.
+        self.assertIn("visible.slice(start).forEach((design, offset)", script)
 
     def test_generation_moodboard_accumulates_and_compresses_references(self):
         """10.12.2026: мудборд копил только один файл, а фото с телефона >2 МБ

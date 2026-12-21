@@ -22,7 +22,7 @@
 # Сгенерировано build_catalog.py: имя ассета содержит хеш содержимого,
 # поэтому новый контент = новый URL (Telegram WebView не отдаст старое).
 
-/app.0825a79821cd.js
+/app.9eb6f4ef41df.js
   Cache-Control: public, max-age=31536000, immutable
 
 /styles.3437e46bd72b.css
