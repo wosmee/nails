@@ -285,10 +285,15 @@ function entitlementDetails(order, productId) {
 }
 
 export async function accountSummary(db, userId) {
-  const user = await db.prepare("SELECT role FROM users WHERE id=?").bind(userId).first();
-  const entitlements = await db.prepare("SELECT product_type,product_name,generations_total,generations_remaining,expires_at,created_at FROM entitlements WHERE user_id=? AND (expires_at IS NULL OR expires_at > datetime('now')) ORDER BY created_at DESC").bind(userId).all();
-  const orders = await db.prepare("SELECT product_name,amount_minor,currency,status,paid_at,created_at FROM orders WHERE user_id=? ORDER BY created_at DESC LIMIT 20").bind(userId).all();
-  const trial = await db.prepare("SELECT 1 AS used FROM entitlements WHERE user_id=? AND product_type='trial' LIMIT 1").bind(userId).first();
+  // Волна оптимизаций 21.12: 4 последовательных awaited-запроса = 4 сетевых
+  // рейндтрипа к D1 на каждый /me/account (открытие сайта и профиля).
+  // Запросы независимы — гоняем их параллельно.
+  const [user, entitlements, orders, trial] = await Promise.all([
+    db.prepare("SELECT role FROM users WHERE id=?").bind(userId).first(),
+    db.prepare("SELECT product_type,product_name,generations_total,generations_remaining,expires_at,created_at FROM entitlements WHERE user_id=? AND (expires_at IS NULL OR expires_at > datetime('now')) ORDER BY created_at DESC").bind(userId).all(),
+    db.prepare("SELECT product_name,amount_minor,currency,status,paid_at,created_at FROM orders WHERE user_id=? ORDER BY created_at DESC LIMIT 20").bind(userId).all(),
+    db.prepare("SELECT 1 AS used FROM entitlements WHERE user_id=? AND product_type='trial' LIMIT 1").bind(userId).first(),
+  ]);
   return { role: user?.role || "user", entitlements: entitlements.results, orders: orders.results, trial_used: Boolean(trial), trial_available: !trial };
 }
 export async function claimTrial(db, userId) {
@@ -1217,6 +1222,10 @@ export default {
       // F2-017: pending-заказы, не оплаченные за 30 дней, экспирируются —
       // статистика/человекочитаемые списки перестают тащить мёртвый август.
       env.DB.prepare("UPDATE orders SET status='cancelled' WHERE status='pending' AND created_at < datetime('now','-30 days')"),
+      // Волна оптимизаций 21.12: sent/dead-строки outbox старше 30 дней чистились
+      // В КАЖДЫЙ минутный тик (1440 бессмысленных DELETE в сутки) — переносим
+      // в ночной гигиенический батч рядом с остальными чистками.
+      env.DB.prepare("DELETE FROM notification_outbox WHERE status IN ('sent','dead') AND created_at < datetime('now','-30 days')"),
     ]);
     // Гигиену rate-лимитов держим в ночном прогоне: очистка раз в полчаса
     // не нужна (окно записи — 25 часов), лишние запросы в D1 ни к чему.
@@ -1290,8 +1299,9 @@ export async function processNotificationOutbox(env) {
       }
     }
   }
-  // Отчищаем давно отправленные и мёртвые (оставляем 30 дней истории).
-  await env.DB.prepare("DELETE FROM notification_outbox WHERE status IN ('sent','dead') AND created_at < datetime('now','-30 days')").run();
+  // Чистку sent/dead-истории перенесли в ночной cron-батч scheduled()
+  // (волна оптимизаций 21.12): поминутный DELETE был 1440 холостых запросов
+  // к D1 в сутки.
 }
 
 export async function importPendingWebsiteSupport(env) {

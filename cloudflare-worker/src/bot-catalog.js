@@ -135,7 +135,12 @@ export async function designPage(db, { catalogKind = "общий", status = "о�
 
 export async function filterOptions(db) {
   const options = { shape: new Set(), length: new Set(), style: new Set(), colors: new Set(), decor: new Set(), materials: new Set(), technique: new Set(), design_types: new Set() };
-  const { results } = await db.prepare("SELECT * FROM designs WHERE status = 'опубликован'").all();
+  // Волна оптимизаций 21.12: только колонки, из которых собираются фильтры —
+  // description и прочие тяжёлые поля не гоняются из D1 при каждом открытии
+  // меню фильтров бота (вызов на каждый клик filtermenu/filterset).
+  const { results } = await db.prepare(
+    "SELECT shape,length,style,colors,decor,materials,technique,design_types FROM designs WHERE status = 'опубликован'"
+  ).all();
   for (const row of results) {
     for (const key of ["shape", "style"]) {
       if (row[key] && row[key] !== "неизвестно") options[key].add(row[key]);

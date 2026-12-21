@@ -955,18 +955,27 @@ export function registerMainHandlers(bot, deps) {
       let sent = 0;
       let failed = 0;
       let blocked = 0;
-      for (const row of results || []) {
-        try {
-          await bot.api.sendMessage(row.user_id, `📢 ${broadcastText}`);
-          sent += 1;
-        } catch (error) {
-          const message = String(error?.message || error);
-          if (message.includes("bot was blocked by the user")) {
-            blocked += 1;
-          } else {
-            failed += 1;
+      // Волна оптимизаций 21.12: последовательный await на каждого юзера
+      // растягивал рассылку на сотни сетевых задержек (CPU-лимит воркера).
+      // Пачки по 10 параллельных отправок — тот же порядок вызовов Telegram
+      // (~30 msg/s на бот), счётчики и обработка 403 не изменились.
+      const rows = results || [];
+      for (let index = 0; index < rows.length; index += 10) {
+        const outcomes = await Promise.all(rows.slice(index, index + 10).map(async row => {
+          try {
+            await bot.api.sendMessage(row.user_id, `📢 ${broadcastText}`);
+            return { ok: true };
+          } catch (error) {
+            const message = String(error?.message || error);
+            if (message.includes("bot was blocked by the user")) return { ok: false, blocked: true };
             console.error(`Не удалось разослать новость пользователю ${row.user_id}`, message);
+            return { ok: false, blocked: false };
           }
+        }));
+        for (const outcome of outcomes) {
+          if (outcome.ok) sent += 1;
+          else if (outcome.blocked) blocked += 1;
+          else failed += 1;
         }
       }
       await ctx.reply(`📢 Рассылка: доставлено ${sent}, не доставлено ${failed}, заблокировали бота ${blocked}.`);
